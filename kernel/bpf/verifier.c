@@ -3059,6 +3059,25 @@ static bool ebpfos_kfunc_is_native_unlock(struct bpf_verifier_env *env,
 	return name && ebpfos_native_lock_release(name);
 }
 
+/* B2, safe policy: is this kfunc-call insn a release of exactly the named
+ * lock? The lock-held call gate admits only the held lock's own release;
+ * a release of a different lock still counts as a call under the lock.
+ */
+static bool ebpfos_native_unlock_same(struct bpf_verifier_env *env,
+				       const struct bpf_insn *insn,
+				       const char *held)
+{
+	struct bpf_kfunc_meta kfunc;
+
+	if (!env->prog->aux->kfunc_tab)
+		return false;
+	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
+		return false;
+	const char *acquired = kfunc.name ? ebpfos_native_lock_pair(kfunc.name) : NULL;
+
+	return acquired && !strcmp(acquired, held);
+}
+
 static int bpf_add_kfunc_desc(struct bpf_verifier_env *env, u32 func_id,
 			      u16 offset, bool kop_call)
 {
@@ -14458,15 +14477,18 @@ static int check_reference_leak(struct bpf_verifier_env *env, bool exception_exi
 		refs_lingering = true;
 	}
 
-	/* Safe policy: a native refcount acquired in this function must be
-	 * released before every exit. The livepatch policy does not track
-	 * native pairing, so its refs stay absent.
+	/* Safe policy: a native lock or refcount acquired in this function
+	 * must be released before every exit. The livepatch policy does
+	 * not track native pairing, so its refs stay absent.
 	 */
 	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
 		for (i = 0; i < state->acquired_refs; i++) {
-			if (state->refs[i].type != REF_TYPE_NATIVE_REF)
+			if (state->refs[i].type != REF_TYPE_NATIVE_REF &&
+			    state->refs[i].type != REF_TYPE_NATIVE_LOCK)
 				continue;
-			verbose(env, "Unreleased native refcount %s acquired at insn %d\n",
+			verbose(env, "Unreleased native %s %s acquired at insn %d\n",
+				state->refs[i].type == REF_TYPE_NATIVE_LOCK ?
+				"lock" : "refcount",
 				(const char *)state->refs[i].ptr, state->refs[i].insn_idx);
 			refs_lingering = true;
 		}
@@ -18238,21 +18260,27 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 	lock = ebpfos_native_lock_acquire(name);
 	unlock = ebpfos_native_lock_release(name);
 	if (lock) {
-		if (find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)name)) {
+		const char *canonical = ebpfos_native_lock_canonical(name);
+
+		if (!canonical ||
+		    find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)canonical)) {
 			verbose(env, "safe policy: %s acquires a second native lock in one function\n",
 				name);
 			return -EINVAL;
 		}
 		return acquire_lock_state(env, env->insn_idx, REF_TYPE_NATIVE_LOCK, 0,
-					  (void *)name);
+					  (void *)canonical);
 	}
 	if (unlock) {
-		if (!find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)name)) {
+		const char *acquired = ebpfos_native_lock_pair(name);
+
+		if (!acquired ||
+		    !find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired)) {
 			verbose(env, "safe policy: %s without a matching acquire of the same lock in this function\n",
 				name);
 			return -EINVAL;
 		}
-		return release_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)name);
+		return release_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
 	}
 
 	/* B2: refcount acquire/release pairing by name. */
@@ -23666,6 +23694,24 @@ static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 
 		env->jmps_processed++;
 		if (opcode == BPF_CALL) {
+			/* B2, safe policy: while a native lock acquired by
+			 * name is held, only its own release may run; every
+			 * other call (helper, kfunc, native) is rejected.
+			 */
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    !env->cur_state->active_locks) {
+				for (int i = 0; i < env->cur_state->acquired_refs; i++) {
+					if (env->cur_state->refs[i].type != REF_TYPE_NATIVE_LOCK)
+						continue;
+					if (insn->src_reg == BPF_PSEUDO_KFUNC_CALL &&
+					    ebpfos_native_unlock_same(env, insn,
+						(const char *)env->cur_state->refs[i].ptr))
+						break;
+					verbose(env,
+						"function calls are not allowed while holding a lock\n");
+					return -EINVAL;
+				}
+			}
 			if (BPF_SRC(insn->code) == BPF_X)
 				return check_callx(env, insn);
 			if (env->cur_state->active_locks) {
@@ -23682,10 +23728,11 @@ static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 					 */
 					if (!(env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
 					      insn->src_reg == BPF_PSEUDO_KFUNC_CALL &&
-					      ebpfos_kfunc_is_native_unlock(env, insn)))
-					verbose(env,
-						"function calls are not allowed while holding a lock\n");
-					return -EINVAL;
+					      ebpfos_kfunc_is_native_unlock(env, insn))) {
+						verbose(env,
+							"function calls are not allowed while holding a lock\n");
+						return -EINVAL;
+					}
 				}
 			}
 			mark_reg_scratched(env, BPF_REG_0);
