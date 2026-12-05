@@ -3158,9 +3158,11 @@ static void bpf_prog_free_deferred(struct work_struct *work)
 	if (aux->real_func_cnt) {
 		kfree(aux->func);
 		kvfree(aux->native_seqs);
+		kvfree(aux->ebpfos_field_accesses);
 		bpf_prog_unlock_free(aux->prog);
 	} else {
 		kvfree(aux->native_seqs);
+		kvfree(aux->ebpfos_field_accesses);
 		bpf_jit_free(aux->prog);
 	}
 }

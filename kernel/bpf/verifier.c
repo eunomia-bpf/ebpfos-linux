@@ -49,6 +49,7 @@
 #include "disasm.h"
 #include "../ebpfos/function_native.h"
 #include "../ebpfos/function_layout.h"
+#include "ebpfos_policy.h"
 
 
 static const struct bpf_verifier_ops * const bpf_verifier_ops[] = {
@@ -2879,6 +2880,7 @@ int bpf_get_kfunc_addr(const struct bpf_prog *prog, u32 func_id,
 	return 0;
 }
 
+
 static struct btf *__find_kfunc_desc_btf(struct bpf_verifier_env *env,
 					 s16 offset)
 {
@@ -3038,6 +3040,23 @@ static int fetch_kfunc_meta(struct bpf_verifier_env *env,
 	kfunc->flags = kfunc_flags;
 
 	return 0;
+}
+/* B2, safe policy: is this kfunc-call insn a native lock-release call? The
+ * lock-held call gate must admit the release of the native lock itself;
+ * check_ebpfos_safe_native_effects has proven the acquire/release pairing.
+ */
+static bool ebpfos_kfunc_is_native_unlock(struct bpf_verifier_env *env,
+					  const struct bpf_insn *insn)
+{
+	struct bpf_kfunc_meta kfunc;
+	const char *name;
+
+	if (!env->prog->aux->kfunc_tab)
+		return false;
+	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
+		return false;
+	name = kfunc.name;
+	return name && ebpfos_native_lock_release(name);
 }
 
 static int bpf_add_kfunc_desc(struct bpf_verifier_env *env, u32 func_id,
@@ -9105,6 +9124,39 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 
 #include "btf_global_access.h"
 
+/* B3, safe policy: is this write to a shared kernel struct permitted?
+ * Permitted when the load's ebpfos_field_accesses allowlist contains the
+ * exact (vmlinux BTF struct id, byte offset, size) row. Owned scalar
+ * storage (owned_type:component) and program-private allocations were
+ * already handled before the caller reaches this gate.
+ */
+static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
+				       const struct bpf_reg_state *reg,
+				       int off, int size)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+	u32 i;
+
+	if (!aux->ebpfos_field_access_cnt || !btf_is_kernel(reg->btf))
+		return false;
+	/* The allowlist names vmlinux structs; a module BTF write has no row. */
+	if (reg->btf != btf_vmlinux)
+		return false;
+	/* Variable-offset writes were already refused above; off is the
+	 * fixed displacement, possibly negative for a base choice.
+	 */
+	if (off < 0)
+		return false;
+	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
+		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
+
+		if (row->btf_id == reg->btf_id && row->offset == (u32)off &&
+		    row->size == (u32)size)
+			return true;
+	}
+	return false;
+}
+
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs,
 				   int regno, int off, int size,
@@ -9312,8 +9364,23 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	if (atype == BPF_WRITE) {
 		pointer_field = btf_pointer_store_field(env, reg, off, size);
 		/* Allocated special fields retain the stock path below. */
-		if (env->prog->aux->ebpfos_component && !type_is_alloc(reg->type))
+		if (env->prog->aux->ebpfos_component && !type_is_alloc(reg->type)) {
+			/* B3, safe policy: the whole-struct authority is the
+			 * blanket grant (option F). A shared kernel object
+			 * accepts only an allowlisted field, an
+			 * owned_type:component scalar store, or this function's
+			 * own stack/allocation; check_owned_scalar_access has
+			 * already handled owned scalar storage above.
+			 */
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    !pointer_field &&
+			    !ebpfos_field_write_allowed(env, reg, off, size)) {
+				verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
+					off, size);
+				return -EACCES;
+			}
 			return 0;
+		}
 	}
 
 	if (env->ops->btf_struct_access && !type_is_alloc(reg->type) && atype == BPF_WRITE) {
@@ -14390,6 +14457,19 @@ static int check_reference_leak(struct bpf_verifier_env *env, bool exception_exi
 			state->refs[i].id, state->refs[i].insn_idx);
 		refs_lingering = true;
 	}
+
+	/* Safe policy: a native refcount acquired in this function must be
+	 * released before every exit. The livepatch policy does not track
+	 * native pairing, so its refs stay absent.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+		for (i = 0; i < state->acquired_refs; i++) {
+			if (state->refs[i].type != REF_TYPE_NATIVE_REF)
+				continue;
+			verbose(env, "Unreleased native refcount %s acquired at insn %d\n",
+				(const char *)state->refs[i].ptr, state->refs[i].insn_idx);
+			refs_lingering = true;
+		}
 	return refs_lingering ? -EINVAL : 0;
 }
 
@@ -18121,6 +18201,89 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* Safe-policy static effects of one native (kernel BTF FUNC) call: B1
+ * sleepable rejection in atomic context, B2 lock/refcount pairing through
+ * the reference state. The livepatch policy never enters here.
+ *
+ * `declaration` is the BTF FUNC being called when the target is a resolved
+ * native symbol; a bare prototype (callx) carries no identity and stays
+ * unmodeled, which the safe policy already refuses through native_seqs and
+ * the callx contract.
+ */
+static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
+					    struct btf *btf,
+					    const struct btf_type *prototype,
+					    const struct btf_type *declaration)
+{
+	const char *name;
+	bool lock, unlock, ref, unref;
+
+	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+		return 0;
+	if (!btf || !declaration || !btf_type_is_func(declaration))
+		return 0;
+	name = btf_name_by_offset(btf, declaration->name_off);
+	if (!name || !*name)
+		return 0;
+
+	/* B1: the compiler's fn:sleepable tag on the callee's BTF FUNC. */
+	if (ebpfos_fn_is_sleepable(btf, declaration) &&
+	    !in_sleepable_context(env)) {
+		verbose(env, "safe policy: sleepable native call %s in %s\n",
+			name, non_sleepable_context_description(env));
+		return -EACCES;
+	}
+
+	/* B2: lock acquire/release pairing by name. */
+	lock = ebpfos_native_lock_acquire(name);
+	unlock = ebpfos_native_lock_release(name);
+	if (lock) {
+		if (find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)name)) {
+			verbose(env, "safe policy: %s acquires a second native lock in one function\n",
+				name);
+			return -EINVAL;
+		}
+		return acquire_lock_state(env, env->insn_idx, REF_TYPE_NATIVE_LOCK, 0,
+					  (void *)name);
+	}
+	if (unlock) {
+		if (!find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)name)) {
+			verbose(env, "safe policy: %s without a matching acquire of the same lock in this function\n",
+				name);
+			return -EINVAL;
+		}
+		return release_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)name);
+	}
+
+	/* B2: refcount acquire/release pairing by name. */
+	ref = ebpfos_native_ref_acquire(name);
+	unref = ebpfos_native_ref_release(name);
+	if (ref || unref) {
+		struct bpf_reference_state *s;
+
+		if (ref) {
+			s = acquire_reference_state(env, env->insn_idx);
+			if (!s)
+				return -ENOMEM;
+			s->type = REF_TYPE_NATIVE_REF;
+			s->id = ++env->id_gen;
+			s->ptr = (void *)name;
+			return 0;
+		}
+		for (int i = 0; i < env->cur_state->acquired_refs; i++) {
+			s = &env->cur_state->refs[i];
+			if (s->type == REF_TYPE_NATIVE_REF && s->ptr == (void *)name) {
+				release_reference_state(env->cur_state, i);
+				return 0;
+			}
+		}
+		verbose(env, "safe policy: %s without a matching acquire in this function\n",
+			name);
+		return -EINVAL;
+	}
+	return 0;
+}
+
 static int check_native_function_call(struct bpf_verifier_env *env, struct btf *btf,
                                       const struct btf_type *prototype,
                                       const struct btf_type *declaration,
@@ -18139,6 +18302,8 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
 		verbose(env, "func#%u relies on verifier option D; name='%s'\n",
 			owner, bpf_verifier_subprog_name(env, owner));
 	}
+	if (!err)
+		err = check_ebpfos_safe_native_effects(env, btf, prototype, declaration);
 	return err;
 }
 
@@ -18665,6 +18830,15 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	sleepable = bpf_is_kfunc_sleepable(&meta);
 	if (sleepable && !in_sleepable(env)) {
 		verbose(env, "program must be sleepable to call sleepable kfunc %s\n", func_name);
+		return -EACCES;
+	}
+	/* B1, safe policy: a sleepable kfunc is also refused in the atomic
+	 * contexts the verifier tracks (lock, rcu, preempt, irq).
+	 */
+	if (sleepable && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    !in_sleepable_context(env)) {
+		verbose(env, "safe policy: sleepable kfunc %s in %s\n", func_name,
+			non_sleepable_context_description(env));
 		return -EACCES;
 	}
 
@@ -23500,6 +23674,15 @@ static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 				     insn->imm != BPF_FUNC_kptr_xchg) ||
 				    (insn->src_reg == BPF_PSEUDO_KFUNC_CALL &&
 				     (insn->off != 0 || !kfunc_spin_allowed(insn->imm)))) {
+					/* B2, safe policy: a native unlock
+					 * releases the very lock this gate
+					 * guards, and check_kfunc_call /
+					 * check_native_function_call proved
+					 * the pairing. Admit the release.
+					 */
+					if (!(env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+					      insn->src_reg == BPF_PSEUDO_KFUNC_CALL &&
+					      ebpfos_kfunc_is_native_unlock(env, insn)))
 					verbose(env,
 						"function calls are not allowed while holding a lock\n");
 					return -EINVAL;
