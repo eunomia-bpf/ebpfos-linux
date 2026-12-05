@@ -2949,7 +2949,16 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, u32 uattr_size)
 				 BPF_F_TEST_REG_INVARIANTS |
 				 BPF_F_EBPFOS_COMPONENT |
 				 BPF_F_TRUSTED_KERNEL |
+				 BPF_F_SAFETY_POLICY |
 				 BPF_F_TOKEN_FD))
+		return -EINVAL;
+	/* The safe policy admits only the verifier's proof; a trusted-tier loan
+	 * and the unmodeled native-sequence bodies contradict that admission.
+	 */
+	if ((attr->prog_flags & BPF_F_SAFETY_POLICY) &&
+	    (attr->prog_flags & BPF_F_TRUSTED_KERNEL))
+		return -EINVAL;
+	if ((attr->prog_flags & BPF_F_SAFETY_POLICY) && attr->native_seqs_size)
 		return -EINVAL;
 	/* Component metadata does not replace the program's original type,
 	 * attach or sleepability contract. Stock load and verifier checks below
@@ -3068,6 +3077,8 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, u32 uattr_size)
 	prog->aux->ebpfos_component =
 		!!(attr->prog_flags & BPF_F_EBPFOS_COMPONENT);
 	prog->aux->trusted_kernel = !!(attr->prog_flags & BPF_F_TRUSTED_KERNEL);
+	prog->aux->safety_policy = (attr->prog_flags & BPF_F_SAFETY_POLICY) ?
+		BPF_POLICY_SAFE : BPF_POLICY_LIVEPATCH;
 	prog->aux->ebpfos_load_insn_cnt = attr->insn_cnt;
 	prog->aux->attach_btf = attach_btf;
 	prog->aux->attach_btf_id = attr->attach_btf_id;
@@ -3096,6 +3107,24 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, u32 uattr_size)
 			goto free_prog;
 		}
 		prog->aux->native_seqs_size = attr->native_seqs_size;
+	}
+	/* B3 safe-policy allowlist rows; the verifier checks them against the
+	 * actual BTF at each write site. Copies are bounded by the count.
+	 */
+	if (attr->ebpfos_field_access_cnt) {
+		size_t bytes = array_size(sizeof(struct bpf_ebpfos_field_access),
+					  attr->ebpfos_field_access_cnt);
+
+		if (!bytes)
+			goto free_prog;
+		prog->aux->ebpfos_field_accesses = kvmemdup_bpfptr(
+			make_bpfptr(attr->ebpfos_field_accesses, uattr.is_kernel), bytes);
+		if (IS_ERR(prog->aux->ebpfos_field_accesses)) {
+			err = PTR_ERR(prog->aux->ebpfos_field_accesses);
+			prog->aux->ebpfos_field_accesses = NULL;
+			goto free_prog;
+		}
+		prog->aux->ebpfos_field_access_cnt = attr->ebpfos_field_access_cnt;
 	}
 	/* copy eBPF program license from user space */
 	if (strncpy_from_bpfptr(license,
@@ -5211,6 +5240,7 @@ static int bpf_prog_get_info_by_fd(struct file *file,
 	info.type = prog->type;
 	info.tier = prog->type == BPF_PROG_TYPE_NATIVE ? BPF_PROG_TIER_NATIVE :
 		prog->aux->trusted_kernel ? BPF_PROG_TIER_TRUSTED : BPF_PROG_TIER_VERIFIED;
+	info.safety_policy = prog->aux->safety_policy;
 	info.id = prog->aux->id;
 	info.load_time = prog->aux->load_time;
 	info.created_by_uid = from_kuid_munged(current_user_ns(),

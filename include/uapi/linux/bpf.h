@@ -1336,10 +1336,28 @@ enum bpf_perf_event_type {
 /* CAP_SYS_ADMIN: trust kernel-source bytecode, retaining JIT preparation. */
 #define BPF_F_TRUSTED_KERNEL	(1U << 11)
 
+/* Admission and verification policy profile of the load.
+ *
+ * BPF_F_SAFETY_POLICY selects the non-breaking extension policy ("safe"):
+ * per-service specialization and policy extensions that must not crash the
+ * kernel. It rejects the trusted tier (BPF_F_TRUSTED_KERNEL with it is
+ * -EINVAL), refuses unmodeled native-sequence bodies, and enforces the
+ * static sleepable-call, lock/refcount pairing and field-write allowlist
+ * checks. An unset flag is the kernel evolution policy ("livepatch"):
+ * verified + trusted admission with the existing pre-publish checks,
+ * publication and rollback semantics unchanged.
+ */
+#define BPF_F_SAFETY_POLICY	(1U << 12)
+
 enum bpf_prog_tier {
 	BPF_PROG_TIER_VERIFIED,
 	BPF_PROG_TIER_TRUSTED,
 	BPF_PROG_TIER_NATIVE,
+};
+
+enum bpf_safety_policy {
+	BPF_POLICY_LIVEPATCH,
+	BPF_POLICY_SAFE,
 };
 
 /* link_create.kprobe_multi.flags used in LINK_CREATE command for
@@ -6799,6 +6817,8 @@ struct bpf_prog_info {
 	__u32 attach_btf_obj_id;
 	__u32 attach_btf_id;
 	__u32 tier;
+	/* enum bpf_safety_policy: the admission profile the program loaded under. */
+	__u32 safety_policy;
 	__u32 aot_size;
 	__aligned_u64 aot_elf;
 	__aligned_u64 aot_request;

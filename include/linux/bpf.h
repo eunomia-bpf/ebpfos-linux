@@ -1836,6 +1836,16 @@ struct bpf_prog_aux {
 	bool kprobe_write_ctx;
 	bool ebpfos_component;
 	bool trusted_kernel;
+	/* Load's admission profile: BPF_POLICY_SAFE enforces the static
+	 * sleepable-call, lock/refcount pairing and field-write allowlist
+	 * checks and admits the verified tier only.
+	 */
+	u8 safety_policy;
+	/* Safe-policy field write allowlist (B3): rows copied from the load
+	 * request's ebpfos_field_accesses, validated against vmlinux BTF.
+	 */
+	struct bpf_ebpfos_field_access *ebpfos_field_accesses;
+	u32 ebpfos_field_access_cnt;
 	void *native_seqs;
 	u32 native_seqs_size;
 	struct bpf_native_image *native_image;
