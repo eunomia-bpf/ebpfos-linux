@@ -1001,10 +1001,12 @@ LIBBPF_API int bpf_program__set_ebpfos_field_accesses(
 /* Select the load's admission profile: BPF_POLICY_SAFE sets
  * BPF_F_SAFETY_POLICY (static sleepable, pairing and field-write checks,
  * verified tier only); BPF_POLICY_LIVEPATCH clears it (existing behavior).
- * Must be called before the object is loaded.
+ * POLICY is an enum bpf_safety_policy value; the plain integer keeps this
+ * header usable where the kernel's linux/bpf.h is not the one on the
+ * include path. Must be called before the object is loaded.
  */
 LIBBPF_API int bpf_program__set_safety_policy(struct bpf_program *prog,
-	enum bpf_safety_policy policy);
+	__u32 policy);
 
 /* Per-program log level and log buffer getters/setters.
  * See bpf_object_open_opts comments regarding log_level and log_buf

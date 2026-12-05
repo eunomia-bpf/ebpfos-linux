@@ -10164,8 +10164,7 @@ int bpf_program__set_ebpfos_field_accesses(struct bpf_program *prog,
 	return 0;
 }
 
-int bpf_program__set_safety_policy(struct bpf_program *prog,
-			enum bpf_safety_policy policy)
+int bpf_program__set_safety_policy(struct bpf_program *prog, __u32 policy)
 {
 	if (prog->obj->state >= OBJ_LOADED)
 		return libbpf_err(-EBUSY);
