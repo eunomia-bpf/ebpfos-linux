@@ -17485,6 +17485,28 @@ static int native_call_abi(struct bpf_verifier_env *env,
 
 static bool btf_pointee_is_const(const struct btf *btf, const struct btf_type *pointer);
 
+/* A native result remains untrusted. Only its release may consume the
+ * non-null base pointer. The effects check still has to match the producer
+ * and consume the reference before the call can be admitted.
+ */
+static bool is_native_ref_release_arg(struct bpf_verifier_env *env,
+				      const struct bpf_kfunc_call_arg_meta *meta,
+				      const struct bpf_reg_state *reg, u32 id)
+{
+	const struct bpf_verifier_state *state = env->cur_state;
+	const struct btf_type *decl = meta->func_decl;
+
+	if (!decl || !btf_type_is_func(decl) || meta->btf != btf_vmlinux ||
+	    reg->btf != meta->btf || reg->btf_id != id || !reg->id ||
+	    !tnum_equals_const(reg->var_off, 0) ||
+	    !ebpfos_native_ref_release(btf_name_by_offset(meta->btf, decl->name_off)))
+		return false;
+	for (int i = 0; i < state->acquired_refs; i++)
+		if (state->refs[i].type == REF_TYPE_NATIVE_REF && state->refs[i].id == reg->id)
+			return true;
+	return false;
+}
+
 /* An ops field supplies only its kernel prototype. A byte span needs an
  * explicit provider declaration. Never infer a count from the next scalar.
  */
@@ -17501,6 +17523,12 @@ static int check_safe_native_pointer(struct bpf_verifier_env *env,
 	ptr = btf_type_skip_modifiers(meta->btf, btf_params(meta->func_proto)[i].type, NULL);
 	read_only = btf_pointee_is_const(meta->btf, ptr) ||
 		    kfunc_mem_arg_tag(meta, i, "arg:readonly");
+	if (!i && regno == BPF_REG_1 && size_arg < 0 && !reg->ref_obj_id &&
+	    reg->type == (PTR_TO_BTF_ID | PTR_UNTRUSTED)) {
+		pointee = btf_type_skip_modifiers(meta->btf, ptr->type, &id);
+		if (btf_type_is_struct(pointee) && is_native_ref_release_arg(env, meta, reg, id))
+			return 0;
+	}
 	if (reg->ref_obj_id || reg->type & (PTR_MAYBE_NULL | PTR_UNTRUSTED | MEM_USER |
 					    MEM_PERCPU | MEM_RCU | NON_OWN_REF) ||
 	    (!read_only && type_is_rdonly_mem(reg->type)))
