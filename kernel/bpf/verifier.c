@@ -10131,14 +10131,21 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			return -EACCES;
 		}
 
-		/*
-		 * Accesses to untrusted PTR_TO_MEM are done through probe
-		 * instructions, hence no need to check bounds in that case.
-		 * A livepatch component that stores into such memory keeps the
-		 * native store's plain form: the same untrusted word gave it
-		 * no extent, so there is nothing to bound.
+		/* Fault handling cannot establish the extent of a safe read.
+		 * A zero size means no region is tracked, which the generic
+		 * region check would otherwise allow for probe accesses.
 		 */
 		if (rdonly_untrusted && (t == BPF_READ || (t == BPF_WRITE && livepatch))) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+				if (!reg->mem_size) {
+					verbose(env, "safe policy: untrusted read requires a known memory extent\n");
+					return -EACCES;
+				}
+				err = check_mem_region_access(env, regno, off, size,
+							      reg->mem_size, false);
+				if (err)
+					return err;
+			}
 			note_probe_read_scope(env);
 			/* The kernel supplies this word and the JIT already reads it
 			 * with a fault-handled load. A compiled definition may
