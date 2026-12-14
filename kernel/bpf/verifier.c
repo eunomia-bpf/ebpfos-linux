@@ -10800,6 +10800,12 @@ static int check_buffer_size_reg(struct bpf_verifier_env *env,
 	    cur_regs(env)[pointer_regno].mem_size_id && reg->umax_value) {
 		struct bpf_reg_state *ptr = &cur_regs(env)[pointer_regno];
 
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    (ptr->mem_size_id != reg->id || !tnum_equals_const(ptr->var_off, 0) ||
+		     (access_type == BPF_WRITE && type_is_rdonly_mem(ptr->type)))) {
+			verbose(env, "safe policy: incompatible forwarded buffer\n");
+			return -EACCES;
+		}
 		err = 0;
 	} else {
 		/* Preserve the existing global-argument STACK_POISON policy:
@@ -13470,6 +13476,53 @@ static void native_result_buffer_word(struct bpf_verifier_env *env,
 	mark_stack_slot_scratched(env, spi);
 }
 
+/* Independent entry verification grants the declared span and permissions.
+ * Prove those facts from the caller before using the global summary.
+ */
+static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
+				 u32 i, u32 regno)
+{
+	const struct bpf_subprog_arg_info *arg = &sub->args[i];
+	struct bpf_reg_state *reg = &cur_regs(env)[regno];
+	struct native_arg_scope temporary __free(native_arg) = {};
+	bool read_only = arg->arg_type & MEM_RDONLY;
+	int count;
+
+	if (arg->has_scalar_max) {
+		if (reg->type != SCALAR_VALUE || reg->umax_value > arg->scalar_max)
+			return -EACCES;
+		return mark_chain_precision(env, regno);
+	}
+	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM &&
+	    base_type(arg->arg_type) != ARG_PTR_TO_BTF_ID)
+		return 0;
+	if ((arg->arg_type & PTR_UNTRUSTED) && !arg->nonnull)
+		return 0;
+	if (!type_may_be_null(arg->arg_type) &&
+	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
+		return -EACCES;
+	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM || arg->arg_type & PTR_UNTRUSTED)
+		return 0;
+	if ((!read_only && type_is_rdonly_mem(reg->type)) ||
+	    (reg->type & (MEM_USER | MEM_PERCPU | PTR_UNTRUSTED)))
+		return -EACCES;
+	if (!arg->mem_size_arg) {
+		if (arg->mem_size >= BPF_MAX_VAR_SIZ)
+			return -EACCES;
+		return check_mem_reg(env, reg, regno, arg->mem_size, read_only);
+	}
+
+	/* The count need not follow the buffer or occupy a register. */
+	count = sub->native_frame ?
+		native_call_arg_reg(env, env->prog->aux->btf, &sub->native_abi,
+				    arg->mem_size_arg - 1, &temporary) : arg->mem_size_reg;
+	if (count < 0)
+		return count;
+	if (cur_regs(env)[count].type != SCALAR_VALUE)
+		return -EACCES;
+	return check_kfunc_mem_size_reg(env, &cur_regs(env)[count], count, regno, read_only);
+}
+
 static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				    const struct btf *btf,
 				    struct bpf_reg_state *regs)
@@ -13534,6 +13587,16 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 		 */
 		ret = __check_reg_arg(env, regs, regno, SRC_OP,
 			location ? native_named_input_bytes(btf, location) : 8);
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    bpf_subprog_is_global(env, subprog)) {
+			if (!ret)
+				ret = check_safe_global_arg(env, sub, i, regno);
+			if (ret) {
+				verbose(env, "safe policy: unsatisfied argument contract for %s arg#%u\n",
+					subprog_name(env, subprog), i);
+				return ret == -EFAULT ? ret : -EACCES;
+			}
+		}
 		if (location && location->words == 2) {
 			ret = __check_reg_arg(env, regs, bpf_arg_regno(location->reg + 1), SRC_OP, 8);
 		}
@@ -13850,6 +13913,9 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		}
 	}
 	err = caller_stack ? 0 : btf_check_subprog_call(env, subprog, caller->regs);
+	if (err == -EACCES && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    bpf_subprog_is_global(env, subprog))
+		return err;
 	if (err == -EFAULT)
 		return err;
 	if (bpf_subprog_is_global(env, subprog)) {
