@@ -14443,6 +14443,7 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 {
 	struct bpf_verifier_state *state = env->cur_state, *prev_st;
 	struct bpf_func_state *caller, *callee;
+	const struct bpf_subprog_info *sub;
 	struct bpf_reg_state *r0;
 	bool in_callback_fn;
 	int err;
@@ -14453,6 +14454,16 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 		verbose(env, "safe policy: unbalanced RCU read lock on subprogram return\n");
 		return -EINVAL;
 	}
+	sub = &env->subprog_info[callee->subprogno];
+	/* The hidden buffer already contains the effects of the checked
+	 * stores. Do not export its stack address as a second result.
+	 * A caller reading R0 must still fail the initialization check.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    sub->native_frame && sub->native_abi.result_buffer &&
+	    !callee->in_callback_fn)
+		bpf_mark_reg_not_init(env, &callee->regs[BPF_REG_0]);
+
 	r0 = &callee->regs[BPF_REG_0];
 	if (r0->type == PTR_TO_STACK) {
 		/* technically it's ok to return caller's stack pointer
