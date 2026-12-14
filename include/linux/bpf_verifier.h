@@ -361,6 +361,8 @@ struct bpf_reference_state {
 	 * is used purely to inform the user of a reference leak.
 	 */
 	int insn_idx;
+	/* The verifier frame that acquired this lock under safe admission. */
+	u32 lock_frameno;
 	/* Use to keep track of the source object of a lock, to ensure
 	 * it matches on unlock.
 	 */

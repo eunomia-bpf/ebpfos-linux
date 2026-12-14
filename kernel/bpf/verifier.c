@@ -1480,6 +1480,7 @@ static int acquire_lock_state(struct bpf_verifier_env *env, int insn_idx, enum r
 	s->type = type;
 	s->id = id;
 	s->ptr = ptr;
+	s->lock_frameno = env->prog->aux->safety_policy == BPF_POLICY_SAFE ? state->curframe : 0;
 
 	state->active_locks++;
 	state->active_lock_id = id;
@@ -1532,8 +1533,9 @@ static bool find_reference_state(struct bpf_verifier_state *state, int ptr_id)
 	return false;
 }
 
-static int release_lock_state(struct bpf_verifier_state *state, int type, int id, void *ptr)
+static int release_lock_state(struct bpf_verifier_env *env, int type, int id, void *ptr)
 {
+	struct bpf_verifier_state *state = env->cur_state;
 	void *prev_ptr = NULL;
 	u32 prev_id = 0;
 	int i;
@@ -1541,6 +1543,12 @@ static int release_lock_state(struct bpf_verifier_state *state, int type, int id
 	for (i = 0; i < state->acquired_refs; i++) {
 		if (state->refs[i].type == type && state->refs[i].id == id &&
 		    state->refs[i].ptr == ptr) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    state->refs[i].lock_frameno != state->curframe) {
+				verbose(env, "safe policy: cannot release an inherited lock acquired at insn %d\n",
+					state->refs[i].insn_idx);
+				return -EINVAL;
+			}
 			release_reference_state(state, i);
 			state->active_locks--;
 			/* Reassign active lock (id, ptr). */
@@ -11024,10 +11032,9 @@ static int process_spin_lock(struct bpf_verifier_env *env, int regno, int flags)
 			verbose(env, "%s_unlock cannot be out of order\n", lock_str);
 			return -EINVAL;
 		}
-		if (release_lock_state(cur, type, reg->id, ptr)) {
-			verbose(env, "%s_unlock of different lock\n", lock_str);
-			return -EINVAL;
-		}
+		err = release_lock_state(env, type, reg->id, ptr);
+		if (err)
+			return err;
 
 		invalidate_non_owning_refs(env);
 	}
@@ -14484,8 +14491,22 @@ static int check_reference_leak(struct bpf_verifier_env *env, bool exception_exi
 	bool refs_lingering = false;
 	int i;
 
-	if (!exception_exit && cur_func(env)->frameno)
+	if (!exception_exit && cur_func(env)->frameno) {
+		if (!state->active_locks || env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+			return 0;
+
+		/* A later call can reuse this frame number. Its locks must be gone. */
+		for (i = 0; i < state->acquired_refs; i++) {
+			const struct bpf_reference_state *ref = &state->refs[i];
+
+			if (!(ref->type & REF_TYPE_LOCK_MASK) || ref->lock_frameno != state->curframe)
+				continue;
+			verbose(env, "safe policy: returning with a local lock acquired at insn %d\n",
+				ref->insn_idx);
+			return -EINVAL;
+		}
 		return 0;
+	}
 
 	for (i = 0; i < state->acquired_refs; i++) {
 		if (state->refs[i].type != REF_TYPE_PTR)
@@ -18304,7 +18325,7 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 				name);
 			return -EINVAL;
 		}
-		return release_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
+		return release_lock_state(env, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
 	}
 
 	/* B2: refcount acquire/release pairing by name. */
