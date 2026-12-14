@@ -159,4 +159,23 @@ static const struct ebpfos_ref_pair {
 	{ "dget_parent", "dput" },
 };
 
+/* Call admission and reference tracking must recognize the same symbols. */
+static __always_inline bool
+ebpfos_native_ref_acquire(const char *name)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(ebpfos_ref_pairs); i++)
+		if (!strcmp(name, ebpfos_ref_pairs[i].acquire))
+			return true;
+	return false;
+}
+
+static __always_inline bool
+ebpfos_native_ref_release(const char *name)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(ebpfos_ref_pairs); i++)
+		if (!strcmp(name, ebpfos_ref_pairs[i].release))
+			return true;
+	return false;
+}
+
 #endif /* _KERNEL_BPF_EBPFOS_POLICY_H */
