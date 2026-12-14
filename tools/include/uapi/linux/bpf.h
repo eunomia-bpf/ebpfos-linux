@@ -1570,7 +1570,7 @@ enum {
 /* A field write declaration for BPF_F_EBPFOS_COMPONENT programs.
  * BTF IDs refer to the kernel attachment BTF (vmlinux without a module).
  * func_info_idx identifies exactly one function in the load's func_info;
- * its authority is checked before verification, never shared with callees.
+ * the verifier checks each write against the writing function under safe policy.
  */
 struct bpf_ebpfos_field_access {
 	__u32 btf_id;
