@@ -414,6 +414,9 @@ struct bpf_func_state {
 	u32 callback_depth;
 	/* Safe callees must preserve the caller's RCU read-side sections. */
 	u32 inherited_rcu_locks;
+	/* Exact caller stack address required at exit. Zero offset disables it. */
+	u32 result_stack_frame;
+	s32 result_stack_off;
 
 	/* The following fields should be last. See copy_func_state() */
 	/* The state of the stack. Each element of the array describes BPF_REG_SIZE
