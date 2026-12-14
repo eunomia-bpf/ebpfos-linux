@@ -7958,6 +7958,29 @@ static int libbpf_prepare_prog_load(struct bpf_program *prog,
 
 static void fixup_verifier_log(struct bpf_program *prog, char *buf, size_t buf_sz);
 
+/* The section belongs to the object, but only programs with a native
+ * marker need it. Include appended subprograms and retain the complete
+ * section for each consumer because marker offsets are object-relative.
+ */
+static void set_prog_native_seqs(const struct bpf_program *prog,
+				 struct bpf_prog_load_opts *attr)
+{
+	const struct bpf_object *obj = prog->obj;
+	size_t i;
+
+	if (!obj->native_seqs_size || attr->native_seqs || attr->native_seqs_size)
+		return;
+	for (i = 0; i < prog->insns_cnt; i++) {
+		const struct bpf_insn *insn = &prog->insns[i];
+
+		if (is_call_insn(insn) && insn->src_reg == BPF_PSEUDO_NATIVE_SEQ) {
+			attr->native_seqs = obj->native_seqs;
+			attr->native_seqs_size = obj->native_seqs_size;
+			return;
+		}
+	}
+}
+
 static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog,
 				struct bpf_insn *insns, int insns_cnt,
 				const char *license, __u32 kern_version, int *prog_fd)
@@ -8069,6 +8092,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		return 0;
 	}
 
+	set_prog_native_seqs(prog, &load_attr);
 retry_load:
 	/* if log_level is zero, we don't request logs initially even if
 	 * custom log_buf is specified; if the program load fails, then we'll
@@ -8101,8 +8125,6 @@ retry_load:
 	load_attr.log_size = log_buf_size;
 	load_attr.log_level = log_level;
 
-	load_attr.native_seqs = obj->native_seqs;
-	load_attr.native_seqs_size = obj->native_seqs_size;
 	ret = bpf_prog_load(prog->type, prog_name, license, insns, insns_cnt, &load_attr);
 	if (ret >= 0) {
 		if (log_level && own_log_buf) {
@@ -10250,8 +10272,10 @@ int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts
 		return libbpf_err(-EINVAL);
 
 	obj = prog->obj;
-	attr.native_seqs = OPTS_GET(opts, native_seqs, NULL) ?: obj->native_seqs;
-	attr.native_seqs_size = OPTS_GET(opts, native_seqs_size, 0) ?: obj->native_seqs_size;
+	if (OPTS_GET(opts, native_seqs, NULL) || OPTS_GET(opts, native_seqs_size, 0)) {
+		attr.native_seqs = OPTS_GET(opts, native_seqs, NULL) ?: obj->native_seqs;
+		attr.native_seqs_size = OPTS_GET(opts, native_seqs_size, 0) ?: obj->native_seqs_size;
+	}
 	if (obj->state < OBJ_PREPARED)
 		return libbpf_err(-EINVAL);
 
@@ -10342,6 +10366,7 @@ int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts
 	 * for RODATA maps here to avoid mutating the object's state. Callers can bind the
 	 * required maps themselves using bpf_prog_bind_map().
 	 */
+	set_prog_native_seqs(prog, &attr);
 	fd = bpf_prog_load(prog->type, prog->name, obj->license, prog->insns, prog->insns_cnt,
 			   &attr);
 
