@@ -3177,8 +3177,10 @@ static int bpf_add_kfunc_desc(struct bpf_verifier_env *env, u32 func_id,
 		desc->imm = func_id;
 		desc->kop = kfunc.kop;
 	} else {
+		const char *name = kfunc.name;
+		char *source_name = NULL;
+
 		if ((s16)offset == BPF_BTF_SOURCE) {
-			char *name;
 			const char *target = btf_find_decl_tag_value(kfunc.btf,
 				btf_type_by_id(kfunc.btf, kfunc.id), -1, "ksym:name:");
 			size_t length;
@@ -3186,18 +3188,18 @@ static int bpf_add_kfunc_desc(struct bpf_verifier_env *env, u32 func_id,
 			length = IS_ERR(target) ? bpf_core_essential_name_len(kfunc.name) : strlen(target);
 			if (IS_ERR(target))
 				target = kfunc.name;
-			name = kstrndup(target, length, GFP_KERNEL);
-			if (!name) {
+			source_name = kstrndup(target, length, GFP_KERNEL);
+			if (!source_name) {
 				err = -ENOMEM;
 				goto err_remove_desc;
 			}
-			addr = kallsyms_lookup_name(name);
-			kfree(name);
-			/* Module calls keep their BTF/module reference path. */
-
-		} else {
-			addr = kallsyms_lookup_name(kfunc.name);
+			name = source_name;
 		}
+		addr = kallsyms_lookup_name(name);
+		if (prog_aux->safety_policy == BPF_POLICY_SAFE &&
+		    ebpfos_fn_is_sleepable(kfunc.btf, btf_type_by_id(kfunc.btf, func_id), name))
+			desc->flags |= KF_SLEEPABLE;
+		kfree(source_name);
 		if (!addr) {
 			verbose(env, "cannot find address for kernel function %s\n",
 				kfunc.name);
@@ -13097,6 +13099,8 @@ static int setup_func_entry(struct bpf_verifier_env *env, int subprog, int calls
 			callsite,
 			state->curframe + 1 /* frameno within this callchain */,
 			subprog /* subprog number within this prog */);
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+		callee->inherited_rcu_locks = state->active_rcu_locks;
 	err = set_callee_state_cb(env, caller, callee, callsite);
 	if (err)
 		goto err_out;
@@ -14284,6 +14288,11 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 	int err;
 
 	callee = state->frame[state->curframe];
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    state->active_rcu_locks != callee->inherited_rcu_locks) {
+		verbose(env, "safe policy: unbalanced RCU read lock on subprogram return\n");
+		return -EINVAL;
+	}
 	r0 = &callee->regs[BPF_REG_0];
 	if (r0->type == PTR_TO_STACK) {
 		/* technically it's ok to return caller's stack pointer
@@ -18272,7 +18281,7 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
  */
 static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					    struct btf *btf,
-					    const struct btf_type *prototype,
+					    const struct bpf_kfunc_desc *desc,
 					    const struct btf_type *declaration)
 {
 	const char *name;
@@ -18286,8 +18295,9 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 	if (!name || !*name)
 		return 0;
 
-	/* B1: the compiler's fn:sleepable tag on the callee's BTF FUNC. */
-	if (ebpfos_fn_is_sleepable(btf, declaration) &&
+	/* Resolved callx targets have no direct-call descriptor. */
+	if ((desc ? desc->flags & KF_SLEEPABLE :
+	     ebpfos_fn_is_sleepable(btf, declaration, name)) &&
 	    !in_sleepable_context(env)) {
 		verbose(env, "safe policy: sleepable native call %s in %s\n",
 			name, non_sleepable_context_description(env));
@@ -18369,7 +18379,7 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
 			owner, bpf_verifier_subprog_name(env, owner));
 	}
 	if (!err)
-		err = check_ebpfos_safe_native_effects(env, btf, prototype, declaration);
+		err = check_ebpfos_safe_native_effects(env, btf, desc, declaration);
 	return err;
 }
 
@@ -18423,6 +18433,13 @@ int bpf_fetch_kfunc_arg_meta(struct bpf_verifier_env *env,
 	if (env->prog->aux->kfunc_tab)
 		meta->desc = find_kfunc_desc(env->prog, func_id, offset);
 
+	/* Feed the resolved effect to the CFG walk even for native calls.
+	 * merge_callee_effects() carries it up BPF-to-BPF call edges before
+	 * global functions are verified independently of their callers.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && meta->desc)
+		meta->kfunc_flags = meta->desc->flags & KF_SLEEPABLE;
+
 	if (!kfunc.flags || !btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog)) {
 		/* The administrator's source component may use an ordinary native
 		 * entry with the same prototype contract as a typed callback. A
@@ -18432,7 +18449,7 @@ int bpf_fetch_kfunc_arg_meta(struct bpf_verifier_env *env,
 		return 0;
 	}
 
-	meta->kfunc_flags = *kfunc.flags;
+	meta->kfunc_flags |= *kfunc.flags;
 
 	return 0;
 }
@@ -18967,6 +18984,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 
 		if (env->cur_state->active_rcu_locks == 0) {
 			verbose(env, "unmatched rcu read unlock (kernel function %s)\n", func_name);
+			return -EINVAL;
+		}
+		/* A later re-acquire cannot restore the caller's original section. */
+		if (env->cur_state->active_rcu_locks <= cur_func(env)->inherited_rcu_locks) {
+			verbose(env, "safe policy: cannot release an inherited RCU read lock\n");
 			return -EINVAL;
 		}
 		if (--env->cur_state->active_rcu_locks == 0) {
