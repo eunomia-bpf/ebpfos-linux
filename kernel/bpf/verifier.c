@@ -8265,6 +8265,17 @@ static int check_generic_ptr_alignment(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* A native word can encode an address, but it carries no verified object
+ * bounds or lifetime. Only livepatch may use it as a memory operand.
+ */
+static bool is_livepatch_address_word(const struct bpf_verifier_env *env,
+				      const struct bpf_reg_state *reg)
+{
+	return reg->type == SCALAR_VALUE && reg->address_word &&
+	       env->prog->aux->ebpfos_component &&
+	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
+}
+
 static int check_ptr_alignment(struct bpf_verifier_env *env,
 			       const struct bpf_reg_state *reg, int off,
 			       int size, bool strict_alignment_once)
@@ -8276,8 +8287,7 @@ static int check_ptr_alignment(struct bpf_verifier_env *env,
 	 * x86 native word accesses, including locked atomics, need no numeric
 	 * alignment promise. Keep stack/spill and other pointer models intact.
 	 */
-	if (IS_ENABLED(CONFIG_X86_64) && env->prog->aux->ebpfos_component &&
-	    reg->type == SCALAR_VALUE && reg->address_word)
+	if (IS_ENABLED(CONFIG_X86_64) && is_livepatch_address_word(env, reg))
 		strict = false;
 
 	switch (reg->type) {
@@ -10299,8 +10309,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 	} else if (reg->type == PTR_TO_ARENA) {
 		if (t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown(env, regs, value_regno);
-	} else if (reg->type == SCALAR_VALUE && reg->address_word &&
-		   env->prog->aux->ebpfos_component) {
+	} else if (is_livepatch_address_word(env, reg)) {
 		/* A compiled definition dereferences an address it read out of
 		 * kernel memory, exactly as the native function's own load did.
 		 * The word arrived through an option-A probe-safe read, so the
