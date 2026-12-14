@@ -3059,8 +3059,6 @@ static bool ebpfos_kfunc_is_native_unlock(struct bpf_verifier_env *env,
 	struct bpf_kfunc_meta kfunc;
 	const char *name;
 
-	if (!env->prog->aux->kfunc_tab)
-		return false;
 	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
 		return false;
 	name = kfunc.name;
@@ -3077,8 +3075,6 @@ static bool ebpfos_native_unlock_same(struct bpf_verifier_env *env,
 {
 	struct bpf_kfunc_meta kfunc;
 
-	if (!env->prog->aux->kfunc_tab)
-		return false;
 	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
 		return false;
 	const char *acquired = kfunc.name ? ebpfos_native_lock_pair(kfunc.name) : NULL;
@@ -6015,12 +6011,47 @@ static int add_subprog_and_kfunc(struct bpf_verifier_env *env)
 	return 0;
 }
 
+/* Local calls and callbacks share this program's verification. For external
+ * calls require a base-kernel contract. A source declaration, a sleepability
+ * tag or a matching prototype alone cannot establish the callee's tier.
+ */
+static const char *safe_unverified_target(struct bpf_verifier_env *env,
+					  const struct bpf_insn *insn, bool indirect)
+{
+	struct bpf_kfunc_meta kfunc;
+	const char *name;
+
+	if (!insn->src_reg && insn->imm == BPF_FUNC_tail_call)
+		return "<tail call>";
+	if (insn->src_reg != BPF_PSEUDO_KFUNC_CALL)
+		return NULL;
+	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
+		return "<unresolved>";
+	name = kfunc.name;
+	if (kfunc.btf != btf_vmlinux)
+		return name;
+	if (btf_kfunc_is_registered(kfunc.btf, kfunc.id)) {
+		/* Only native providers expose their actual C ABI without
+		 * direct-call fixups or implicit arguments.
+		 */
+		if (indirect && !ebpfos_native_kfunc(kfunc.id))
+			return name;
+		return btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog) ? NULL : name;
+	}
+	if (ebpfos_blocking_primitive(name) ||
+	    ebpfos_native_lock_acquire(name) || ebpfos_native_lock_release(name) ||
+	    ebpfos_native_ref_acquire(name) || ebpfos_native_ref_release(name))
+		return NULL;
+	return name;
+}
+
 static int check_subprogs(struct bpf_verifier_env *env)
 {
 	int i, subprog_start, subprog_end, off, cur_subprog = 0;
 	struct bpf_subprog_info *subprog = env->subprog_info;
 	struct bpf_insn *insn = env->prog->insnsi;
 	int insn_cnt = env->prog->len;
+	int boundary_err = 0;
 
 	/* now check that all jumps are within the same subprog */
 	subprog_start = subprog[cur_subprog].start;
@@ -6046,8 +6077,19 @@ static int check_subprogs(struct bpf_verifier_env *env)
 			subprog[cur_subprog].has_ld_abs = true;
 		if (BPF_CLASS(code) != BPF_JMP && BPF_CLASS(code) != BPF_JMP32)
 			goto next;
-		if (BPF_OP(code) == BPF_CALL)
+		if (BPF_OP(code) == BPF_CALL) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    BPF_SRC(code) != BPF_X) {
+				const char *target = safe_unverified_target(env, &insn[i], false);
+
+				if (target) {
+					verbose(env, "safe policy: func#%d insn %d verified -> unverified: %s\n",
+						cur_subprog, i, target);
+					boundary_err = -EACCES;
+				}
+			}
 			goto next;
+		}
 		if (BPF_OP(code) == BPF_EXIT) {
 			subprog[cur_subprog].exit_idx = i;
 			goto next;
@@ -6076,7 +6118,7 @@ next:
 				subprog_end = subprog[cur_subprog + 1].start;
 		}
 	}
-	return 0;
+	return boundary_err;
 }
 
 /*
@@ -10833,6 +10875,12 @@ static int check_buffer_size_reg(struct bpf_verifier_env *env,
 	    cur_regs(env)[pointer_regno].mem_size_id && reg->umax_value) {
 		struct bpf_reg_state *ptr = &cur_regs(env)[pointer_regno];
 
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    (ptr->mem_size_id != reg->id || !tnum_equals_const(ptr->var_off, 0) ||
+		     (access_type == BPF_WRITE && type_is_rdonly_mem(ptr->type)))) {
+			verbose(env, "safe policy: incompatible forwarded buffer\n");
+			return -EACCES;
+		}
 		err = 0;
 	} else {
 		/* Preserve the existing global-argument STACK_POISON policy:
@@ -10893,8 +10941,8 @@ static int check_mem_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg
 	return err;
 }
 
-static int check_kfunc_mem_size_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg,
-				    u32 regno, u32 pointer_regno, bool read_only)
+static int check_call_mem_size_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg,
+				   u32 regno, u32 pointer_regno, bool read_only, bool global_call)
 {
 	struct bpf_reg_state *mem_reg = &cur_regs(env)[pointer_regno];
 	bool may_be_null = type_may_be_null(mem_reg->type);
@@ -10912,10 +10960,10 @@ static int check_kfunc_mem_size_reg(struct bpf_verifier_env *env, struct bpf_reg
 	}
 
 	err = check_buffer_size_reg(env, reg, regno, pointer_regno,
-				    BPF_READ, true, &meta, false);
+				    BPF_READ, true, &meta, global_call);
 	if (!err && !read_only)
 		err = check_buffer_size_reg(env, reg, regno, pointer_regno,
-					    BPF_WRITE, true, &meta, false);
+					    BPF_WRITE, true, &meta, global_call);
 
 	if (may_be_null)
 		*mem_reg = saved_reg;
@@ -13441,6 +13489,53 @@ static const struct btf_type *native_callable_proto(struct btf *btf, u32 id,
 	return type && btf_type_is_func_proto(type) ? type : NULL;
 }
 
+/* Independent entry verification grants the declared span and permissions.
+ * Prove those facts from the caller before using the global summary.
+ */
+static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
+				 u32 i, u32 regno)
+{
+	const struct bpf_subprog_arg_info *arg = &sub->args[i];
+	struct bpf_reg_state *reg = &cur_regs(env)[regno];
+	struct native_arg_scope temporary __free(native_arg) = {};
+	bool read_only = arg->arg_type & MEM_RDONLY;
+	int count;
+
+	if (arg->has_scalar_max) {
+		if (reg->type != SCALAR_VALUE || reg->umax_value > arg->scalar_max)
+			return -EACCES;
+		return mark_chain_precision(env, regno);
+	}
+	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM &&
+	    base_type(arg->arg_type) != ARG_PTR_TO_BTF_ID)
+		return 0;
+	if ((arg->arg_type & PTR_UNTRUSTED) && !arg->nonnull)
+		return 0;
+	if (!type_may_be_null(arg->arg_type) &&
+	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
+		return -EACCES;
+	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM || arg->arg_type & PTR_UNTRUSTED)
+		return 0;
+	if ((!read_only && type_is_rdonly_mem(reg->type)) ||
+	    (reg->type & (MEM_USER | MEM_PERCPU | PTR_UNTRUSTED)))
+		return -EACCES;
+	if (!arg->mem_size_arg) {
+		if (arg->mem_size >= BPF_MAX_VAR_SIZ)
+			return -EACCES;
+		return check_mem_reg(env, reg, regno, arg->mem_size, read_only);
+	}
+
+	/* The count need not follow the buffer or occupy a register. */
+	count = sub->native_frame ?
+		native_call_arg_reg(env, env->prog->aux->btf, &sub->native_abi,
+				    arg->mem_size_arg - 1, &temporary) : arg->mem_size_reg;
+	if (count < 0)
+		return count;
+	if (cur_regs(env)[count].type != SCALAR_VALUE)
+		return -EACCES;
+	return check_call_mem_size_reg(env, &cur_regs(env)[count], count, regno, read_only, true);
+}
+
 /* A callee may write through a writable memory argument, so the caller's
  * stack bytes it can reach hold unknown values after the call. This is the
  * call's state transition, never a refusal. The access check that also
@@ -13572,6 +13667,16 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 		 */
 		ret = __check_reg_arg(env, regs, regno, SRC_OP,
 			location ? native_named_input_bytes(btf, location) : 8);
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    bpf_subprog_is_global(env, subprog)) {
+			if (!ret)
+				ret = check_safe_global_arg(env, sub, i, regno);
+			if (ret) {
+				verbose(env, "safe policy: unsatisfied argument contract for %s arg#%u\n",
+					subprog_name(env, subprog), i);
+				return ret == -EFAULT ? ret : -EACCES;
+			}
+		}
 		if (location && location->words == 2) {
 			ret = __check_reg_arg(env, regs, bpf_arg_regno(location->reg + 1), SRC_OP, 8);
 		}
@@ -13888,6 +13993,9 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		}
 	}
 	err = caller_stack ? 0 : btf_check_subprog_call(env, subprog, caller->regs);
+	if (err == -EACCES && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    bpf_subprog_is_global(env, subprog))
+		return err;
 	if (err == -EFAULT)
 		return err;
 	if (bpf_subprog_is_global(env, subprog)) {
@@ -17360,12 +17468,16 @@ static int kfunc_arg_size_index(const struct bpf_kfunc_call_arg_meta *meta,
 {
 	const char *value = btf_find_decl_tag_value(meta->btf,
 			kfunc_arg_contract(meta), arg, "arg:sz:");
+	const struct btf_type *count;
 	u32 index;
 
-
 	if (IS_ERR(value))
-		return -1;
-	kstrtouint(value, 10, &index);
+		return PTR_ERR(value) == -ENOENT ? -1 : -EINVAL;
+	if (kstrtouint(value, 10, &index) || index >= nargs || index == arg)
+		return -EINVAL;
+	count = btf_type_skip_modifiers(meta->btf, btf_params(meta->func_proto)[index].type, NULL);
+	if (!count || !btf_type_is_int(count) || count->size > sizeof(u64))
+		return -EINVAL;
 	return index;
 }
 
@@ -17536,6 +17648,90 @@ static int native_call_abi(struct bpf_verifier_env *env,
 	return 0;
 }
 
+static bool btf_pointee_is_const(const struct btf *btf, const struct btf_type *pointer);
+
+/* A native result remains untrusted. Only its release may consume the
+ * non-null base pointer. The effects check still has to match the producer
+ * and consume the reference before the call can be admitted.
+ */
+static bool is_native_ref_release_arg(struct bpf_verifier_env *env,
+				      const struct bpf_kfunc_call_arg_meta *meta,
+				      const struct bpf_reg_state *reg, u32 id)
+{
+	const struct bpf_verifier_state *state = env->cur_state;
+	const struct btf_type *decl = meta->func_decl;
+
+	if (!decl || !btf_type_is_func(decl) || meta->btf != btf_vmlinux ||
+	    reg->btf != meta->btf || reg->btf_id != id || !reg->id ||
+	    !tnum_equals_const(reg->var_off, 0) ||
+	    !ebpfos_native_ref_release(btf_name_by_offset(meta->btf, decl->name_off)))
+		return false;
+	for (int i = 0; i < state->acquired_refs; i++)
+		if (state->refs[i].type == REF_TYPE_NATIVE_REF && state->refs[i].id == reg->id)
+			return true;
+	return false;
+}
+
+/* An ops field supplies only its kernel prototype. A byte span needs an
+ * explicit provider declaration. Never infer a count from the next scalar.
+ */
+static int check_safe_native_pointer(struct bpf_verifier_env *env,
+				     struct bpf_kfunc_call_arg_meta *meta,
+				     const struct bpf_native_abi *abi,
+				     u32 i, u32 regno, int size_arg, bool nullable)
+{
+	const struct btf_type *ptr, *pointee;
+	struct bpf_reg_state *reg = &cur_regs(env)[regno];
+	bool read_only;
+	u32 id;
+
+	ptr = btf_type_skip_modifiers(meta->btf, btf_params(meta->func_proto)[i].type, NULL);
+	read_only = btf_pointee_is_const(meta->btf, ptr) ||
+		    kfunc_mem_arg_tag(meta, i, "arg:readonly");
+	if (!i && regno == BPF_REG_1 && size_arg < 0 && !reg->ref_obj_id &&
+	    reg->type == (PTR_TO_BTF_ID | PTR_UNTRUSTED)) {
+		pointee = btf_type_skip_modifiers(meta->btf, ptr->type, &id);
+		if (btf_type_is_struct(pointee) && is_native_ref_release_arg(env, meta, reg, id))
+			return 0;
+	}
+	if (reg->ref_obj_id || reg->type & (PTR_MAYBE_NULL | PTR_UNTRUSTED | MEM_USER |
+					    MEM_PERCPU | MEM_RCU | NON_OWN_REF) ||
+	    (!read_only && type_is_rdonly_mem(reg->type)))
+		return -EACCES;
+	if (bpf_register_is_null(reg) && !nullable)
+		return -EACCES;
+	if (size_arg >= 0) {
+		struct native_arg_scope temporary __free(native_arg) = {};
+		struct bpf_call_arg_meta range = {};
+		struct bpf_reg_state *count;
+		int n, err;
+
+		n = abi ? native_call_arg_reg(env, meta->btf, abi, size_arg, &temporary) :
+			  bpf_arg_regno(size_arg);
+		if (n < 0)
+			return n;
+		count = &cur_regs(env)[n];
+		if (count->type != SCALAR_VALUE ||
+		    (base_type(reg->type) == PTR_TO_MEM && reg->mem_size_id &&
+		     (reg->mem_size_id != count->id || !tnum_equals_const(reg->var_off, 0))))
+			return -EACCES;
+		err = check_buffer_size_reg(env, count, n, regno, BPF_READ, true, &range, false);
+		if (err || read_only)
+			return err;
+		return check_buffer_size_reg(env, count, n, regno, BPF_WRITE, true, &range, false);
+	}
+
+	if (bpf_register_is_null(reg))
+		return 0;
+	pointee = btf_type_skip_modifiers(meta->btf, ptr->type, &id);
+	if (!btf_type_is_struct(pointee) || base_type(reg->type) != PTR_TO_BTF_ID ||
+	    !is_trusted_reg(reg) || !tnum_is_const(reg->var_off) || reg->var_off.value > INT_MAX ||
+	    !btf_struct_ids_match(&env->log, reg->btf, reg->btf_id, reg->var_off.value,
+				  meta->btf, id, false))
+		return -EACCES;
+	return 0;
+}
+
 static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_arg_meta *meta,
 			    int insn_idx, struct bpf_reg_state *native_result,
 			    u32 *native_result_size)
@@ -17553,6 +17749,8 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 	ret = native_call_named_args(env, meta->btf, meta->func_proto,
 		meta->func_decl ?: btf_type_by_id(meta->btf, meta->func_id), &nargs);
 	if (ret) return ret;
+	if (meta->func_id == U32_MAX && nargs != btf_type_vlen(meta->func_proto))
+		return -EACCES;
 	if (native) {
 		ret = native_call_abi(env, meta, &abi);
 		if (ret) return ret;
@@ -17629,6 +17827,8 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 
 		t = btf_type_skip_modifiers(btf, args[i].type, NULL);
 		size_arg = kfunc_arg_size_index(meta, i, nargs);
+		if (size_arg < -1)
+			return size_arg;
 		nullable = kfunc_mem_arg_tag(meta, i, "arg:nullable");
 		address = kfunc_mem_arg_tag(meta, i, "arg:address");
 
@@ -17688,12 +17888,20 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 			verbose(env, "Unrecognized arg#%d type %s\n", i, btf_type_str(t));
 			return -EINVAL;
 		}
-		if (address) {
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    (meta->func_id == U32_MAX || size_arg >= 0)) {
+			ret = check_reg_arg(env, regno, SRC_OP);
+			if (!ret && (!address || size_arg >= 0))
+				ret = check_safe_native_pointer(env, meta, native ? &abi : NULL,
+								i, regno, size_arg, nullable);
+			if (ret) {
+				verbose(env, "safe policy: incompatible native pointer arg#%u\n", i);
+				return ret;
+			}
 			continue;
 		}
-
-
-
+		if (address)
+			continue;
 
 		if (reg->ref_obj_id) {
 			if (is_kfunc_release(meta) && meta->ref_obj_id) {
@@ -17709,9 +17917,6 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 
 		ref_t = btf_type_skip_modifiers(btf, t->type, &ref_id);
 		ref_tname = btf_name_by_offset(btf, ref_t->name_off);
-		if (meta->func_id == U32_MAX && btf_type_is_func_proto(ref_t)) {
-			continue;
-		}
 		if (size_arg >= 0) {
 			continue;
 		}
@@ -18024,8 +18229,8 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 
 			int read_only = kfunc_mem_arg_tag(meta, i, "arg:readonly");
 			if (!bpf_register_is_null(buff_reg) || !is_kfunc_arg_nullable(meta->btf, buff_arg)) {
-				ret = check_kfunc_mem_size_reg(env, size_reg, count_regno,
-							    regno, read_only);
+				ret = check_call_mem_size_reg(env, size_reg, count_regno,
+							   regno, read_only, false);
 
 				if (ret < 0) {
 					verbose(env, "arg#%d arg#%d memory, len pair leads to invalid memory access\n", i, i + 1);
@@ -18254,6 +18459,18 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
 	struct bpf_native_abi abi = {};
 	int err;
 
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		if (!btf || !btf_is_kernel(btf) || !prototype) {
+			verbose(env, "safe policy: missing kernel call prototype\n");
+			return -EACCES;
+		}
+		/* Bare prototypes have no FUNC declaration or argument tags. */
+		meta.func_decl = declaration ?: prototype;
+		err = check_kfunc_args(env, &meta, env->insn_idx, &native_result,
+				       &native_result_size);
+		if (err)
+			return err;
+	}
 	/* Missing metadata carries no pointer or result-shape facts. Keep the
 	 * native ABI call and its possible RAX/RDX result as unknown scalars.
 	 */
@@ -18266,11 +18483,8 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
 		cur_aux(env)->returns_two_regs = true;
 		return 0;
 	}
-	/* Ordinary Native calls do not have a registered kfunc effect contract.
-	 * Its argument checker formerly ran here with its error discarded.
-	 * Retain only the ABI result facts needed by subsequent instructions.
-	 */
-	if (env->subprog_info[cur_func(env)->subprogno].native_frame &&
+	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE &&
+	    env->subprog_info[cur_func(env)->subprogno].native_frame &&
 	    !native_call_abi(env, &meta, &abi) && abi.result_buffer) {
 		native_result = regs[BPF_REG_1];
 		native_result_size = abi.args[0].size;
@@ -18304,6 +18518,67 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* Use the native pointer's existing ID. Setting ref_obj_id here would
+ * also make an untrusted native result trusted by is_trusted_reg().
+ */
+static u32 native_ref_id(const struct bpf_reg_state *reg)
+{
+	if (base_type(reg->type) != PTR_TO_BTF_ID || !tnum_equals_const(reg->var_off, 0))
+		return 0;
+	return reg->id;
+}
+
+static int check_native_ref(struct bpf_verifier_env *env, const char *name, u32 arg_id)
+{
+	struct bpf_verifier_state *state = env->cur_state;
+	bool release = false;
+
+	for (int i = 0; i < ARRAY_SIZE(ebpfos_ref_pairs); i++) {
+		const struct ebpfos_ref_pair *pair = &ebpfos_ref_pairs[i];
+		struct bpf_reference_state *ref;
+
+		if (!strcmp(name, pair->acquire)) {
+			u32 id = pair->holds_argument ? arg_id : native_ref_id(&cur_regs(env)[BPF_REG_0]);
+
+			if (!id) {
+				verbose(env, "safe policy: %s requires a tracked object\n", name);
+				return -EINVAL;
+			}
+			ref = acquire_reference_state(env, env->insn_idx);
+			if (!ref)
+				return -ENOMEM;
+			ref->type = REF_TYPE_NATIVE_REF;
+			ref->id = id;
+			ref->ptr = (void *)pair->acquire;
+			return 0;
+		}
+		if (strcmp(name, pair->release))
+			continue;
+		release = true;
+		for (int j = 0; j < state->acquired_refs; j++) {
+			ref = &state->refs[j];
+			if (ref->type != REF_TYPE_NATIVE_REF || ref->id != arg_id ||
+			    ref->ptr != pair->acquire)
+				continue;
+			release_reference_state(state, j);
+			if (!pair->holds_argument) {
+				struct bpf_func_state *frame;
+				struct bpf_reg_state *reg;
+
+				bpf_for_each_reg_in_vstate(state, frame, reg, ({
+					if (base_type(reg->type) == PTR_TO_BTF_ID && reg->id == arg_id)
+						mark_reg_invalid(env, reg);
+				}));
+			}
+			return 0;
+		}
+	}
+	if (!release)
+		return 0;
+	verbose(env, "safe policy: %s without a matching reference to this object\n", name);
+	return -EINVAL;
+}
+
 /* Safe-policy static effects of one native (kernel BTF FUNC) call: B1
  * sleepable rejection in atomic context, B2 lock/refcount pairing through
  * the reference state. The livepatch policy never enters here.
@@ -18316,10 +18591,11 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
 static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					    struct btf *btf,
 					    const struct bpf_kfunc_desc *desc,
-					    const struct btf_type *declaration)
+					    const struct btf_type *declaration,
+					    u32 arg_id)
 {
 	const char *name;
-	bool lock, unlock, ref, unref;
+	bool lock, unlock;
 
 	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
 		return 0;
@@ -18365,33 +18641,7 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 		return release_lock_state(env, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
 	}
 
-	/* B2: refcount acquire/release pairing by name. */
-	ref = ebpfos_native_ref_acquire(name);
-	unref = ebpfos_native_ref_release(name);
-	if (ref || unref) {
-		struct bpf_reference_state *s;
-
-		if (ref) {
-			s = acquire_reference_state(env, env->insn_idx);
-			if (!s)
-				return -ENOMEM;
-			s->type = REF_TYPE_NATIVE_REF;
-			s->id = ++env->id_gen;
-			s->ptr = (void *)name;
-			return 0;
-		}
-		for (int i = 0; i < env->cur_state->acquired_refs; i++) {
-			s = &env->cur_state->refs[i];
-			if (s->type == REF_TYPE_NATIVE_REF && s->ptr == (void *)name) {
-				release_reference_state(env->cur_state, i);
-				return 0;
-			}
-		}
-		verbose(env, "safe policy: %s without a matching acquire in this function\n",
-			name);
-		return -EINVAL;
-	}
-	return 0;
+	return check_native_ref(env, name, arg_id);
 }
 
 static int check_native_function_call(struct bpf_verifier_env *env, struct btf *btf,
@@ -18399,6 +18649,9 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
                                       const struct btf_type *declaration,
                                       struct bpf_kfunc_desc *desc)
 {
+	/* The prototype check clobbers the first argument. */
+	u32 arg_id = env->prog->aux->safety_policy == BPF_POLICY_SAFE ?
+		     native_ref_id(&cur_regs(env)[BPF_REG_1]) : 0;
 	u32 owner = cur_func(env)->subprogno;
 	int err;
 
@@ -18413,7 +18666,7 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
 			owner, bpf_verifier_subprog_name(env, owner));
 	}
 	if (!err)
-		err = check_ebpfos_safe_native_effects(env, btf, desc, declaration);
+		err = check_ebpfos_safe_native_effects(env, btf, desc, declaration, arg_id);
 	return err;
 }
 
@@ -18428,10 +18681,21 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
  */
 static int check_callx(struct bpf_verifier_env *env, const struct bpf_insn *insn)
 {
-	struct bpf_reg_state *regs = cur_regs(env), *target = &regs[insn->imm];
+	struct bpf_reg_state *regs = cur_regs(env), *target;
 	const struct btf_type *prototype, *declaration;
 	int err;
 
+	if ((u32)insn->imm >= MAX_BPF_REG)
+		return -EINVAL;
+	target = &regs[insn->imm];
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    (base_type(target->type) != PTR_TO_BTF_FUNC ||
+	     target->type & (PTR_MAYBE_NULL | PTR_UNTRUSTED | MEM_PERCPU | MEM_USER) ||
+	     (is_rcu_reg(target) && !in_rcu_cs(env)) ||
+	     !tnum_equals_const(target->var_off, 0))) {
+		verbose(env, "safe policy: expected non-null typed kernel call target\n");
+		return -EACCES;
+	}
 	prototype = native_callable_proto(target->btf, target->btf_id, &declaration);
 	if (declaration) {
 		err = check_native_function_call(env, target->btf, prototype, declaration, NULL);
@@ -18471,8 +18735,13 @@ int bpf_fetch_kfunc_arg_meta(struct bpf_verifier_env *env,
 	 * merge_callee_effects() carries it up BPF-to-BPF call edges before
 	 * global functions are verified independently of their callers.
 	 */
-	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && meta->desc)
-		meta->kfunc_flags = meta->desc->flags & KF_SLEEPABLE;
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		if (meta->desc)
+			meta->kfunc_flags = meta->desc->flags & KF_SLEEPABLE;
+		else if (ebpfos_fn_is_sleepable(kfunc.btf, btf_type_by_id(kfunc.btf, kfunc.id),
+						kfunc.name))
+			meta->kfunc_flags = KF_SLEEPABLE;
+	}
 
 	if (!kfunc.flags || !btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog)) {
 		/* The administrator's source component may use an ordinary native
@@ -22073,7 +22342,7 @@ static int regs_bounds_sanity_check_branches(struct bpf_verifier_env *env)
 static void mark_ptr_or_null_reg(struct bpf_verifier_env *env,
 				 struct bpf_func_state *state,
 				 struct bpf_reg_state *reg, u32 id,
-				 bool is_null)
+				 bool is_null, bool keep_id)
 {
 	if (type_may_be_null(reg->type) && reg->id == id &&
 	    (is_rcu_reg(reg) || !WARN_ON_ONCE(!reg->id))) {
@@ -22106,7 +22375,7 @@ static void mark_ptr_or_null_reg(struct bpf_verifier_env *env,
 
 		mark_ptr_not_null_reg(reg);
 
-		if (!reg_may_point_to_spin_lock(reg)) {
+		if (!keep_id && !reg_may_point_to_spin_lock(reg)) {
 			/* For not-NULL ptr, reg->ref_obj_id will be reset
 			 * in release_reference().
 			 *
@@ -22129,6 +22398,24 @@ static void mark_ptr_or_null_regs(struct bpf_verifier_env *env,
 	struct bpf_reg_state *regs = state->regs, *reg;
 	u32 ref_obj_id = regs[regno].ref_obj_id;
 	u32 id = regs[regno].id;
+	bool keep_id = false;
+
+	/* A failed native acquisition owns nothing. Keep the ID on the
+	 * non-null path so only that pointer can discharge the reference.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && native_ref_id(&regs[regno])) {
+		for (int i = 0; i < vstate->acquired_refs; i++) {
+			struct bpf_reference_state *ref = &vstate->refs[i];
+
+			if (ref->type != REF_TYPE_NATIVE_REF || ref->id != id)
+				continue;
+			if (is_null)
+				release_reference_state(vstate, i);
+			else
+				keep_id = true;
+			break;
+		}
+	}
 
 	if (ref_obj_id && ref_obj_id == id && is_null)
 		/* regs[regno] is in the " == NULL" branch.
@@ -22138,7 +22425,7 @@ static void mark_ptr_or_null_regs(struct bpf_verifier_env *env,
 		WARN_ON_ONCE(release_reference_nomark(vstate, id));
 
 	bpf_for_each_reg_in_vstate(vstate, state, reg, ({
-		mark_ptr_or_null_reg(env, state, reg, id, is_null);
+		mark_ptr_or_null_reg(env, state, reg, id, is_null, keep_id);
 	}));
 }
 
@@ -23744,6 +24031,34 @@ static int check_indirect_jump(struct bpf_verifier_env *env, struct bpf_insn *in
 }
 
 
+/* Resolve each incoming state separately. A callback field carries only
+ * a prototype, whereas a resident symbol load retains the FUNC identity.
+ * Use a verifier-local instruction so B1/B2 and the argument checker see
+ * the same target as a direct call. The JIT still sees the register call.
+ */
+static int resolve_safe_callx(struct bpf_verifier_env *env, u32 regno,
+			      struct bpf_insn *call)
+{
+	struct bpf_reg_state *reg;
+	const char *name = NULL;
+
+	if (regno >= MAX_BPF_REG || check_reg_arg(env, regno, SRC_OP))
+		return -EINVAL;
+	reg = reg_state(env, regno);
+	if (reg->type == PTR_TO_BTF_FUNC && reg->btf == btf_vmlinux &&
+	    tnum_equals_const(reg->var_off, 0) && env->prog->gpl_compatible) {
+		*call = BPF_CALL_KFUNC(0, reg->btf_id);
+		name = safe_unverified_target(env, call, true);
+		if (!name) {
+			env->prog->aux->has_callx = true;
+			return 0;
+		}
+	}
+	verbose(env, "safe policy: func#%u insn %d verified -> unverified: <indirect> %s\n",
+		cur_func(env)->subprogno, env->insn_idx, name ?: "");
+	return -EACCES;
+}
+
 static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 {
 	int err;
@@ -23788,6 +24103,15 @@ static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 
 		env->jmps_processed++;
 		if (opcode == BPF_CALL) {
+			struct bpf_insn resolved;
+
+			if (BPF_SRC(insn->code) == BPF_X &&
+			    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+				err = resolve_safe_callx(env, insn->imm, &resolved);
+				if (err)
+					return err;
+				insn = &resolved;
+			}
 			/* B2, safe policy: while a native lock acquired by
 			 * name is held, only its own release may run; every
 			 * other call (helper, kfunc, native) is rejected.

@@ -29,5 +29,10 @@ struct ebpfos_component_call_frame {
 #define EBPFOS_COMPONENT_CALL_CONTEXT_SIZE \
 	((u32)sizeof(struct ebpfos_component_call_frame))
 
+#ifdef CONFIG_EBPFOS
+bool ebpfos_native_kfunc(u32 id);
+#else
+static inline bool ebpfos_native_kfunc(u32 id) { return false; }
+#endif
 
 #endif /* _LINUX_EBPFOS_H */

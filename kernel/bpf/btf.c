@@ -8751,29 +8751,34 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				return -EOPNOTSUPP;
 			}
 
-			if (strncmp(tag, "nonnull-if-count:", 17) == 0) {
+			if (!strncmp(tag, "nonnull-if-count:", 17) || !strncmp(tag, "sz:", 3)) {
+				bool span = str_has_prefix(tag, "sz:");
 				const struct btf_type *count;
 				u32 index;
 
-				kstrtou32(tag + 17, 10, &index);
-
+				if (kstrtou32(tag + (span ? 3 : 17), 10, &index) ||
+				    index >= nargs || index == i)
+					goto bad_count;
 				count = btf_type_skip_modifiers(btf, args[index].type, NULL);
-				sub->args[i].callback_count_mask |= BIT_ULL(index);
-				if (count->size == 4)
-					sub->args[i].callback_count32_mask |= BIT_ULL(index);
+				if (!count || !btf_type_is_int(count) ||
+				    (count->size != 4 && count->size != 8))
+					goto bad_count;
+				if (span) {
+					if (size_arg >= 0 && size_arg != index)
+						goto bad_count;
+					size_arg = index;
+				} else {
+					sub->args[i].callback_count_mask |= BIT_ULL(index);
+					if (count->size == 4)
+						sub->args[i].callback_count32_mask |= BIT_ULL(index);
+				}
 			} else if (strncmp(tag, "max:", 4) == 0) {
-				kstrtou32(tag + 4, 10, &scalar_max);
-
+				if (has_scalar_max || kstrtou32(tag + 4, 10, &scalar_max))
+					goto bad_count;
 				has_scalar_max = true;
-			} else if (strncmp(tag, "sz:", 3) == 0) {
-				unsigned int index;
-
-				kstrtouint(tag + 3, 10, &index);
-
-				size_arg = index;
 			} else if (strncmp(tag, "offset:", 7) == 0) {
-				kstrtou32(tag + 7, 10, &btf_offset);
-
+				if (kstrtou32(tag + 7, 10, &btf_offset))
+					return -EINVAL;
 				has_btf_offset = true;
 			} else if (strcmp(tag, "readonly") == 0) {
 				read_only = true;
@@ -8804,6 +8809,12 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		t = btf_type_by_id(btf, args[i].type);
 		while (btf_type_is_modifier(t))
 			t = btf_type_by_id(btf, t->type);
+		if ((size_arg >= 0 || sub->args[i].callback_count_mask) && !btf_type_is_ptr(t))
+			goto bad_count;
+		if (size_arg >= 0 && (user_address || has_btf_offset ||
+				      (tags & ~(ARG_TAG_NONNULL | ARG_TAG_NULLABLE)) ||
+				      tags == (ARG_TAG_NONNULL | ARG_TAG_NULLABLE)))
+			goto bad_count;
 		if (!btf_type_is_ptr(t))
 			goto skip_pointer;
 
@@ -9015,6 +9026,10 @@ skip_pointer:
 	sub->args_cached = true;
 
 	return 0;
+
+bad_count:
+	bpf_log(log, "arg#%u has invalid count contract\n", i);
+	return -EACCES;
 }
 
 int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog)

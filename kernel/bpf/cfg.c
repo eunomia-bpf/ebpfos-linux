@@ -491,6 +491,12 @@ static int visit_insn(int t, struct bpf_verifier_env *env)
 			mark_prune_point(env, t);
 			mark_jmp_point(env, t);
 		}
+		/* A register target is known only during state exploration.
+		 * Preserve B1 across independently verified global calls.
+		 */
+		if (BPF_SRC(insn->code) == BPF_X && env->prog->sleepable &&
+		    env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+			mark_subprog_might_sleep(env, t);
 		if (bpf_helper_call(insn)) {
 			const struct bpf_func_proto *fp;
 

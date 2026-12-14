@@ -14,9 +14,7 @@
  * the import nor the kernel provides a sleepability annotation. A tag can
  * add a blocking wrapper but cannot remove a primitive from this set.
  */
-static inline bool ebpfos_fn_is_sleepable(const struct btf *btf,
-					 const struct btf_type *fn,
-					 const char *name)
+static inline bool ebpfos_blocking_primitive(const char *name)
 {
 	static const char *const blocking[] = {
 		"might_sleep", "__might_sleep", "___might_sleep", "might_fault",
@@ -42,12 +40,21 @@ static inline bool ebpfos_fn_is_sleepable(const struct btf *btf,
 		"wait_for_completion_io", "wait_for_completion_io_timeout",
 		"wait_for_completion_state",
 	};
-	const char *tag;
 
 	for (size_t i = 0; i < ARRAY_SIZE(blocking); i++)
 		if (!strcmp(name, blocking[i]))
 			return true;
+	return false;
+}
 
+static inline bool ebpfos_fn_is_sleepable(const struct btf *btf,
+					 const struct btf_type *fn,
+					 const char *name)
+{
+	const char *tag;
+
+	if (ebpfos_blocking_primitive(name))
+		return true;
 	if (!btf || !fn || !btf_type_is_func(fn))
 		return false;
 	tag = btf_find_decl_tag_value(btf, fn, -1, "fn:");
@@ -146,17 +153,25 @@ ebpfos_native_lock_canonical(const char *acquire_name)
 	return NULL;
 }
 
-/* B2: core object refcount pairs, recognized by exact kernel symbol name.
- * Acquire adds a reference the function must release; release consumes one.
- */
+/* A release may match several producers, but only for the same object. */
+static const struct ebpfos_ref_pair {
+	const char *acquire;
+	const char *release;
+	bool holds_argument;
+} ebpfos_ref_pairs[] = {
+	{ "igrab", "iput" },
+	{ "get_file", "fput" },
+	{ "sock_hold", "sock_put", true },
+	{ "dget", "dput" },
+	{ "dget_parent", "dput" },
+};
+
+/* Call admission and reference tracking must recognize the same symbols. */
 static __always_inline bool
 ebpfos_native_ref_acquire(const char *name)
 {
-	static const char *const acquire[] = {
-		"igrab", "get_file", "sock_hold", "dget", "dget_parent", NULL,
-	};
-	for (size_t i = 0; acquire[i]; i++)
-		if (!strcmp(name, acquire[i]))
+	for (size_t i = 0; i < ARRAY_SIZE(ebpfos_ref_pairs); i++)
+		if (!strcmp(name, ebpfos_ref_pairs[i].acquire))
 			return true;
 	return false;
 }
@@ -164,11 +179,8 @@ ebpfos_native_ref_acquire(const char *name)
 static __always_inline bool
 ebpfos_native_ref_release(const char *name)
 {
-	static const char *const release[] = {
-		"iput", "fput", "sock_put", "dput", NULL,
-	};
-	for (size_t i = 0; release[i]; i++)
-		if (!strcmp(name, release[i]))
+	for (size_t i = 0; i < ARRAY_SIZE(ebpfos_ref_pairs); i++)
+		if (!strcmp(name, ebpfos_ref_pairs[i].release))
 			return true;
 	return false;
 }
