@@ -2936,6 +2936,8 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, u32 uattr_size)
 	if (CHECK_ATTR(BPF_PROG_LOAD))
 		return -EINVAL;
 	if (type == BPF_PROG_TYPE_NATIVE) {
+		if (attr->prog_flags & BPF_F_SAFETY_POLICY)
+			return -EINVAL;
 		return bpf_native_prog_load(attr);
 	}
 

@@ -14,9 +14,7 @@
  * the import nor the kernel provides a sleepability annotation. A tag can
  * add a blocking wrapper but cannot remove a primitive from this set.
  */
-static inline bool ebpfos_fn_is_sleepable(const struct btf *btf,
-					 const struct btf_type *fn,
-					 const char *name)
+static inline bool ebpfos_blocking_primitive(const char *name)
 {
 	static const char *const blocking[] = {
 		"might_sleep", "__might_sleep", "___might_sleep", "might_fault",
@@ -42,12 +40,21 @@ static inline bool ebpfos_fn_is_sleepable(const struct btf *btf,
 		"wait_for_completion_io", "wait_for_completion_io_timeout",
 		"wait_for_completion_state",
 	};
-	const char *tag;
 
 	for (size_t i = 0; i < ARRAY_SIZE(blocking); i++)
 		if (!strcmp(name, blocking[i]))
 			return true;
+	return false;
+}
 
+static inline bool ebpfos_fn_is_sleepable(const struct btf *btf,
+					 const struct btf_type *fn,
+					 const char *name)
+{
+	const char *tag;
+
+	if (ebpfos_blocking_primitive(name))
+		return true;
 	if (!btf || !fn || !btf_type_is_func(fn))
 		return false;
 	tag = btf_find_decl_tag_value(btf, fn, -1, "fn:");

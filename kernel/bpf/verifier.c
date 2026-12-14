@@ -6007,12 +6007,43 @@ static int add_subprog_and_kfunc(struct bpf_verifier_env *env)
 	return 0;
 }
 
+/* Local calls and callbacks share this program's verification. For external
+ * calls require a base-kernel contract. A source declaration, a sleepability
+ * tag or a matching prototype alone cannot establish the callee's tier.
+ */
+static const char *safe_unverified_target(struct bpf_verifier_env *env,
+					  const struct bpf_insn *insn)
+{
+	struct bpf_kfunc_meta kfunc;
+	const char *name;
+
+	if (BPF_SRC(insn->code) == BPF_X)
+		return "<indirect>";
+	if (!insn->src_reg && insn->imm == BPF_FUNC_tail_call)
+		return "<tail call>";
+	if (insn->src_reg != BPF_PSEUDO_KFUNC_CALL)
+		return NULL;
+	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
+		return "<unresolved>";
+	name = kfunc.name;
+	if (kfunc.btf != btf_vmlinux)
+		return name;
+	if (btf_kfunc_is_registered(kfunc.btf, kfunc.id))
+		return btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog) ? NULL : name;
+	if (ebpfos_blocking_primitive(name) ||
+	    ebpfos_native_lock_acquire(name) || ebpfos_native_lock_release(name) ||
+	    ebpfos_native_ref_acquire(name) || ebpfos_native_ref_release(name))
+		return NULL;
+	return name;
+}
+
 static int check_subprogs(struct bpf_verifier_env *env)
 {
 	int i, subprog_start, subprog_end, off, cur_subprog = 0;
 	struct bpf_subprog_info *subprog = env->subprog_info;
 	struct bpf_insn *insn = env->prog->insnsi;
 	int insn_cnt = env->prog->len;
+	int boundary_err = 0;
 
 	/* now check that all jumps are within the same subprog */
 	subprog_start = subprog[cur_subprog].start;
@@ -6038,8 +6069,18 @@ static int check_subprogs(struct bpf_verifier_env *env)
 			subprog[cur_subprog].has_ld_abs = true;
 		if (BPF_CLASS(code) != BPF_JMP && BPF_CLASS(code) != BPF_JMP32)
 			goto next;
-		if (BPF_OP(code) == BPF_CALL)
+		if (BPF_OP(code) == BPF_CALL) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+				const char *target = safe_unverified_target(env, &insn[i]);
+
+				if (target) {
+					verbose(env, "safe policy: func#%d insn %d verified -> unverified: %s\n",
+						cur_subprog, i, target);
+					boundary_err = -EACCES;
+				}
+			}
 			goto next;
+		}
 		if (BPF_OP(code) == BPF_EXIT) {
 			subprog[cur_subprog].exit_idx = i;
 			goto next;
@@ -6068,7 +6109,7 @@ next:
 				subprog_end = subprog[cur_subprog + 1].start;
 		}
 	}
-	return 0;
+	return boundary_err;
 }
 
 /*
