@@ -6884,6 +6884,12 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
 	return 0;
 }
 
+static bool is_livepatch_component(const struct bpf_verifier_env *env)
+{
+	return env->prog->aux->ebpfos_component &&
+	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
+}
+
 /* Write the stack: 'stack[ptr_regno + off] = value_regno'. 'ptr_regno' is
  * known to contain a variable offset.
  * This function checks whether the write is permitted and conservatively
@@ -6905,7 +6911,7 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
 static bool source_native_stack(struct bpf_verifier_env *env,
 				const struct bpf_reg_state *reg)
 {
-	return env->allow_ptr_leaks && env->prog->aux->ebpfos_component &&
+	return env->allow_ptr_leaks && is_livepatch_component(env) &&
 	       env->subprog_info[bpf_func(env, reg)->subprogno].native_frame;
 }
 
@@ -8261,12 +8267,6 @@ static int check_generic_ptr_alignment(struct bpf_verifier_env *env,
 	}
 
 	return 0;
-}
-
-static bool is_livepatch_component(const struct bpf_verifier_env *env)
-{
-	return env->prog->aux->ebpfos_component &&
-	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
 }
 
 /* A native word can encode an address, but it carries no verified object
@@ -17655,7 +17655,7 @@ static int native_prototype_pointer_result(struct bpf_verifier_env *env,
 		 * and loaded through it as the source says. A typed pointee
 		 * already carries its own pointer type.
 		 */
-		if (env->prog->aux->ebpfos_component)
+		if (is_livepatch_component(env))
 			regs[regno].address_word = true;
 		return 0;
 	}
@@ -19563,7 +19563,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			 * the pointee is untyped; a component's compiled caller
 			 * stores or loads through it as the source does.
 			 */
-			if (env->prog->aux->ebpfos_component)
+			if (is_livepatch_component(env))
 				regs[BPF_REG_0].address_word = true;
 		} else if (!__btf_type_is_struct(ptr_type)) {
 			if (!meta.r0_size) {
@@ -20126,13 +20126,10 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 	}
 
 	if (ptr_reg->type & PTR_MAYBE_NULL) {
-		/* Native computes `p->field + n` on a pointer the source assumes
-		 * live; the offset is applied to the address the pointer holds,
-		 * and the result stays nullable so the source's own NULL test
-		 * still guards the dereference. Ordinary programs keep the
-		 * null-check-first rule.
+		/* Only livepatch may rely on the source to establish that
+		 * the base is live before computing an interior address.
 		 */
-		if (!env->prog->aux->ebpfos_component) {
+		if (!is_livepatch_component(env)) {
 			verbose(env, "R%d pointer arithmetic on %s prohibited, null-check it first\n",
 				dst, reg_type_str(env, ptr_reg->type));
 			return -EACCES;
@@ -20298,7 +20295,7 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 		 * and later loads through. A known constant keeps the word an
 		 * address; any other scalar makes it a value, as before.
 		 */
-		if (env->prog->aux->ebpfos_component && known) {
+		if (is_livepatch_component(env) && known) {
 			__mark_reg_unknown(env, dst_reg);
 			dst_reg->address_word = true;
 			/* The register is a scalar address word now, so the
@@ -22480,13 +22477,13 @@ static void mark_ptr_or_null_reg(struct bpf_verifier_env *env,
 		 * advance offset for the returned pointer. In those cases,
 		 * it is fine to expect to see reg->var_off.
 		 */
-		/* A component may add an offset while the pointer is still
+		/* Livepatch may add an offset while the pointer is still
 		 * nullable, so a non-zero offset at its NULL test is expected;
 		 * every other program keeps the zero-offset invariant.
 		 */
 		if (!(type_is_ptr_alloc_obj(reg->type) || type_is_non_owning_ref(reg->type)) &&
 		    !tnum_equals_const(reg->var_off, 0) &&
-		    !(env && env->prog->aux->ebpfos_component))
+		    !(env && is_livepatch_component(env)))
 			return;
 		if (is_null) {
 			/* We don't need id and ref_obj_id from this point
@@ -23050,7 +23047,7 @@ static int check_ld_imm(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		 * directly, so the word is an address for a component. Only the
 		 * negative half of the canonical space is a kernel address.
 		 */
-		if (env->prog->aux->ebpfos_component && imm >= 0xffffffff80000000ULL)
+		if (is_livepatch_component(env) && imm >= 0xffffffff80000000ULL)
 			dst_reg->address_word = true;
 		return 0;
 	}
@@ -23090,7 +23087,7 @@ static int check_ld_imm(struct bpf_verifier_env *env, struct bpf_insn *insn)
 				 * same way a plain ldimm64 names one; the native
 				 * instruction loaded through the address directly.
 				 */
-				if (env->prog->aux->ebpfos_component &&
+				if (is_livepatch_component(env) &&
 				    addr >= 0xffffffff80000000ULL)
 					dst_reg->address_word = true;
 			}
@@ -24025,24 +24022,10 @@ static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type typ
 		 * src_reg == stack|map in some other branch.
 		 * Reject it.
 		 */
-		/* A compiled definition reaches one load through two kinds of
-		 * source. `sg_free_table`'s insn 7 reads through a walked
-		 * `struct scatterlist *` on entry and, from the back edge,
-		 * through the address word that load itself returned; Native
-		 * performs one load either way, and both paths end at the same
-		 * fault-handled access, so the conflict is not a difference in
-		 * the instruction.
-		 *
-		 * A load's source is a scalar only through check_mem_access's
-		 * address-word branch (10196), the only branch that accepts one,
-		 * which is component-only. The pointer side keeps the recorded
-		 * type because fixups needs it, and both types this accepts
-		 * reach the same fault-handled conversion there; a pointer type
-		 * fixups rewrites some other way (PTR_TO_CTX) is left to the
-		 * stock rule below. Exactly one side is a scalar here, since
-		 * two equal types are not a mismatch.
+		/* Only livepatch may use a scalar address word for a load.
+		 * Keep the pointer type for fixups on a mixed path.
 		 */
-		if (env->prog->aux->ebpfos_component &&
+		if (is_livepatch_component(env) &&
 		    (type == SCALAR_VALUE || *prev_type == SCALAR_VALUE) &&
 		    (is_ptr_to_mem_or_btf_id(type) ||
 		     is_ptr_to_mem_or_btf_id(*prev_type))) {
