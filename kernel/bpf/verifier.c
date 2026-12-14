@@ -23399,7 +23399,8 @@ static int check_readonly_byte_result(struct bpf_verifier_env *env,
 	    reg->var_off.value <= U32_MAX) {
 		if (btf_type_is_scalar_region(reg->btf, reg->btf_id, reg->var_off.value, size))
 			return 0;
-		verbose(env, "safe policy: read-only result overlaps typed or managed fields or exceeds object\n");
+		verbose(env, "safe policy: invalid scalar result span off=%llu size=%u\n",
+			reg->var_off.value, size);
 		return -EACCES;
 	}
 

@@ -8616,11 +8616,9 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 	{
 		const char *tag = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_mem:");
 		const char *kernel = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_mem:");
-
 		bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
 
-		if (safe && (PTR_ERR_OR_ZERO(tag) != -ENOENT ||
-			     PTR_ERR_OR_ZERO(kernel) != -ENOENT) &&
+		if (safe && (tag != ERR_PTR(-ENOENT) || kernel != ERR_PTR(-ENOENT)) &&
 		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
 		     !btf_type_is_ptr(btf_type_skip_modifiers(btf, t->type, NULL)))) {
 			bpf_log(log, "safe policy: conflicting read-only result contract\n");
