@@ -14028,6 +14028,16 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			return -EINVAL;
 		}
 
+		/* A readable return register proves neither which input was
+		 * returned nor the claimed offset or nullability. Keep argument
+		 * checks above, then follow the actual return in the caller.
+		 */
+		if (sub->result_argument && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+			verbose(env, "Checking func#%d ('%s') in caller context: argument result\n",
+				subprog, sub_name);
+			goto check_callee;
+		}
+
 		if (err || caller_stack) {
 			/* Do not use an independent summary for this call. Keep
 			 * the actual caller capabilities and verify every instruction
