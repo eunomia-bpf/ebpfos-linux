@@ -10,16 +10,43 @@
 #include <linux/btf.h>
 #include <linux/string.h>
 
-/* B1: a native function is sleepable when its kernel BTF FUNC carries the
- * compiler's "fn:sleepable" decl tag, computed on the whole-image LTO call
- * graph from might_sleep-class seeds. Registered kfuncs keep their stock
- * KF_SLEEPABLE route; this tag covers the unregistered native entries that
- * check_native_function_call() admits without a contract today.
+/* B1: classify the symbol used for native resolution, even when neither
+ * the import nor the kernel provides a sleepability annotation. A tag can
+ * add a blocking wrapper but cannot remove a primitive from this set.
  */
-static __always_inline bool
-ebpfos_fn_is_sleepable(const struct btf *btf, const struct btf_type *fn)
+static inline bool ebpfos_fn_is_sleepable(const struct btf *btf,
+					 const struct btf_type *fn,
+					 const char *name)
 {
+	static const char *const blocking[] = {
+		"might_sleep", "__might_sleep", "___might_sleep", "might_fault",
+		"__might_fault", "might_resched", "__might_resched",
+		"cond_resched", "__cond_resched", "_cond_resched",
+		"__schedule", "schedule", "schedule_preempt_disabled",
+		"schedule_timeout", "schedule_timeout_interruptible",
+		"schedule_timeout_uninterruptible", "schedule_timeout_killable",
+		"schedule_timeout_idle", "schedule_hrtimeout",
+		"schedule_hrtimeout_range", "schedule_hrtimeout_range_clock",
+		"io_schedule", "io_schedule_timeout",
+		"mutex_lock", "mutex_lock_nested", "mutex_lock_io",
+		"mutex_lock_interruptible", "mutex_lock_killable",
+		"_mutex_lock", "__mutex_lock", "__mutex_lock_slowpath",
+		"down", "down_interruptible", "down_killable", "down_timeout",
+		"down_read", "down_read_killable", "down_write", "down_write_killable",
+		"wait_event", "__wait_event", "wait_event_interruptible",
+		"wait_event_killable", "wait_event_timeout",
+		"wait_event_interruptible_timeout", "__wait_event_interruptible_timeout",
+		"wait_for_completion", "wait_for_completion_timeout",
+		"wait_for_completion_interruptible", "wait_for_completion_interruptible_timeout",
+		"wait_for_completion_killable", "wait_for_completion_killable_timeout",
+		"wait_for_completion_io", "wait_for_completion_io_timeout",
+		"wait_for_completion_state",
+	};
 	const char *tag;
+
+	for (size_t i = 0; i < ARRAY_SIZE(blocking); i++)
+		if (!strcmp(name, blocking[i]))
+			return true;
 
 	if (!btf || !fn || !btf_type_is_func(fn))
 		return false;
