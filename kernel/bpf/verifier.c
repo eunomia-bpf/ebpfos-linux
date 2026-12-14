@@ -9285,6 +9285,20 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			tname);
 		return -EPERM;
 	}
+
+	/* The subsystem's context access check can supply an enclosing
+	 * type, e.g. tcp_sock for a TCP congestion control callback. A
+	 * component cast cannot enlarge that extent. Check both ends before
+	 * narrowing the offset or falling back to a probe read. A negative
+	 * instruction displacement from an interior pointer can still fit.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && btf_type_is_struct(t) &&
+	    (reg->smin_value < -(s64)off || reg->smax_value > (s64)t->size - size - off)) {
+		verbose(env, "safe policy: access outside verified %s object (size %u)\n",
+			tname, t->size);
+		return -EACCES;
+	}
+
 	if (!env->prog->gpl_compatible && btf_is_kernel(reg->btf)) {
 		verbose(env,
 			"Cannot access kernel 'struct %s' from non-GPL compatible program\n",
