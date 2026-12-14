@@ -1561,7 +1561,7 @@ static int release_lock_state(struct bpf_verifier_env *env, int type, int id, vo
 			prev_ptr = state->refs[i].ptr;
 		}
 	}
-	return -EINVAL;
+	return -ENOENT;
 }
 
 static int release_irq_state(struct bpf_verifier_state *state, int id)
@@ -11035,6 +11035,10 @@ static int process_spin_lock(struct bpf_verifier_env *env, int regno, int flags)
 			return -EINVAL;
 		}
 		err = release_lock_state(env, type, reg->id, ptr);
+		if (err == -ENOENT) {
+			verbose(env, "%s_unlock of different lock\n", lock_str);
+			return -EINVAL;
+		}
 		if (err)
 			return err;
 
