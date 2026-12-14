@@ -1480,6 +1480,7 @@ static int acquire_lock_state(struct bpf_verifier_env *env, int insn_idx, enum r
 	s->type = type;
 	s->id = id;
 	s->ptr = ptr;
+	s->lock_frameno = env->prog->aux->safety_policy == BPF_POLICY_SAFE ? state->curframe : 0;
 
 	state->active_locks++;
 	state->active_lock_id = id;
@@ -1532,8 +1533,9 @@ static bool find_reference_state(struct bpf_verifier_state *state, int ptr_id)
 	return false;
 }
 
-static int release_lock_state(struct bpf_verifier_state *state, int type, int id, void *ptr)
+static int release_lock_state(struct bpf_verifier_env *env, int type, int id, void *ptr)
 {
+	struct bpf_verifier_state *state = env->cur_state;
 	void *prev_ptr = NULL;
 	u32 prev_id = 0;
 	int i;
@@ -1541,6 +1543,12 @@ static int release_lock_state(struct bpf_verifier_state *state, int type, int id
 	for (i = 0; i < state->acquired_refs; i++) {
 		if (state->refs[i].type == type && state->refs[i].id == id &&
 		    state->refs[i].ptr == ptr) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    state->refs[i].lock_frameno != state->curframe) {
+				verbose(env, "safe policy: cannot release an inherited lock acquired at insn %d\n",
+					state->refs[i].insn_idx);
+				return -EINVAL;
+			}
 			release_reference_state(state, i);
 			state->active_locks--;
 			/* Reassign active lock (id, ptr). */
@@ -1553,7 +1561,7 @@ static int release_lock_state(struct bpf_verifier_state *state, int type, int id
 			prev_ptr = state->refs[i].ptr;
 		}
 	}
-	return -EINVAL;
+	return -ENOENT;
 }
 
 static int release_irq_state(struct bpf_verifier_state *state, int id)
@@ -9087,22 +9095,6 @@ static bool type_is_trusted_or_null(struct bpf_verifier_env *env,
 					  "__safe_trusted_or_null");
 }
 
-/* Classify a pointer field without imposing a stored-value contract. */
-static bool btf_pointer_store_field(struct bpf_verifier_env *env,
-				   struct bpf_reg_state *dst,
-				   int off, int size)
-{
-	enum bpf_type_flag flags = 0;
-	const char *field_name = NULL;
-	u32 pointee = 0;
-	bool nullable = true;
-	int ret;
-
-	ret = btf_struct_store_access(&env->log, dst, off, size,
-				      &pointee, &flags, &nullable, &field_name);
-	return ret == PTR_TO_BTF_ID;
-}
-
 /* Probe reads are option A, not a proof of object lifetime. Attribute the
  * actual use to its function independently of the caller's scope records.
  */
@@ -9133,6 +9125,12 @@ static bool has_owned_scalar_contract(struct bpf_verifier_env *env,
 	const char *tag;
 	s32 local_id;
 
+	/* Only kernel BTF can establish ownership under safe admission. */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		if (!btf_is_kernel(reg->btf))
+			return false;
+		program = NULL;
+	}
 	tag = btf_find_decl_tag_value(reg->btf, type, -1, "owned_type:");
 	if (!IS_ERR(tag))
 		return !strcmp(tag, "component");
@@ -9197,35 +9195,57 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 
 #include "btf_global_access.h"
 
-/* B3, safe policy: is this write to a shared kernel struct permitted?
- * Permitted when the load's ebpfos_field_accesses allowlist contains the
- * exact (vmlinux BTF struct id, byte offset, size) row. Owned scalar
- * storage (owned_type:component) and program-private allocations were
- * already handled before the caller reaches this gate.
+/* B3: the operator selects writable vmlinux integer fields at boot as
+ * comma-separated struct.member names. No policy means no shared writes.
+ * A component row only requests a subset for one specific subprogram.
  */
+static char *ebpfos_safe_writes __ro_after_init;
+core_param(ebpfos_safe_writes, ebpfos_safe_writes, charp, 0);
+
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				       const struct bpf_reg_state *reg,
 				       int off, int size)
 {
-	struct bpf_prog_aux *aux = env->prog->aux;
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct btf_type *type;
+	const struct btf_member *member;
+	u32 owner = cur_func(env)->subprogno;
 	u32 i;
 
-	if (!aux->ebpfos_field_access_cnt || !btf_is_kernel(reg->btf))
+	if (!ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
+	    owner >= aux->func_info_cnt || !is_trusted_reg(reg) ||
+	    reg->type & (MEM_RDONLY | NON_OWN_REF))
 		return false;
-	/* The allowlist names vmlinux structs; a module BTF write has no row. */
-	if (reg->btf != btf_vmlinux)
-		return false;
-	/* Variable-offset writes were already refused above; off is the
-	 * fixed displacement, possibly negative for a base choice.
-	 */
-	if (off < 0)
-		return false;
+
 	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
 		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
 
-		if (row->btf_id == reg->btf_id && row->offset == (u32)off &&
-		    row->size == (u32)size)
-			return true;
+		if (row->func_info_idx == owner && row->btf_id == reg->btf_id &&
+		    row->offset == off && row->size == size)
+			break;
+	}
+	if (i == aux->ebpfos_field_access_cnt)
+		return false;
+
+	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
+	if (!type || !__btf_type_is_struct(type) || !type->name_off)
+		return false;
+	for_each_member(i, type, member) {
+		const struct btf_type *leaf;
+		char *field __free(kfree) = NULL;
+
+		if (!member->name_off || __btf_member_bitfield_size(type, member) ||
+		    __btf_member_bit_offset(type, member) != (u64)off * BITS_PER_BYTE)
+			continue;
+		/* vmlinux BTF has no resolved_ids cache. Walk typedefs directly. */
+		leaf = btf_type_skip_modifiers(btf_vmlinux, member->type, NULL);
+		if (!leaf || !btf_type_is_int(leaf) || leaf->size != size ||
+		    btf_int_offset(leaf) || btf_int_bits(leaf) != size * BITS_PER_BYTE)
+			return false;
+		field = kasprintf(GFP_KERNEL, "%s.%s",
+				  btf_name_by_offset(btf_vmlinux, type->name_off),
+				  btf_name_by_offset(btf_vmlinux, member->name_off));
+		return field && parse_option_str(ebpfos_safe_writes, field);
 	}
 	return false;
 }
@@ -9243,7 +9263,6 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	const char *field_name = NULL;
 	enum bpf_type_flag flag = 0;
 	u32 btf_id = 0;
-	bool pointer_field = false;
 	bool owned_scalar = false;
 	struct bpf_reg_state source = *reg;
 	int access_off = off;
@@ -9272,8 +9291,13 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		return -EINVAL;
 	}
 
-	if (btf_type_is_var(t))
+	if (btf_type_is_var(t)) {
+		if (atype == BPF_WRITE && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+			verbose(env, "safe policy: write to non-allowlisted global\n");
+			return -EACCES;
+		}
 		return check_btf_global_access(env, regs, regno, off, size, atype, value_regno);
+	}
 
 	if (atype == BPF_WRITE) {
 		ret = check_btf_field_ranges(env, regs, regno, off, size, atype, value_regno, NULL);
@@ -9434,26 +9458,16 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		return -EACCES;
 	}
 
-	if (atype == BPF_WRITE) {
-		pointer_field = btf_pointer_store_field(env, reg, off, size);
-		/* Allocated special fields retain the stock path below. */
-		if (env->prog->aux->ebpfos_component && !type_is_alloc(reg->type)) {
-			/* B3, safe policy: the whole-struct authority is the
-			 * blanket grant (option F). A shared kernel object
-			 * accepts only an allowlisted field, an
-			 * owned_type:component scalar store, or this function's
-			 * own stack/allocation; check_owned_scalar_access has
-			 * already handled owned scalar storage above.
-			 */
-			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
-			    !pointer_field &&
-			    !ebpfos_field_write_allowed(env, reg, off, size)) {
-				verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
-					off, size);
-				return -EACCES;
-			}
-			return 0;
+	/* Allocations retain their ordinary lifetime and field checks below. */
+	if (atype == BPF_WRITE && env->prog->aux->ebpfos_component && !type_is_alloc(reg->type)) {
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    ((value_regno >= 0 && regs[value_regno].type != SCALAR_VALUE) ||
+		     !ebpfos_field_write_allowed(env, reg, off, size))) {
+			verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
+				off, size);
+			return -EACCES;
 		}
+		return 0;
 	}
 
 	if (env->ops->btf_struct_access && !type_is_alloc(reg->type) && atype == BPF_WRITE) {
@@ -9925,6 +9939,9 @@ static bool use_source_invariant(struct bpf_verifier_env *env, struct bpf_reg_st
 	    !(reg->type & (PTR_MAYBE_NULL | PTR_UNTRUSTED)) ||
 	    reg->type & (MEM_USER | MEM_PERCPU | MEM_RCU | MEM_ALLOC | NON_OWN_REF) ||
 	    !btf || !env->prog->aux->func_info)
+		return false;
+	/* Component source coordinates cannot establish caller validation. */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
 		return false;
 	if (!env->source_unchecked_found)
 		find_source_unchecked(env, btf);
@@ -11067,10 +11084,13 @@ static int process_spin_lock(struct bpf_verifier_env *env, int regno, int flags)
 			verbose(env, "%s_unlock cannot be out of order\n", lock_str);
 			return -EINVAL;
 		}
-		if (release_lock_state(cur, type, reg->id, ptr)) {
+		err = release_lock_state(env, type, reg->id, ptr);
+		if (err == -ENOENT) {
 			verbose(env, "%s_unlock of different lock\n", lock_str);
 			return -EINVAL;
 		}
+		if (err)
+			return err;
 
 		invalidate_non_owning_refs(env);
 	}
@@ -14534,8 +14554,22 @@ static int check_reference_leak(struct bpf_verifier_env *env, bool exception_exi
 	bool refs_lingering = false;
 	int i;
 
-	if (!exception_exit && cur_func(env)->frameno)
+	if (!exception_exit && cur_func(env)->frameno) {
+		if (!state->active_locks || env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+			return 0;
+
+		/* A later call can reuse this frame number. Its locks must be gone. */
+		for (i = 0; i < state->acquired_refs; i++) {
+			const struct bpf_reference_state *ref = &state->refs[i];
+
+			if (!(ref->type & REF_TYPE_LOCK_MASK) || ref->lock_frameno != state->curframe)
+				continue;
+			verbose(env, "safe policy: returning with a local lock acquired at insn %d\n",
+				ref->insn_idx);
+			return -EINVAL;
+		}
 		return 0;
+	}
 
 	for (i = 0; i < state->acquired_refs; i++) {
 		if (state->refs[i].type != REF_TYPE_PTR)
@@ -18355,7 +18389,7 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 				name);
 			return -EINVAL;
 		}
-		return release_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
+		return release_lock_state(env, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
 	}
 
 	/* B2: refcount acquire/release pairing by name. */
