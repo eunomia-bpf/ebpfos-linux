@@ -888,6 +888,7 @@ static bool refsafe(struct bpf_verifier_state *old, struct bpf_verifier_state *c
 		case REF_TYPE_PTR:
 		case REF_TYPE_IRQ:
 			break;
+		case REF_TYPE_NATIVE_REF:
 		case REF_TYPE_LOCK:
 		case REF_TYPE_RES_LOCK:
 		case REF_TYPE_RES_LOCK_IRQ:
