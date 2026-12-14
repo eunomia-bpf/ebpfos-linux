@@ -10866,8 +10866,8 @@ static int check_mem_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg
 	return err;
 }
 
-static int check_kfunc_mem_size_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg,
-				    u32 regno, u32 pointer_regno, bool read_only)
+static int check_call_mem_size_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg,
+				   u32 regno, u32 pointer_regno, bool read_only, bool global_call)
 {
 	struct bpf_reg_state *mem_reg = &cur_regs(env)[pointer_regno];
 	bool may_be_null = type_may_be_null(mem_reg->type);
@@ -10885,10 +10885,10 @@ static int check_kfunc_mem_size_reg(struct bpf_verifier_env *env, struct bpf_reg
 	}
 
 	err = check_buffer_size_reg(env, reg, regno, pointer_regno,
-				    BPF_READ, true, &meta, false);
+				    BPF_READ, true, &meta, global_call);
 	if (!err && !read_only)
 		err = check_buffer_size_reg(env, reg, regno, pointer_regno,
-					    BPF_WRITE, true, &meta, false);
+					    BPF_WRITE, true, &meta, global_call);
 
 	if (may_be_null)
 		*mem_reg = saved_reg;
@@ -13520,7 +13520,7 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 		return count;
 	if (cur_regs(env)[count].type != SCALAR_VALUE)
 		return -EACCES;
-	return check_kfunc_mem_size_reg(env, &cur_regs(env)[count], count, regno, read_only);
+	return check_call_mem_size_reg(env, &cur_regs(env)[count], count, regno, read_only, true);
 }
 
 static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
@@ -18033,8 +18033,8 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 
 			int read_only = kfunc_mem_arg_tag(meta, i, "arg:readonly");
 			if (!bpf_register_is_null(buff_reg) || !is_kfunc_arg_nullable(meta->btf, buff_arg)) {
-				ret = check_kfunc_mem_size_reg(env, size_reg, count_regno,
-							    regno, read_only);
+				ret = check_call_mem_size_reg(env, size_reg, count_regno,
+							   regno, read_only, false);
 
 				if (ret < 0) {
 					verbose(env, "arg#%d arg#%d memory, len pair leads to invalid memory access\n", i, i + 1);
