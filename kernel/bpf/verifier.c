@@ -9178,14 +9178,20 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		return false;
 
 	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
-	if (!__btf_type_is_struct(type) || !type->name_off)
+	if (!type || !__btf_type_is_struct(type) || !type->name_off)
 		return false;
 	for_each_member(i, type, member) {
+		const struct btf_type *leaf;
 		char *field __free(kfree) = NULL;
 
-		if (!member->name_off || __btf_member_bit_offset(type, member) != (u64)off * 8 ||
-		    !btf_member_is_reg_int(btf_vmlinux, type, member, off, size))
+		if (!member->name_off || __btf_member_bitfield_size(type, member) ||
+		    __btf_member_bit_offset(type, member) != (u64)off * BITS_PER_BYTE)
 			continue;
+		/* vmlinux BTF has no resolved_ids cache. Walk typedefs directly. */
+		leaf = btf_type_skip_modifiers(btf_vmlinux, member->type, NULL);
+		if (!leaf || !btf_type_is_int(leaf) || leaf->size != size ||
+		    btf_int_offset(leaf) || btf_int_bits(leaf) != size * BITS_PER_BYTE)
+			return false;
 		field = kasprintf(GFP_KERNEL, "%s.%s",
 				  btf_name_by_offset(btf_vmlinux, type->name_off),
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
