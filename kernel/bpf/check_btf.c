@@ -226,7 +226,8 @@ static int check_btf_func(struct bpf_verifier_env *env,
 		}
 
 		env->subprog_info[i].name = btf_name_by_offset(btf, type->name_off);
-		note_protocol_loop_contract(env, type, i);
+		if (prog->aux->safety_policy == BPF_POLICY_LIVEPATCH)
+			note_protocol_loop_contract(env, type, i);
 		bpfptr_add(&urecord, urec_size);
 	}
 

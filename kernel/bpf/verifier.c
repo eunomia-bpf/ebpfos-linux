@@ -8263,15 +8263,19 @@ static int check_generic_ptr_alignment(struct bpf_verifier_env *env,
 	return 0;
 }
 
+static bool is_livepatch_component(const struct bpf_verifier_env *env)
+{
+	return env->prog->aux->ebpfos_component &&
+	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
+}
+
 /* A native word can encode an address, but it carries no verified object
  * bounds or lifetime. Only livepatch may use it as a memory operand.
  */
 static bool is_livepatch_address_word(const struct bpf_verifier_env *env,
 				      const struct bpf_reg_state *reg)
 {
-	return reg->type == SCALAR_VALUE && reg->address_word &&
-	       env->prog->aux->ebpfos_component &&
-	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
+	return reg->type == SCALAR_VALUE && reg->address_word && is_livepatch_component(env);
 }
 
 static int check_ptr_alignment(struct bpf_verifier_env *env,
@@ -9457,11 +9461,10 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			 * "invalid mem access 'scalar'" - measured on
 			 * part_inflight_show, batch-000 object-0_1008.o.
 			 */
-			if (size == BPF_REG_SIZE &&
+			if (size == BPF_REG_SIZE && is_livepatch_component(env) &&
 			    (outside_field_view || probe_read ||
 			     (source.type & PTR_UNTRUSTED) ||
-			     btf_int_word_field(source.btf, source.btf_id, off, size)) &&
-			    env->prog->aux->ebpfos_component)
+			     btf_int_word_field(source.btf, source.btf_id, off, size)))
 				regs[value_regno].address_word = true;
 		}
 		return 0;
@@ -9682,10 +9685,10 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			 * from a trusted field.
 			 */
 			if (atype == BPF_READ && size == BPF_REG_SIZE &&
+			    is_livepatch_component(env) &&
 			    (outside_field_view || probe_read ||
 			     (source.type & PTR_UNTRUSTED) ||
-			     btf_int_word_field(source.btf, source.btf_id, off, size)) &&
-			    env->prog->aux->ebpfos_component)
+			     btf_int_word_field(source.btf, source.btf_id, off, size)))
 				regs[value_regno].address_word = true;
 		}
 	}
@@ -9956,15 +9959,13 @@ static bool use_source_invariant(struct bpf_verifier_env *env, struct bpf_reg_st
 
 	if (class != BPF_LDX && class != BPF_ST && class != BPF_STX)
 		return false;
-	if (!env->allow_ptr_leaks || !env->prog->aux->ebpfos_component ||
+	/* Only livepatch components can rely on unchecked source coordinates. */
+	if (!env->allow_ptr_leaks || !is_livepatch_component(env) ||
 	    (base_type(reg->type) != PTR_TO_BTF_ID &&
 	     base_type(reg->type) != PTR_TO_MEM) ||
 	    !(reg->type & (PTR_MAYBE_NULL | PTR_UNTRUSTED)) ||
 	    reg->type & (MEM_USER | MEM_PERCPU | MEM_RCU | MEM_ALLOC | NON_OWN_REF) ||
 	    !btf || !env->prog->aux->func_info)
-		return false;
-	/* Component source coordinates cannot establish caller validation. */
-	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
 		return false;
 	if (!env->source_unchecked_found)
 		find_source_unchecked(env, btf);
@@ -10107,8 +10108,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 	} else if (base_type(reg->type) == PTR_TO_MEM) {
 		bool rdonly_mem = type_is_rdonly_mem(reg->type);
 		bool rdonly_untrusted = rdonly_mem && (reg->type & PTR_UNTRUSTED);
-		bool livepatch = env->prog->aux->ebpfos_component &&
-				 env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
+		bool livepatch = is_livepatch_component(env);
 
 		if (type_may_be_null(reg->type)) {
 			verbose(env, "R%d invalid mem access '%s'\n", regno,
@@ -10131,14 +10131,21 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			return -EACCES;
 		}
 
-		/*
-		 * Accesses to untrusted PTR_TO_MEM are done through probe
-		 * instructions, hence no need to check bounds in that case.
-		 * A livepatch component that stores into such memory keeps the
-		 * native store's plain form: the same untrusted word gave it
-		 * no extent, so there is nothing to bound.
+		/* Fault handling cannot establish the extent of a safe read.
+		 * A zero size means no region is tracked, which the generic
+		 * region check would otherwise allow for probe accesses.
 		 */
 		if (rdonly_untrusted && (t == BPF_READ || (t == BPF_WRITE && livepatch))) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+				if (!reg->mem_size) {
+					verbose(env, "safe policy: untrusted read requires a known memory extent\n");
+					return -EACCES;
+				}
+				err = check_mem_region_access(env, regno, off, size,
+							      reg->mem_size, false);
+				if (err)
+					return err;
+			}
 			note_probe_read_scope(env);
 			/* The kernel supplies this word and the JIT already reads it
 			 * with a fault-handled load. A compiled definition may
@@ -10146,9 +10153,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			 */
 			if (value_regno >= 0) {
 				mark_reg_unknown(env, regs, value_regno);
-				regs[value_regno].address_word =
-					size == BPF_REG_SIZE &&
-					env->prog->aux->ebpfos_component;
+				regs[value_regno].address_word = livepatch && size == BPF_REG_SIZE;
 			}
 			return 0;
 		}
@@ -10160,8 +10165,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			 * word read out of it is an address the kernel supplied,
 			 * and the native function simply loaded through it.
 			 */
-			if (t == BPF_READ && size == BPF_REG_SIZE &&
-			    env->prog->aux->ebpfos_component)
+			if (livepatch && t == BPF_READ && size == BPF_REG_SIZE)
 				regs[value_regno].address_word = true;
 		}
 	} else if (reg->type == PTR_TO_CTX) {
@@ -13523,8 +13527,12 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 		return -EACCES;
 	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM || arg->arg_type & PTR_UNTRUSTED)
 		return 0;
+	/* A byte span proves neither user nor per-CPU address space.
+	 * Independent entry verification inherits the declared qualifiers.
+	 */
 	if ((!read_only && type_is_rdonly_mem(reg->type)) ||
-	    (reg->type & (MEM_USER | MEM_PERCPU | PTR_UNTRUSTED)))
+	    ((arg->arg_type | reg->type) & (MEM_USER | MEM_PERCPU)) ||
+	    (reg->type & PTR_UNTRUSTED))
 		return -EACCES;
 	if (!arg->mem_size_arg) {
 		if (arg->mem_size >= BPF_MAX_VAR_SIZ)

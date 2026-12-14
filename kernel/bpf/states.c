@@ -1357,7 +1357,7 @@ int bpf_is_state_visited(struct bpf_verifier_env *env, int insn_idx)
 			 * invariant comparison and SCC read/precision propagation;
 			 * the current work and resource limits still apply.
 			 */
-			if (env->prog->aux->safety_policy != BPF_POLICY_SAFE &&
+			if (env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH &&
 			    (env->subprog_info[cur->frame[cur->curframe]->subprogno].protocol_bounded ||
 			     env->prog->aux->ebpfos_component) &&
 			    env->insn_aux_data[insn_idx].scc &&
