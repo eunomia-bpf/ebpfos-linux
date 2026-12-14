@@ -3059,8 +3059,6 @@ static bool ebpfos_kfunc_is_native_unlock(struct bpf_verifier_env *env,
 	struct bpf_kfunc_meta kfunc;
 	const char *name;
 
-	if (!env->prog->aux->kfunc_tab)
-		return false;
 	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
 		return false;
 	name = kfunc.name;
@@ -3077,8 +3075,6 @@ static bool ebpfos_native_unlock_same(struct bpf_verifier_env *env,
 {
 	struct bpf_kfunc_meta kfunc;
 
-	if (!env->prog->aux->kfunc_tab)
-		return false;
 	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
 		return false;
 	const char *acquired = kfunc.name ? ebpfos_native_lock_pair(kfunc.name) : NULL;
@@ -6015,12 +6011,47 @@ static int add_subprog_and_kfunc(struct bpf_verifier_env *env)
 	return 0;
 }
 
+/* Local calls and callbacks share this program's verification. For external
+ * calls require a base-kernel contract. A source declaration, a sleepability
+ * tag or a matching prototype alone cannot establish the callee's tier.
+ */
+static const char *safe_unverified_target(struct bpf_verifier_env *env,
+					  const struct bpf_insn *insn, bool indirect)
+{
+	struct bpf_kfunc_meta kfunc;
+	const char *name;
+
+	if (!insn->src_reg && insn->imm == BPF_FUNC_tail_call)
+		return "<tail call>";
+	if (insn->src_reg != BPF_PSEUDO_KFUNC_CALL)
+		return NULL;
+	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
+		return "<unresolved>";
+	name = kfunc.name;
+	if (kfunc.btf != btf_vmlinux)
+		return name;
+	if (btf_kfunc_is_registered(kfunc.btf, kfunc.id)) {
+		/* Only native providers expose their actual C ABI without
+		 * direct-call fixups or implicit arguments.
+		 */
+		if (indirect && !ebpfos_native_kfunc(kfunc.id))
+			return name;
+		return btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog) ? NULL : name;
+	}
+	if (ebpfos_blocking_primitive(name) ||
+	    ebpfos_native_lock_acquire(name) || ebpfos_native_lock_release(name) ||
+	    ebpfos_native_ref_acquire(name) || ebpfos_native_ref_release(name))
+		return NULL;
+	return name;
+}
+
 static int check_subprogs(struct bpf_verifier_env *env)
 {
 	int i, subprog_start, subprog_end, off, cur_subprog = 0;
 	struct bpf_subprog_info *subprog = env->subprog_info;
 	struct bpf_insn *insn = env->prog->insnsi;
 	int insn_cnt = env->prog->len;
+	int boundary_err = 0;
 
 	/* now check that all jumps are within the same subprog */
 	subprog_start = subprog[cur_subprog].start;
@@ -6046,8 +6077,19 @@ static int check_subprogs(struct bpf_verifier_env *env)
 			subprog[cur_subprog].has_ld_abs = true;
 		if (BPF_CLASS(code) != BPF_JMP && BPF_CLASS(code) != BPF_JMP32)
 			goto next;
-		if (BPF_OP(code) == BPF_CALL)
+		if (BPF_OP(code) == BPF_CALL) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    BPF_SRC(code) != BPF_X) {
+				const char *target = safe_unverified_target(env, &insn[i], false);
+
+				if (target) {
+					verbose(env, "safe policy: func#%d insn %d verified -> unverified: %s\n",
+						cur_subprog, i, target);
+					boundary_err = -EACCES;
+				}
+			}
 			goto next;
+		}
 		if (BPF_OP(code) == BPF_EXIT) {
 			subprog[cur_subprog].exit_idx = i;
 			goto next;
@@ -6076,7 +6118,7 @@ next:
 				subprog_end = subprog[cur_subprog + 1].start;
 		}
 	}
-	return 0;
+	return boundary_err;
 }
 
 /*
@@ -18679,8 +18721,13 @@ int bpf_fetch_kfunc_arg_meta(struct bpf_verifier_env *env,
 	 * merge_callee_effects() carries it up BPF-to-BPF call edges before
 	 * global functions are verified independently of their callers.
 	 */
-	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && meta->desc)
-		meta->kfunc_flags = meta->desc->flags & KF_SLEEPABLE;
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		if (meta->desc)
+			meta->kfunc_flags = meta->desc->flags & KF_SLEEPABLE;
+		else if (ebpfos_fn_is_sleepable(kfunc.btf, btf_type_by_id(kfunc.btf, kfunc.id),
+						kfunc.name))
+			meta->kfunc_flags = KF_SLEEPABLE;
+	}
 
 	if (!kfunc.flags || !btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog)) {
 		/* The administrator's source component may use an ordinary native
@@ -23970,6 +24017,34 @@ static int check_indirect_jump(struct bpf_verifier_env *env, struct bpf_insn *in
 }
 
 
+/* Resolve each incoming state separately. A callback field carries only
+ * a prototype, whereas a resident symbol load retains the FUNC identity.
+ * Use a verifier-local instruction so B1/B2 and the argument checker see
+ * the same target as a direct call. The JIT still sees the register call.
+ */
+static int resolve_safe_callx(struct bpf_verifier_env *env, u32 regno,
+			      struct bpf_insn *call)
+{
+	struct bpf_reg_state *reg;
+	const char *name = NULL;
+
+	if (regno >= MAX_BPF_REG || check_reg_arg(env, regno, SRC_OP))
+		return -EINVAL;
+	reg = reg_state(env, regno);
+	if (reg->type == PTR_TO_BTF_FUNC && reg->btf == btf_vmlinux &&
+	    tnum_equals_const(reg->var_off, 0) && env->prog->gpl_compatible) {
+		*call = BPF_CALL_KFUNC(0, reg->btf_id);
+		name = safe_unverified_target(env, call, true);
+		if (!name) {
+			env->prog->aux->has_callx = true;
+			return 0;
+		}
+	}
+	verbose(env, "safe policy: func#%u insn %d verified -> unverified: <indirect> %s\n",
+		cur_func(env)->subprogno, env->insn_idx, name ?: "");
+	return -EACCES;
+}
+
 static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 {
 	int err;
@@ -24014,6 +24089,15 @@ static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 
 		env->jmps_processed++;
 		if (opcode == BPF_CALL) {
+			struct bpf_insn resolved;
+
+			if (BPF_SRC(insn->code) == BPF_X &&
+			    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+				err = resolve_safe_callx(env, insn->imm, &resolved);
+				if (err)
+					return err;
+				insn = &resolved;
+			}
 			/* B2, safe policy: while a native lock acquired by
 			 * name is held, only its own release may run; every
 			 * other call (helper, kfunc, native) is rejected.
