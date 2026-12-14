@@ -10099,9 +10099,8 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 	} else if (base_type(reg->type) == PTR_TO_MEM) {
 		bool rdonly_mem = type_is_rdonly_mem(reg->type);
 		bool rdonly_untrusted = rdonly_mem && (reg->type & PTR_UNTRUSTED);
-
-		/* Probe reads do not select a CPU or authorize a user access. */
-
+		bool livepatch = env->prog->aux->ebpfos_component &&
+				 env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
 
 		if (type_may_be_null(reg->type)) {
 			verbose(env, "R%d invalid mem access '%s'\n", regno,
@@ -10109,8 +10108,10 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			return -EACCES;
 		}
 
-		if (t == BPF_WRITE && rdonly_mem &&
-		    !env->prog->aux->ebpfos_component) {
+		/* A safe caller may have supplied read-only storage. Enforce
+		 * the same permission when verifying the callee's body.
+		 */
+		if (t == BPF_WRITE && rdonly_mem && !livepatch) {
 			verbose(env, "R%d cannot write into %s\n",
 				regno, reg_type_str(env, reg->type));
 			return -EACCES;
@@ -10125,12 +10126,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		/*
 		 * Accesses to untrusted PTR_TO_MEM are done through probe
 		 * instructions, hence no need to check bounds in that case.
-		 * A compiled definition that stores into such memory keeps the
+		 * A livepatch component that stores into such memory keeps the
 		 * native store's plain form: the same untrusted word gave it
 		 * no extent, so there is nothing to bound.
 		 */
-		if (rdonly_untrusted && (t == BPF_READ ||
-		    (t == BPF_WRITE && env->prog->aux->ebpfos_component))) {
+		if (rdonly_untrusted && (t == BPF_READ || (t == BPF_WRITE && livepatch))) {
 			note_probe_read_scope(env);
 			/* The kernel supplies this word and the JIT already reads it
 			 * with a fault-handled load. A compiled definition may
