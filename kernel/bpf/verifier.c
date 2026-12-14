@@ -3177,8 +3177,10 @@ static int bpf_add_kfunc_desc(struct bpf_verifier_env *env, u32 func_id,
 		desc->imm = func_id;
 		desc->kop = kfunc.kop;
 	} else {
+		const char *name = kfunc.name;
+		char *source_name = NULL;
+
 		if ((s16)offset == BPF_BTF_SOURCE) {
-			char *name;
 			const char *target = btf_find_decl_tag_value(kfunc.btf,
 				btf_type_by_id(kfunc.btf, kfunc.id), -1, "ksym:name:");
 			size_t length;
@@ -3186,18 +3188,18 @@ static int bpf_add_kfunc_desc(struct bpf_verifier_env *env, u32 func_id,
 			length = IS_ERR(target) ? bpf_core_essential_name_len(kfunc.name) : strlen(target);
 			if (IS_ERR(target))
 				target = kfunc.name;
-			name = kstrndup(target, length, GFP_KERNEL);
-			if (!name) {
+			source_name = kstrndup(target, length, GFP_KERNEL);
+			if (!source_name) {
 				err = -ENOMEM;
 				goto err_remove_desc;
 			}
-			addr = kallsyms_lookup_name(name);
-			kfree(name);
-			/* Module calls keep their BTF/module reference path. */
-
-		} else {
-			addr = kallsyms_lookup_name(kfunc.name);
+			name = source_name;
 		}
+		addr = kallsyms_lookup_name(name);
+		if (prog_aux->safety_policy == BPF_POLICY_SAFE &&
+		    ebpfos_fn_is_sleepable(kfunc.btf, btf_type_by_id(kfunc.btf, func_id), name))
+			desc->flags |= KF_SLEEPABLE;
+		kfree(source_name);
 		if (!addr) {
 			verbose(env, "cannot find address for kernel function %s\n",
 				kfunc.name);
@@ -18319,8 +18321,9 @@ static int check_native_ref(struct bpf_verifier_env *env, const char *name, u32 
  */
 static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					    struct btf *btf,
-					    u32 arg_id,
-					    const struct btf_type *declaration)
+					    const struct bpf_kfunc_desc *desc,
+					    const struct btf_type *declaration,
+					    u32 arg_id)
 {
 	const char *name;
 	bool lock, unlock;
@@ -18333,8 +18336,9 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 	if (!name || !*name)
 		return 0;
 
-	/* B1: the compiler's fn:sleepable tag on the callee's BTF FUNC. */
-	if (ebpfos_fn_is_sleepable(btf, declaration) &&
+	/* Resolved callx targets have no direct-call descriptor. */
+	if ((desc ? desc->flags & KF_SLEEPABLE :
+	     ebpfos_fn_is_sleepable(btf, declaration, name)) &&
 	    !in_sleepable_context(env)) {
 		verbose(env, "safe policy: sleepable native call %s in %s\n",
 			name, non_sleepable_context_description(env));
@@ -18393,7 +18397,7 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
 			owner, bpf_verifier_subprog_name(env, owner));
 	}
 	if (!err)
-		err = check_ebpfos_safe_native_effects(env, btf, arg_id, declaration);
+		err = check_ebpfos_safe_native_effects(env, btf, desc, declaration, arg_id);
 	return err;
 }
 
@@ -18447,6 +18451,13 @@ int bpf_fetch_kfunc_arg_meta(struct bpf_verifier_env *env,
 	if (env->prog->aux->kfunc_tab)
 		meta->desc = find_kfunc_desc(env->prog, func_id, offset);
 
+	/* Feed the resolved effect to the CFG walk even for native calls.
+	 * merge_callee_effects() carries it up BPF-to-BPF call edges before
+	 * global functions are verified independently of their callers.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && meta->desc)
+		meta->kfunc_flags = meta->desc->flags & KF_SLEEPABLE;
+
 	if (!kfunc.flags || !btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog)) {
 		/* The administrator's source component may use an ordinary native
 		 * entry with the same prototype contract as a typed callback. A
@@ -18456,7 +18467,7 @@ int bpf_fetch_kfunc_arg_meta(struct bpf_verifier_env *env,
 		return 0;
 	}
 
-	meta->kfunc_flags = *kfunc.flags;
+	meta->kfunc_flags |= *kfunc.flags;
 
 	return 0;
 }
