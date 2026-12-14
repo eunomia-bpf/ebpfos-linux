@@ -13085,6 +13085,8 @@ static int setup_func_entry(struct bpf_verifier_env *env, int subprog, int calls
 			callsite,
 			state->curframe + 1 /* frameno within this callchain */,
 			subprog /* subprog number within this prog */);
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+		callee->inherited_rcu_locks = state->active_rcu_locks;
 	err = set_callee_state_cb(env, caller, callee, callsite);
 	if (err)
 		goto err_out;
@@ -14272,6 +14274,11 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 	int err;
 
 	callee = state->frame[state->curframe];
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    state->active_rcu_locks != callee->inherited_rcu_locks) {
+		verbose(env, "safe policy: unbalanced RCU read lock on subprogram return\n");
+		return -EINVAL;
+	}
 	r0 = &callee->regs[BPF_REG_0];
 	if (r0->type == PTR_TO_STACK) {
 		/* technically it's ok to return caller's stack pointer
@@ -18963,6 +18970,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 
 		if (env->cur_state->active_rcu_locks == 0) {
 			verbose(env, "unmatched rcu read unlock (kernel function %s)\n", func_name);
+			return -EINVAL;
+		}
+		/* A later re-acquire cannot restore the caller's original section. */
+		if (env->cur_state->active_rcu_locks <= cur_func(env)->inherited_rcu_locks) {
+			verbose(env, "safe policy: cannot release an inherited RCU read lock\n");
 			return -EINVAL;
 		}
 		if (--env->cur_state->active_rcu_locks == 0) {
