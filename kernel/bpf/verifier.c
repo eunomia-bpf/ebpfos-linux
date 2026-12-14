@@ -13527,8 +13527,12 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 		return -EACCES;
 	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM || arg->arg_type & PTR_UNTRUSTED)
 		return 0;
+	/* A byte span proves neither user nor per-CPU address space.
+	 * Independent entry verification inherits the declared qualifiers.
+	 */
 	if ((!read_only && type_is_rdonly_mem(reg->type)) ||
-	    (reg->type & (MEM_USER | MEM_PERCPU | PTR_UNTRUSTED)))
+	    ((arg->arg_type | reg->type) & (MEM_USER | MEM_PERCPU)) ||
+	    (reg->type & PTR_UNTRUSTED))
 		return -EACCES;
 	if (!arg->mem_size_arg) {
 		if (arg->mem_size >= BPF_MAX_VAR_SIZ)
