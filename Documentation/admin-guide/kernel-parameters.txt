@@ -1592,6 +1592,15 @@ Kernel parameters
 			PCI device even when its classcode is not of the
 			UART class.
 
+	ebpfos_safe_writes= [BPF]
+			Comma-separated list of vmlinux struct.member names.
+			By default, safe components cannot write shared fields.
+			Each entry permits any safe component to request writes
+			to that integer member on instances of the named type.
+			The requesting subprogram must match the write site,
+			including its exact field offset and size. The list is
+			fixed at boot and does not affect livepatch admission.
+
 	edac_report=	[HW,EDAC] Control how to report EDAC event
 			Format: {"on" | "off" | "force"}
 			on: enable EDAC to report H/W event. May be overridden
