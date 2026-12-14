@@ -13433,6 +13433,53 @@ static const struct btf_type *native_callable_proto(struct btf *btf, u32 id,
 	return type && btf_type_is_func_proto(type) ? type : NULL;
 }
 
+/* Independent entry verification grants the declared span and permissions.
+ * Prove those facts from the caller before using the global summary.
+ */
+static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
+				 u32 i, u32 regno)
+{
+	const struct bpf_subprog_arg_info *arg = &sub->args[i];
+	struct bpf_reg_state *reg = &cur_regs(env)[regno];
+	struct native_arg_scope temporary __free(native_arg) = {};
+	bool read_only = arg->arg_type & MEM_RDONLY;
+	int count;
+
+	if (arg->has_scalar_max) {
+		if (reg->type != SCALAR_VALUE || reg->umax_value > arg->scalar_max)
+			return -EACCES;
+		return mark_chain_precision(env, regno);
+	}
+	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM &&
+	    base_type(arg->arg_type) != ARG_PTR_TO_BTF_ID)
+		return 0;
+	if ((arg->arg_type & PTR_UNTRUSTED) && !arg->nonnull)
+		return 0;
+	if (!type_may_be_null(arg->arg_type) &&
+	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
+		return -EACCES;
+	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM || arg->arg_type & PTR_UNTRUSTED)
+		return 0;
+	if ((!read_only && type_is_rdonly_mem(reg->type)) ||
+	    (reg->type & (MEM_USER | MEM_PERCPU | PTR_UNTRUSTED)))
+		return -EACCES;
+	if (!arg->mem_size_arg) {
+		if (arg->mem_size >= BPF_MAX_VAR_SIZ)
+			return -EACCES;
+		return check_mem_reg(env, reg, regno, arg->mem_size, read_only);
+	}
+
+	/* The count need not follow the buffer or occupy a register. */
+	count = sub->native_frame ?
+		native_call_arg_reg(env, env->prog->aux->btf, &sub->native_abi,
+				    arg->mem_size_arg - 1, &temporary) : arg->mem_size_reg;
+	if (count < 0)
+		return count;
+	if (cur_regs(env)[count].type != SCALAR_VALUE)
+		return -EACCES;
+	return check_call_mem_size_reg(env, &cur_regs(env)[count], count, regno, read_only, true);
+}
+
 /* A callee may write through a writable memory argument, so the caller's
  * stack bytes it can reach hold unknown values after the call. This is the
  * call's state transition, never a refusal. The access check that also
@@ -13498,53 +13545,6 @@ static void native_result_buffer_word(struct bpf_verifier_env *env,
 	spi = (-at - 1) / BPF_REG_SIZE;
 	save_register_state(env, frame, spi, word, BPF_REG_SIZE);
 	mark_stack_slot_scratched(env, spi);
-}
-
-/* Independent entry verification grants the declared span and permissions.
- * Prove those facts from the caller before using the global summary.
- */
-static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
-				 u32 i, u32 regno)
-{
-	const struct bpf_subprog_arg_info *arg = &sub->args[i];
-	struct bpf_reg_state *reg = &cur_regs(env)[regno];
-	struct native_arg_scope temporary __free(native_arg) = {};
-	bool read_only = arg->arg_type & MEM_RDONLY;
-	int count;
-
-	if (arg->has_scalar_max) {
-		if (reg->type != SCALAR_VALUE || reg->umax_value > arg->scalar_max)
-			return -EACCES;
-		return mark_chain_precision(env, regno);
-	}
-	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM &&
-	    base_type(arg->arg_type) != ARG_PTR_TO_BTF_ID)
-		return 0;
-	if ((arg->arg_type & PTR_UNTRUSTED) && !arg->nonnull)
-		return 0;
-	if (!type_may_be_null(arg->arg_type) &&
-	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
-		return -EACCES;
-	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM || arg->arg_type & PTR_UNTRUSTED)
-		return 0;
-	if ((!read_only && type_is_rdonly_mem(reg->type)) ||
-	    (reg->type & (MEM_USER | MEM_PERCPU | PTR_UNTRUSTED)))
-		return -EACCES;
-	if (!arg->mem_size_arg) {
-		if (arg->mem_size >= BPF_MAX_VAR_SIZ)
-			return -EACCES;
-		return check_mem_reg(env, reg, regno, arg->mem_size, read_only);
-	}
-
-	/* The count need not follow the buffer or occupy a register. */
-	count = sub->native_frame ?
-		native_call_arg_reg(env, env->prog->aux->btf, &sub->native_abi,
-				    arg->mem_size_arg - 1, &temporary) : arg->mem_size_reg;
-	if (count < 0)
-		return count;
-	if (cur_regs(env)[count].type != SCALAR_VALUE)
-		return -EACCES;
-	return check_call_mem_size_reg(env, &cur_regs(env)[count], count, regno, read_only, true);
 }
 
 static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
