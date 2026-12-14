@@ -8617,15 +8617,27 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		const char *tag = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_mem:");
 		const char *kernel = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_mem:");
 
+		bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
+
+		if (safe && (PTR_ERR_OR_ZERO(tag) != -ENOENT ||
+			     PTR_ERR_OR_ZERO(kernel) != -ENOENT) &&
+		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
+		     !btf_type_is_ptr(btf_type_skip_modifiers(btf, t->type, NULL)))) {
+			bpf_log(log, "safe policy: conflicting read-only result contract\n");
+			return -EACCES;
+		}
 		if (!IS_ERR(kernel)) {
 			tag = kernel;
 			sub->readonly_kernel_result = true;
 		}
 		if (!IS_ERR(tag)) {
-			u32 bytes;
+			u32 bytes = 0;
+			int err = kstrtou32(tag, 10, &bytes);
 
-			kstrtou32(tag, 10, &bytes);
-
+			if (safe && (err || !bytes || bytes >= BPF_MAX_VAR_SIZ)) {
+				bpf_log(log, "safe policy: invalid read-only result size\n");
+				return -EACCES;
+			}
 			sub->readonly_result_size = bytes;
 		}
 	}

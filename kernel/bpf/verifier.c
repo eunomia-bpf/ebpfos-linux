@@ -23367,6 +23367,46 @@ enforce_retval:
 	return 0;
 }
 
+/* A global caller sees a non-null byte span with no lifetime dependency
+ * on the callee. Prove the declared span at every independently checked
+ * exit before allowing that summary to stand.
+ */
+static int check_readonly_byte_result(struct bpf_verifier_env *env,
+				      const struct bpf_subprog_info *sub)
+{
+	struct bpf_reg_state *reg = reg_state(env, BPF_REG_0);
+	u32 size = sub->readonly_result_size;
+	int err;
+
+	err = check_reg_arg(env, BPF_REG_0, SRC_OP);
+	if (err)
+		return err;
+
+	if (reg->type == PTR_TO_MAP_VALUE && !sub->readonly_kernel_result) {
+		struct bpf_map *map = reg->map_ptr;
+
+		if (map->map_type == BPF_MAP_TYPE_ARRAY && IS_ERR_OR_NULL(map->record) &&
+		    bpf_map_is_rdonly(map))
+			return check_helper_mem_access(env, BPF_REG_0, size, BPF_READ, false, NULL);
+	}
+	if (reg->type == (PTR_TO_MEM | MEM_RDONLY) && reg->mem_size &&
+	    (reg->mem_stable == BPF_MEM_KERNEL_STABLE ||
+	     (!sub->readonly_kernel_result && reg->mem_stable == BPF_MEM_PROGRAM_STABLE)))
+		return check_mem_region_access(env, BPF_REG_0, 0, size, reg->mem_size, false);
+
+	if (reg->type == PTR_TO_BTF_ID && reg->btf == btf_vmlinux &&
+	    reg->mem_stable == BPF_MEM_KERNEL_STABLE && tnum_is_const(reg->var_off) &&
+	    reg->var_off.value <= U32_MAX) {
+		if (btf_type_is_scalar_region(reg->btf, reg->btf_id, reg->var_off.value, size))
+			return 0;
+		verbose(env, "safe policy: read-only result overlaps typed or managed fields or exceeds object\n");
+		return -EACCES;
+	}
+
+	verbose(env, "safe policy: read-only result requires stable read-only storage\n");
+	return -EACCES;
+}
+
 static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 {
 	struct bpf_func_state *frame = cur_func(env);
@@ -23379,8 +23419,11 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		return 0;
 	if (sub->result_argument || sub->readonly_result_btf_id || sub->null_result)
 		return check_reg_arg(env, BPF_REG_0, SRC_OP);
-	if (sub->readonly_result_size)
+	if (sub->readonly_result_size) {
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+			return check_readonly_byte_result(env, sub);
 		return 0;
+	}
 	if (subprog_returns_void(env, frame->subprogno))
 		return 0;
 	for (i = 0; i < count; i++) {
