@@ -8640,16 +8640,20 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		}
 	}
 	{
-		const char *tag = btf_find_decl_tag_value(btf, fn_t, -1, "ret:null");
-
-		if (!IS_ERR(tag)) {
-			sub->null_result = true;
-		}
-	}
-	{
+		const char *null = btf_find_decl_tag_value(btf, fn_t, -1, "ret:null");
 		const char *tag = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_btf");
 		const struct btf_type *result = btf_type_skip_modifiers(btf, t->type, NULL);
+		bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
 
+		if (safe && (null != ERR_PTR(-ENOENT) || tag != ERR_PTR(-ENOENT)) &&
+		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
+		     !btf_type_is_ptr(result) || (!IS_ERR(null) && *null) ||
+		     (!IS_ERR(tag) && *tag))) {
+			bpf_log(log, "safe policy: invalid nullable result contract\n");
+			return -EACCES;
+		}
+		if (!IS_ERR(null))
+			sub->null_result = true;
 		if (!IS_ERR(tag)) {
 			int id;
 
@@ -8657,6 +8661,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 			 * No module lifetime is borrowed by a permanent result.
 			 */
 			id = btf_get_ptr_to_btf_id(log, -1, btf, result, NULL);
+			if (safe && id <= 0)
+				return -EACCES;
 			if (id >= 0)
 				sub->readonly_result_btf_id = id;
 		}
