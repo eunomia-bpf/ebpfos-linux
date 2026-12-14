@@ -10156,11 +10156,24 @@ int bpf_program__set_prepare_load_fn(struct bpf_program *prog,
 }
 
 int bpf_program__set_ebpfos_field_accesses(struct bpf_program *prog,
-				const struct bpf_ebpfos_field_access *fields,
-				__u32 count)
+			const struct bpf_ebpfos_field_access *fields,
+			__u32 count)
 {
 	prog->ebpfos_field_accesses = fields;
 	prog->ebpfos_field_access_cnt = count;
+	return 0;
+}
+
+int bpf_program__set_safety_policy(struct bpf_program *prog, __u32 policy)
+{
+	if (prog->obj->state >= OBJ_LOADED)
+		return libbpf_err(-EBUSY);
+	if (policy == BPF_POLICY_SAFE)
+		prog->prog_flags |= BPF_F_SAFETY_POLICY;
+	else if (policy == BPF_POLICY_LIVEPATCH)
+		prog->prog_flags &= ~BPF_F_SAFETY_POLICY;
+	else
+		return libbpf_err(-EINVAL);
 	return 0;
 }
 
