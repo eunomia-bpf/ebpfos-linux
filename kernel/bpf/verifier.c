@@ -3077,9 +3077,7 @@ static bool ebpfos_native_unlock_same(struct bpf_verifier_env *env,
 
 	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
 		return false;
-	const char *acquired = kfunc.name ? ebpfos_native_lock_pair(kfunc.name) : NULL;
-
-	return acquired && !strcmp(acquired, held);
+	return kfunc.name && ebpfos_native_lock_release(kfunc.name) == held;
 }
 
 static int bpf_add_kfunc_desc(struct bpf_verifier_env *env, u32 func_id,
@@ -18594,8 +18592,8 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					    const struct btf_type *declaration,
 					    u32 arg_id)
 {
-	const char *name;
-	bool lock, unlock;
+	const char *name, *lock, *unlock;
+	u32 lock_id = 0;
 
 	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
 		return 0;
@@ -18614,31 +18612,34 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 		return -EACCES;
 	}
 
-	/* B2: lock acquire/release pairing by name. */
+	/* Mutex entry points share a release, but only for the same object.
+	 * Argument-free locks such as console_lock retain their singleton key.
+	 */
 	lock = ebpfos_native_lock_acquire(name);
 	unlock = ebpfos_native_lock_release(name);
+	if ((lock || unlock) && !strcmp(lock ?: unlock, "mutex_lock")) {
+		if (!arg_id) {
+			verbose(env, "safe policy: %s requires a tracked mutex\n", name);
+			return -EINVAL;
+		}
+		lock_id = arg_id;
+	}
 	if (lock) {
-		const char *canonical = ebpfos_native_lock_canonical(name);
-
-		if (!canonical ||
-		    find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)canonical)) {
+		if (find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id, (void *)lock)) {
 			verbose(env, "safe policy: %s acquires a second native lock in one function\n",
 				name);
 			return -EINVAL;
 		}
-		return acquire_lock_state(env, env->insn_idx, REF_TYPE_NATIVE_LOCK, 0,
-					  (void *)canonical);
+		return acquire_lock_state(env, env->insn_idx, REF_TYPE_NATIVE_LOCK, lock_id,
+					  (void *)lock);
 	}
 	if (unlock) {
-		const char *acquired = ebpfos_native_lock_pair(name);
-
-		if (!acquired ||
-		    !find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired)) {
+		if (!find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id, (void *)unlock)) {
 			verbose(env, "safe policy: %s without a matching acquire of the same lock in this function\n",
 				name);
 			return -EINVAL;
 		}
-		return release_lock_state(env, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
+		return release_lock_state(env, REF_TYPE_NATIVE_LOCK, lock_id, (void *)unlock);
 	}
 
 	return check_native_ref(env, name, arg_id);
