@@ -3,6 +3,7 @@
 #include <linux/bpf_native_abi.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
+#include <linux/ebpfos.h>
 #include <linux/init.h>
 #include <linux/threads.h>
 #include <asm/apicdef.h>
@@ -52,6 +53,11 @@ BTF_KFUNCS_START_OPTIONAL(ebpfos_native_ids)
 #undef NATIVE_COUNT_MAX
 #undef NATIVE_POINTEE_TAG
 BTF_KFUNCS_END(ebpfos_native_ids)
+
+bool ebpfos_native_kfunc(u32 id)
+{
+	return btf_id_set8_contains(&ebpfos_native_ids, id);
+}
 
 static const struct btf_kfunc_id_set ebpfos_native_set = {
 	.set = &ebpfos_native_ids,
