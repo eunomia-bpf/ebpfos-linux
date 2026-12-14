@@ -892,7 +892,9 @@ static bool refsafe(struct bpf_verifier_state *old, struct bpf_verifier_state *c
 		case REF_TYPE_LOCK:
 		case REF_TYPE_RES_LOCK:
 		case REF_TYPE_RES_LOCK_IRQ:
-			if (old->refs[i].ptr != cur->refs[i].ptr)
+		case REF_TYPE_NATIVE_LOCK:
+			if (old->refs[i].ptr != cur->refs[i].ptr ||
+			    old->refs[i].lock_frameno != cur->refs[i].lock_frameno)
 				return false;
 			break;
 		default:
@@ -1355,7 +1357,8 @@ int bpf_is_state_visited(struct bpf_verifier_env *env, int insn_idx)
 			 * invariant comparison and SCC read/precision propagation;
 			 * the current work and resource limits still apply.
 			 */
-			if ((env->subprog_info[cur->frame[cur->curframe]->subprogno].protocol_bounded ||
+			if (env->prog->aux->safety_policy != BPF_POLICY_SAFE &&
+			    (env->subprog_info[cur->frame[cur->curframe]->subprogno].protocol_bounded ||
 			     env->prog->aux->ebpfos_component) &&
 			    env->insn_aux_data[insn_idx].scc &&
 			    sl->state.may_goto_depth == cur->may_goto_depth &&
