@@ -938,6 +938,8 @@ static bool func_states_equal(struct bpf_verifier_env *env, struct bpf_func_stat
 
 	if (old->callback_depth > cur->callback_depth)
 		return false;
+	if (old->inherited_rcu_locks != cur->inherited_rcu_locks)
+		return false;
 
 	for (i = 0; i < MAX_BPF_REG; i++)
 		if (((1 << i) & live_regs) &&
