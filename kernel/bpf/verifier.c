@@ -3077,9 +3077,7 @@ static bool ebpfos_native_unlock_same(struct bpf_verifier_env *env,
 
 	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
 		return false;
-	const char *acquired = kfunc.name ? ebpfos_native_lock_pair(kfunc.name) : NULL;
-
-	return acquired && !strcmp(acquired, held);
+	return kfunc.name && ebpfos_native_lock_release(kfunc.name) == held;
 }
 
 static int bpf_add_kfunc_desc(struct bpf_verifier_env *env, u32 func_id,
@@ -8265,6 +8263,17 @@ static int check_generic_ptr_alignment(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* A native word can encode an address, but it carries no verified object
+ * bounds or lifetime. Only livepatch may use it as a memory operand.
+ */
+static bool is_livepatch_address_word(const struct bpf_verifier_env *env,
+				      const struct bpf_reg_state *reg)
+{
+	return reg->type == SCALAR_VALUE && reg->address_word &&
+	       env->prog->aux->ebpfos_component &&
+	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
+}
+
 static int check_ptr_alignment(struct bpf_verifier_env *env,
 			       const struct bpf_reg_state *reg, int off,
 			       int size, bool strict_alignment_once)
@@ -8276,8 +8285,7 @@ static int check_ptr_alignment(struct bpf_verifier_env *env,
 	 * x86 native word accesses, including locked atomics, need no numeric
 	 * alignment promise. Keep stack/spill and other pointer models intact.
 	 */
-	if (IS_ENABLED(CONFIG_X86_64) && env->prog->aux->ebpfos_component &&
-	    reg->type == SCALAR_VALUE && reg->address_word)
+	if (IS_ENABLED(CONFIG_X86_64) && is_livepatch_address_word(env, reg))
 		strict = false;
 
 	switch (reg->type) {
@@ -10299,8 +10307,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 	} else if (reg->type == PTR_TO_ARENA) {
 		if (t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown(env, regs, value_regno);
-	} else if (reg->type == SCALAR_VALUE && reg->address_word &&
-		   env->prog->aux->ebpfos_component) {
+	} else if (is_livepatch_address_word(env, reg)) {
 		/* A compiled definition dereferences an address it read out of
 		 * kernel memory, exactly as the native function's own load did.
 		 * The word arrived through an option-A probe-safe read, so the
@@ -18594,8 +18601,8 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					    const struct btf_type *declaration,
 					    u32 arg_id)
 {
-	const char *name;
-	bool lock, unlock;
+	const char *name, *lock, *unlock;
+	u32 lock_id = 0;
 
 	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
 		return 0;
@@ -18614,31 +18621,34 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 		return -EACCES;
 	}
 
-	/* B2: lock acquire/release pairing by name. */
+	/* Mutex entry points share a release, but only for the same object.
+	 * Argument-free locks such as console_lock retain their singleton key.
+	 */
 	lock = ebpfos_native_lock_acquire(name);
 	unlock = ebpfos_native_lock_release(name);
+	if ((lock || unlock) && !strcmp(lock ?: unlock, "mutex_lock")) {
+		if (!arg_id) {
+			verbose(env, "safe policy: %s requires a tracked mutex\n", name);
+			return -EINVAL;
+		}
+		lock_id = arg_id;
+	}
 	if (lock) {
-		const char *canonical = ebpfos_native_lock_canonical(name);
-
-		if (!canonical ||
-		    find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)canonical)) {
+		if (find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id, (void *)lock)) {
 			verbose(env, "safe policy: %s acquires a second native lock in one function\n",
 				name);
 			return -EINVAL;
 		}
-		return acquire_lock_state(env, env->insn_idx, REF_TYPE_NATIVE_LOCK, 0,
-					  (void *)canonical);
+		return acquire_lock_state(env, env->insn_idx, REF_TYPE_NATIVE_LOCK, lock_id,
+					  (void *)lock);
 	}
 	if (unlock) {
-		const char *acquired = ebpfos_native_lock_pair(name);
-
-		if (!acquired ||
-		    !find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired)) {
+		if (!find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id, (void *)unlock)) {
 			verbose(env, "safe policy: %s without a matching acquire of the same lock in this function\n",
 				name);
 			return -EINVAL;
 		}
-		return release_lock_state(env, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
+		return release_lock_state(env, REF_TYPE_NATIVE_LOCK, lock_id, (void *)unlock);
 	}
 
 	return check_native_ref(env, name, arg_id);
