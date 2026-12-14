@@ -119,31 +119,17 @@ ebpfos_native_lock_canonical(const char *acquire_name)
 	return NULL;
 }
 
-/* B2: core object refcount pairs, recognized by exact kernel symbol name.
- * Acquire adds a reference the function must release; release consumes one.
- */
-static __always_inline bool
-ebpfos_native_ref_acquire(const char *name)
-{
-	static const char *const acquire[] = {
-		"igrab", "get_file", "sock_hold", "dget", "dget_parent", NULL,
-	};
-	for (size_t i = 0; acquire[i]; i++)
-		if (!strcmp(name, acquire[i]))
-			return true;
-	return false;
-}
-
-static __always_inline bool
-ebpfos_native_ref_release(const char *name)
-{
-	static const char *const release[] = {
-		"iput", "fput", "sock_put", "dput", NULL,
-	};
-	for (size_t i = 0; release[i]; i++)
-		if (!strcmp(name, release[i]))
-			return true;
-	return false;
-}
+/* A release may match several producers, but only for the same object. */
+static const struct ebpfos_ref_pair {
+	const char *acquire;
+	const char *release;
+	bool holds_argument;
+} ebpfos_ref_pairs[] = {
+	{ "igrab", "iput" },
+	{ "get_file", "fput" },
+	{ "sock_hold", "sock_put", true },
+	{ "dget", "dput" },
+	{ "dget_parent", "dput" },
+};
 
 #endif /* _KERNEL_BPF_EBPFOS_POLICY_H */

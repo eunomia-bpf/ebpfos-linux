@@ -18247,6 +18247,67 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* Use the native pointer's existing ID. Setting ref_obj_id here would
+ * also make an untrusted native result trusted by is_trusted_reg().
+ */
+static u32 native_ref_id(const struct bpf_reg_state *reg)
+{
+	if (base_type(reg->type) != PTR_TO_BTF_ID || !tnum_equals_const(reg->var_off, 0))
+		return 0;
+	return reg->id;
+}
+
+static int check_native_ref(struct bpf_verifier_env *env, const char *name, u32 arg_id)
+{
+	struct bpf_verifier_state *state = env->cur_state;
+	bool release = false;
+
+	for (int i = 0; i < ARRAY_SIZE(ebpfos_ref_pairs); i++) {
+		const struct ebpfos_ref_pair *pair = &ebpfos_ref_pairs[i];
+		struct bpf_reference_state *ref;
+
+		if (!strcmp(name, pair->acquire)) {
+			u32 id = pair->holds_argument ? arg_id : native_ref_id(&cur_regs(env)[BPF_REG_0]);
+
+			if (!id) {
+				verbose(env, "safe policy: %s requires a tracked object\n", name);
+				return -EINVAL;
+			}
+			ref = acquire_reference_state(env, env->insn_idx);
+			if (!ref)
+				return -ENOMEM;
+			ref->type = REF_TYPE_NATIVE_REF;
+			ref->id = id;
+			ref->ptr = (void *)pair->acquire;
+			return 0;
+		}
+		if (strcmp(name, pair->release))
+			continue;
+		release = true;
+		for (int j = 0; j < state->acquired_refs; j++) {
+			ref = &state->refs[j];
+			if (ref->type != REF_TYPE_NATIVE_REF || ref->id != arg_id ||
+			    ref->ptr != pair->acquire)
+				continue;
+			release_reference_state(state, j);
+			if (!pair->holds_argument) {
+				struct bpf_func_state *frame;
+				struct bpf_reg_state *reg;
+
+				bpf_for_each_reg_in_vstate(state, frame, reg, ({
+					if (base_type(reg->type) == PTR_TO_BTF_ID && reg->id == arg_id)
+						mark_reg_invalid(env, reg);
+				}));
+			}
+			return 0;
+		}
+	}
+	if (!release)
+		return 0;
+	verbose(env, "safe policy: %s without a matching reference to this object\n", name);
+	return -EINVAL;
+}
+
 /* Safe-policy static effects of one native (kernel BTF FUNC) call: B1
  * sleepable rejection in atomic context, B2 lock/refcount pairing through
  * the reference state. The livepatch policy never enters here.
@@ -18258,11 +18319,11 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
  */
 static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					    struct btf *btf,
-					    const struct btf_type *prototype,
+					    u32 arg_id,
 					    const struct btf_type *declaration)
 {
 	const char *name;
-	bool lock, unlock, ref, unref;
+	bool lock, unlock;
 
 	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
 		return 0;
@@ -18307,33 +18368,7 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 		return release_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, 0, (void *)acquired);
 	}
 
-	/* B2: refcount acquire/release pairing by name. */
-	ref = ebpfos_native_ref_acquire(name);
-	unref = ebpfos_native_ref_release(name);
-	if (ref || unref) {
-		struct bpf_reference_state *s;
-
-		if (ref) {
-			s = acquire_reference_state(env, env->insn_idx);
-			if (!s)
-				return -ENOMEM;
-			s->type = REF_TYPE_NATIVE_REF;
-			s->id = ++env->id_gen;
-			s->ptr = (void *)name;
-			return 0;
-		}
-		for (int i = 0; i < env->cur_state->acquired_refs; i++) {
-			s = &env->cur_state->refs[i];
-			if (s->type == REF_TYPE_NATIVE_REF && s->ptr == (void *)name) {
-				release_reference_state(env->cur_state, i);
-				return 0;
-			}
-		}
-		verbose(env, "safe policy: %s without a matching acquire in this function\n",
-			name);
-		return -EINVAL;
-	}
-	return 0;
+	return check_native_ref(env, name, arg_id);
 }
 
 static int check_native_function_call(struct bpf_verifier_env *env, struct btf *btf,
@@ -18341,6 +18376,9 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
                                       const struct btf_type *declaration,
                                       struct bpf_kfunc_desc *desc)
 {
+	/* The prototype check clobbers the first argument. */
+	u32 arg_id = env->prog->aux->safety_policy == BPF_POLICY_SAFE ?
+		     native_ref_id(&cur_regs(env)[BPF_REG_1]) : 0;
 	u32 owner = cur_func(env)->subprogno;
 	int err;
 
@@ -18355,7 +18393,7 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
 			owner, bpf_verifier_subprog_name(env, owner));
 	}
 	if (!err)
-		err = check_ebpfos_safe_native_effects(env, btf, prototype, declaration);
+		err = check_ebpfos_safe_native_effects(env, btf, arg_id, declaration);
 	return err;
 }
 
@@ -22003,7 +22041,7 @@ static int regs_bounds_sanity_check_branches(struct bpf_verifier_env *env)
 static void mark_ptr_or_null_reg(struct bpf_verifier_env *env,
 				 struct bpf_func_state *state,
 				 struct bpf_reg_state *reg, u32 id,
-				 bool is_null)
+				 bool is_null, bool keep_id)
 {
 	if (type_may_be_null(reg->type) && reg->id == id &&
 	    (is_rcu_reg(reg) || !WARN_ON_ONCE(!reg->id))) {
@@ -22036,7 +22074,7 @@ static void mark_ptr_or_null_reg(struct bpf_verifier_env *env,
 
 		mark_ptr_not_null_reg(reg);
 
-		if (!reg_may_point_to_spin_lock(reg)) {
+		if (!keep_id && !reg_may_point_to_spin_lock(reg)) {
 			/* For not-NULL ptr, reg->ref_obj_id will be reset
 			 * in release_reference().
 			 *
@@ -22059,6 +22097,24 @@ static void mark_ptr_or_null_regs(struct bpf_verifier_env *env,
 	struct bpf_reg_state *regs = state->regs, *reg;
 	u32 ref_obj_id = regs[regno].ref_obj_id;
 	u32 id = regs[regno].id;
+	bool keep_id = false;
+
+	/* A failed native acquisition owns nothing. Keep the ID on the
+	 * non-null path so only that pointer can discharge the reference.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && native_ref_id(&regs[regno])) {
+		for (int i = 0; i < vstate->acquired_refs; i++) {
+			struct bpf_reference_state *ref = &vstate->refs[i];
+
+			if (ref->type != REF_TYPE_NATIVE_REF || ref->id != id)
+				continue;
+			if (is_null)
+				release_reference_state(vstate, i);
+			else
+				keep_id = true;
+			break;
+		}
+	}
 
 	if (ref_obj_id && ref_obj_id == id && is_null)
 		/* regs[regno] is in the " == NULL" branch.
@@ -22068,7 +22124,7 @@ static void mark_ptr_or_null_regs(struct bpf_verifier_env *env,
 		WARN_ON_ONCE(release_reference_nomark(vstate, id));
 
 	bpf_for_each_reg_in_vstate(vstate, state, reg, ({
-		mark_ptr_or_null_reg(env, state, reg, id, is_null);
+		mark_ptr_or_null_reg(env, state, reg, id, is_null, keep_id);
 	}));
 }
 
