@@ -9164,7 +9164,8 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	u32 i;
 
 	if (!ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
-	    owner >= aux->func_info_cnt || reg->type & (MEM_RDONLY | NON_OWN_REF))
+	    owner >= aux->func_info_cnt || !is_trusted_reg(reg) ||
+	    reg->type & (MEM_RDONLY | NON_OWN_REF))
 		return false;
 
 	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
