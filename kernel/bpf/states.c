@@ -942,6 +942,9 @@ static bool func_states_equal(struct bpf_verifier_env *env, struct bpf_func_stat
 		return false;
 	if (old->inherited_rcu_locks != cur->inherited_rcu_locks)
 		return false;
+	if (old->result_stack_frame != cur->result_stack_frame ||
+	    old->result_stack_off != cur->result_stack_off)
+		return false;
 
 	for (i = 0; i < MAX_BPF_REG; i++)
 		if (((1 << i) & live_regs) &&

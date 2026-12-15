@@ -14193,6 +14193,85 @@ int map_set_for_each_callback_args(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* Stack liveness follows the declared argument and displacement. Only
+ * allow an actual return to that exact address in a still-live frame.
+ * The declaration never supplies a register value.
+ */
+static int prepare_stack_result(struct bpf_verifier_env *env,
+				struct bpf_func_state *caller,
+				struct bpf_func_state *callee)
+{
+	const struct bpf_subprog_info *sub = &env->subprog_info[callee->subprogno];
+	const struct bpf_native_arg *arg = NULL;
+	u32 index = sub->result_argument - 1;
+	struct bpf_reg_state *input;
+	s64 off;
+
+	if (!sub->args_cached || index >= sub->arg_cnt)
+		return 0;
+	if (sub->native_frame) {
+		if (sub->native_abi.result_buffer || index >= sub->native_abi.nr_args)
+			return 0;
+		arg = &sub->native_abi.args[index];
+		if (arg->size != BPF_REG_SIZE)
+			return 0;
+	}
+	if (arg && arg->reg < 0) {
+		const struct bpf_reg_state *sp = &caller->regs[BPF_REG_ARG_SP];
+		const struct bpf_subprog_info *parent = &env->subprog_info[caller->subprogno];
+		struct bpf_stack_state *slot;
+		u32 end;
+		int err;
+
+		/* Only a complete pointer spill in the outgoing argument area
+		 * can initialize the corresponding incoming slot.
+		 */
+		if (!parent->native_frame || sp->type != PTR_TO_STACK ||
+		    sp->frameno != caller->frameno || sp->native_stack_region != 1 ||
+		    !tnum_is_const(sp->var_off) || !IS_ALIGNED(arg->stack_offset, BPF_REG_SIZE) ||
+		    (u64)arg->stack_offset + BPF_REG_SIZE >
+		    min(parent->native_arg_out, sub->native_arg_in))
+			return 0;
+		off = -(s64)(parent->native_local_stack + round_up(parent->native_arg_out, 8));
+		if (sp->var_off.value != off || off < -caller->allocated_stack ||
+		    !IS_ALIGNED(off, BPF_REG_SIZE))
+			return 0;
+		slot = &caller->stack[bpf_get_spi(off + arg->stack_offset)];
+		if (memchr_inv(slot->slot_type, STACK_SPILL, BPF_REG_SIZE))
+			return 0;
+		input = &slot->spilled_ptr;
+		if (input->type != PTR_TO_STACK || input->native_stack_region)
+			return 0;
+		end = sub->native_local_stack + round_up(sub->native_arg_out, 8) +
+		      round_up(sub->native_arg_in, 8);
+		if (end > BPF_TRACKED_STACK || !IS_ALIGNED(end, BPF_REG_SIZE))
+			return 0;
+		err = grow_stack_state(env, callee, end);
+		if (err)
+			return err;
+		save_register_state(env, callee, bpf_get_spi(-(s64)end + arg->stack_offset),
+				    input, BPF_REG_SIZE);
+	} else {
+		u32 reg = arg ? arg->reg : index;
+
+		if (reg >= MAX_BPF_NATIVE_REG_ARGS)
+			return 0;
+		input = &caller->regs[bpf_arg_regno(reg)];
+	}
+	if (input->type != PTR_TO_STACK || input->native_stack_region ||
+	    input->frameno > caller->frameno || !tnum_is_const(input->var_off))
+		return 0;
+	off = (s64)input->var_off.value;
+	if (off < -(s64)BPF_TRACKED_STACK || off > 0)
+		return 0;
+	off += sub->result_argument_offset;
+	if (off >= 0 || off < -bpf_func(env, input)->allocated_stack)
+		return 0;
+	callee->result_stack_frame = input->frameno;
+	callee->result_stack_off = off;
+	return 0;
+}
+
 static int set_callee_state(struct bpf_verifier_env *env,
 			    struct bpf_func_state *caller,
 			    struct bpf_func_state *callee, int insn_idx)
@@ -14204,6 +14283,10 @@ static int set_callee_state(struct bpf_verifier_env *env,
 	 */
 	for (i = 0; i < MAX_BPF_NATIVE_REG_ARGS; i++)
 		callee->regs[bpf_arg_regno(i)] = caller->regs[bpf_arg_regno(i)];
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    bpf_subprog_is_global(env, callee->subprogno) &&
+	    env->subprog_info[callee->subprogno].result_argument)
+		return prepare_stack_result(env, caller, callee);
 	return 0;
 }
 
@@ -14447,13 +14530,10 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 		return -EINVAL;
 	}
 	r0 = &callee->regs[BPF_REG_0];
-	if (r0->type == PTR_TO_STACK) {
-		/* technically it's ok to return caller's stack pointer
-		 * (or caller's caller's pointer) back to the caller,
-		 * since these pointers are valid. Only current stack
-		 * pointer will be invalid as soon as function exits,
-		 * but let's be conservative
-		 */
+	if (r0->type == PTR_TO_STACK &&
+	    (!callee->result_stack_off || r0->frameno >= state->curframe ||
+	     r0->frameno != callee->result_stack_frame || r0->native_stack_region ||
+	     !tnum_is_const(r0->var_off) || (s64)r0->var_off.value != callee->result_stack_off)) {
 		verbose(env, "cannot return stack pointer to the caller\n");
 		return -EINVAL;
 	}
