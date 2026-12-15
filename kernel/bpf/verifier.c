@@ -13306,9 +13306,25 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	struct bpf_stack_state *slot;
 	s64 off;
 	int err;
+	bool safe = env->prog->aux->safety_policy == BPF_POLICY_SAFE;
 	bool zero = true;
 
+	/* The saved scalar describes a particular outgoing slot. It cannot
+	 * justify a range for adjacent storage or missing high bytes.
+	 */
+	if (safe && (!sub->native_frame || sp->type != PTR_TO_STACK ||
+		     sp->frameno != frame->frameno || sp->native_stack_region != 1 ||
+		     !tnum_is_const(sp->var_off) ||
+		     sp->var_off.value != -(s64)(sub->native_local_stack +
+						 round_up(sub->native_arg_out, 8)) ||
+		     !IS_ALIGNED(sp->var_off.value + arg->stack_offset, BPF_REG_SIZE) ||
+		     input_bytes > BPF_REG_SIZE ||
+		     (u64)arg->stack_offset + input_bytes > sub->native_arg_out))
+		return -EACCES;
+
 	err = check_stack_access_within_bounds(env, BPF_REG_ARG_SP, arg->stack_offset, input_bytes, BPF_READ);
+	if (err && safe)
+		return err;
 	off = (s64)sp->var_off.value + arg->stack_offset;
 	/* A slot the frame never grew to has no recorded value. */
 	if (off >= 0 || -off > frame->allocated_stack) {
@@ -13321,6 +13337,8 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	for (u32 byte = 0; byte < input_bytes; byte++) {
 		u8 type = slot->slot_type[7 - byte];
 
+		if (safe && bpf_is_spilled_reg(slot) && type != STACK_SPILL)
+			return -EACCES;
 		if (type != STACK_ZERO) zero = false;
 	}
 	native_value_scope(env, scope, regno);
@@ -13739,14 +13757,19 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				continue;
 			}
 			if (location->reg < 0) {
-				if (arg->arg_type != ARG_ANYTHING) {
-					ret = native_stack_arg_at(env, location, &temporary, 13,
-						native_named_input_bytes(btf, location));
-					if (ret) return ret;
-					regno = 13;
-					goto native_argument;
+				u32 bytes = native_named_input_bytes(btf, location);
+
+				if (arg->arg_type == ARG_ANYTHING) {
+					if (!arg->has_scalar_max || env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+						continue;
+					if ((u64)location->stack_offset + bytes > sub->native_arg_in)
+						return -EACCES;
 				}
-				continue;
+				ret = native_stack_arg_at(env, location, &temporary, 13, bytes);
+				if (ret)
+					return ret;
+				regno = 13;
+				goto native_argument;
 			}
 			regno = bpf_arg_regno(location->reg);
 		}
