@@ -9287,10 +9287,6 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	bool outside_field_view = false;
 	int ret;
 
-	/* A checked read-only result grants no write authority, including when
-	 * an owned-type contract or a component field declaration permits writes.
-	 */
-
 	if (!env->allow_ptr_leaks) {
 		verbose(env,
 			"'struct %s' access is allowed only to CAP_PERFMON and CAP_SYS_ADMIN\n",
@@ -9316,6 +9312,21 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			"Cannot access kernel 'struct %s' from non-GPL compatible program\n",
 			tname);
 		return -EINVAL;
+	}
+
+	/* A field store does not preserve the source register's read-only
+	 * qualifier. Reject it before owned or shared field permissions apply.
+	 */
+	if (atype == BPF_WRITE && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		if (type_is_rdonly_mem(reg->type)) {
+			verbose(env, "safe policy: write through a read-only BTF pointer\n");
+			return -EACCES;
+		}
+		if (value_regno >= 0 && base_type(regs[value_regno].type) == PTR_TO_BTF_ID &&
+		    type_is_rdonly_mem(regs[value_regno].type)) {
+			verbose(env, "safe policy: cannot store a read-only BTF pointer in a field\n");
+			return -EACCES;
+		}
 	}
 
 	if (btf_type_is_var(t)) {
