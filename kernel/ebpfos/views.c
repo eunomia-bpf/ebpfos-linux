@@ -281,6 +281,22 @@ int ebpfos_rule_task_bindings(struct ebpfos_task_view_request *request,
 }
 #endif
 
+bool ebpfos_rule_task_intersects(const struct ebpfos_task_view_request *a,
+                                 const struct ebpfos_task_view_request *b)
+{
+ const struct task_view *left, *right;
+ u32 i, j;
+
+ if (!a || !b) return false;
+ left = a->next->private_data;
+ right = b->next->private_data;
+ for (i = 0; i < left->count; ++i)
+  for (j = 0; j < right->count; ++j)
+   if (left->bindings[i].native_address == right->bindings[j].native_address)
+    return true;
+ return false;
+}
+
 void ebpfos_rule_task_copy(struct ebpfos_task_view_request *request, void *table)
 {
  struct task_view *view;
