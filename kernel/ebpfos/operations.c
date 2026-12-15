@@ -267,8 +267,8 @@ free:
 static void *operations_lookup(struct bpf_map *map, void *key)
 {
  struct ebpfos_operations *ops = container_of(map, struct ebpfos_operations, map);
- if (*(u32 *)key) return ERR_PTR(-ENOENT);
- (void)smp_load_acquire(&ops->ready);
+ if (*(u32 *)key || !smp_load_acquire(&ops->ready))
+  return ERR_PTR(-ENOENT);
  return ops->user;
 }
 static void *operations_program_lookup(struct bpf_map *map, void *key)
@@ -280,8 +280,12 @@ static long operations_delete(struct bpf_map *map, void *key)
 { return bpf_operations_update(map, key, NULL, 0); }
 static int operations_next(struct bpf_map *map, void *key, void *next)
 {
- 
- *(u32 *)next = 0;return 0;
+ struct ebpfos_operations *ops = container_of(map, struct ebpfos_operations, map);
+
+ if ((key && !*(u32 *)key) || !smp_load_acquire(&ops->ready))
+  return -ENOENT;
+ *(u32 *)next = 0;
+ return 0;
 }
 static void operations_release(struct work_struct *work)
 {
