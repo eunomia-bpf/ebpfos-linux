@@ -48,6 +48,13 @@
 #include <linux/rculist.h>
 #include <linux/ftrace.h>
 #include <linux/context_tracking.h>
+#if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
+#include <linux/btf.h>
+#include <linux/nospec.h>
+#include <linux/bitmap.h>
+#include <linux/workqueue.h>
+#include <asm/sections.h>
+#endif
 
 extern struct bug_entry __start___bug_table[], __stop___bug_table[];
 
@@ -268,6 +275,85 @@ enum bug_trap_type report_bug_entry(struct bug_entry *bug, struct pt_regs *regs)
 
 	return ret;
 }
+
+#if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
+/* The ordinal indexes the complete built-in table, never a module or a
+ * component copy. Only DONE may change after linking. Exclude freed init
+ * text and require the returning, empty-format x86 WARN_ON_ONCE form.
+ */
+static struct bug_entry *ebpfos_warning_record(u32 site)
+{
+	unsigned long count = __stop___bug_table - __start___bug_table;
+	struct bug_entry *bug;
+	unsigned long pc, fmt;
+
+	if (site >= count)
+		return NULL;
+	bug = &__start___bug_table[array_index_nospec(site, count)];
+	if ((READ_ONCE(bug->flags) & ~BUGFLAG_DONE) !=
+	    (BUGFLAG_WARNING | BUGFLAG_ONCE | BUGFLAG_TAINT(TAINT_WARN)))
+		return NULL;
+	pc = bug_addr(bug);
+	fmt = (unsigned long)&bug->format_disp + bug->format_disp;
+	if (!__is_kernel_text(pc) || !__is_kernel_text(pc + 1) ||
+	    !is_valid_bugaddr(pc) || !is_kernel_rodata(fmt) || bug_get_format(bug))
+		return NULL;
+	return bug;
+}
+
+bool ebpfos_warn_once_site(u32 site)
+{
+	return ebpfos_warning_record(site) != NULL;
+}
+
+/* Reporting can reach the system panic policy. Keep it out of the
+ * non-sleepable caller and never retain program memory or a module PC.
+ * A single work item serializes reports. Pending bits only coalesce
+ * requests; the original record owns DONE and its normal reset.
+ */
+static unsigned long *pending_warnings __ro_after_init;
+static char *ebpfos_safe_warn_once __ro_after_init;
+core_param(ebpfos_safe_warn_once, ebpfos_safe_warn_once, charp, 0);
+
+static int __init ebpfos_warning_init(void)
+{
+	if (!ebpfos_safe_warn_once)
+		return 0;
+	pending_warnings = bitmap_zalloc(__stop___bug_table - __start___bug_table,
+					  GFP_KERNEL);
+	return pending_warnings ? 0 : -ENOMEM;
+}
+core_initcall(ebpfos_warning_init);
+
+bool ebpfos_warn_once_granted(const char *key)
+{
+	return pending_warnings && parse_option_str(ebpfos_safe_warn_once, key);
+}
+
+static void ebpfos_report_warnings(struct work_struct *work)
+{
+	unsigned long count = __stop___bug_table - __start___bug_table;
+	unsigned long site;
+
+	for_each_set_bit(site, pending_warnings, count) {
+		if (test_and_clear_bit(site, pending_warnings))
+			report_bug_entry(&__start___bug_table[site], NULL);
+	}
+}
+static DECLARE_WORK(ebpfos_warning_work, ebpfos_report_warnings);
+
+__bpf_kfunc_start_defs();
+__bpf_kfunc void bpf_ebpfos_warn_once(u32 site)
+{
+	struct bug_entry *bug = ebpfos_warning_record(site);
+
+	if (!pending_warnings || !bug || (READ_ONCE(bug->flags) & BUGFLAG_DONE))
+		return;
+	if (!test_and_set_bit(bug - __start___bug_table, pending_warnings))
+		schedule_work(&ebpfos_warning_work);
+}
+__bpf_kfunc_end_defs();
+#endif
 
 enum bug_trap_type report_bug(unsigned long bugaddr, struct pt_regs *regs)
 {

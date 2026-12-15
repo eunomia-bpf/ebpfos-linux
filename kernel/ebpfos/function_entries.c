@@ -110,6 +110,10 @@ static int entry_program_address(struct btf *btf, u32 prototype,
  const struct btf_type *function, const char *name, bool source_name, struct bpf_prog *program,
  bool task, unsigned long *target)
 {
+ if (program->aux->ebpfos_warn_target &&
+     (btf != bpf_get_btf_vmlinux() || source_name || !function ||
+      function != btf_type_by_id(btf, program->aux->ebpfos_warn_target)))
+  return -EACCES;
  if (program->type == BPF_PROG_TYPE_NATIVE) {
   *target = (unsigned long)program->bpf_func;
   return 0;

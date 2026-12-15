@@ -4710,6 +4710,9 @@ void bpf_task_work_cancel_and_free(void *val)
 }
 
 BTF_KFUNCS_START(generic_btf_ids)
+#if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
+BTF_ID_FLAGS(func, bpf_ebpfos_warn_once, KF_DESTRUCTIVE)
+#endif
 #ifdef CONFIG_CRASH_DUMP
 BTF_ID_FLAGS(func, crash_kexec, KF_DESTRUCTIVE)
 #endif
