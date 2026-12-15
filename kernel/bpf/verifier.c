@@ -25856,21 +25856,6 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 		ret = btf_prepare_func_args(env, subprog);
 		if (ret)
 			goto out;
-		/* Callback entry registers are supplied by helper-specific ABIs,
-		 * which do not establish this ordinary global-call precondition.
-		 */
-		if (sub->is_cb || subprog_is_exc_cb(env, subprog)) {
-
-
-
-			for (i = 0; i < sub->arg_cnt; i++) {
-
-
-
-
-			}
-		}
-
 		if (subprog_is_exc_cb(env, subprog)) {
 			state->frame[0]->in_exception_callback_fn = true;
 
@@ -25934,9 +25919,15 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			}
 			bool stacked = location && location->reg < 0;
 			struct bpf_reg_state saved_temp = regs[13];
+			/* Only ordinary subprogram calls check arg:max at each caller.
+			 * A native entry or callback must prove its own input range.
+			 */
+			bool bounded = sub->args[ai].has_scalar_max &&
+				(aux->safety_policy != BPF_POLICY_SAFE ||
+				 (subprog && !sub->is_cb && !subprog_is_exc_cb(env, subprog)));
 
 			if (stacked && sub->args[ai].arg_type == ARG_ANYTHING &&
-			    !sub->args[ai].has_scalar_max &&
+			    !bounded &&
 			    native_named_input_bytes(env->prog->aux->btf, location) != 4)
 				continue;
 
@@ -25954,7 +25945,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			} else if (arg->arg_type == ARG_ANYTHING) {
 				reg->type = SCALAR_VALUE;
 				mark_reg_unknown(env, regs, i);
-				if (arg->has_scalar_max) {
+				if (bounded) {
 					/* Every ordinary caller checked this C value range.
 					 * Keep its identity for byte-count pairings; the input
 					 * width below independently restricts physical reads.
