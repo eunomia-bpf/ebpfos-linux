@@ -9215,6 +9215,63 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 static char *ebpfos_safe_writes __ro_after_init;
 core_param(ebpfos_safe_writes, ebpfos_safe_writes, charp, 0);
 
+/* A struct_ops subsystem can own a fixed integer array inside its context.
+ * Its access check must approve the same store as the request and boot
+ * grant. Name the exact byte slice, never the whole array or its parent.
+ */
+static bool ebpfos_array_write_allowed(struct bpf_verifier_env *env,
+				       const struct bpf_reg_state *reg, int off, int size)
+{
+	const struct btf_type *type = btf_type_by_id(reg->btf, reg->btf_id);
+	const struct btf_member *member;
+	char *path __free(kfree) = NULL;
+	u32 at = off, i;
+
+	if (env->prog->type != BPF_PROG_TYPE_STRUCT_OPS || !env->ops->btf_struct_access ||
+	    !tnum_is_const(reg->var_off) || reg->var_off.value ||
+	    !btf_type_is_scalar_region(reg->btf, reg->btf_id, off, size))
+		return false;
+
+	path = kstrdup(btf_name_by_offset(reg->btf, type->name_off), GFP_KERNEL);
+	while (path && __btf_type_is_struct(type)) {
+		const struct btf_type *child = NULL;
+		char *next;
+		u32 bytes, bit;
+
+		for_each_member(i, type, member) {
+			bit = __btf_member_bit_offset(type, member);
+			if (!member->name_off || bit % 8 || bit / 8 > at ||
+			    __btf_member_bitfield_size(type, member))
+				continue;
+			child = btf_type_skip_modifiers(reg->btf, member->type, NULL);
+			if (child && !IS_ERR(btf_resolve_size(reg->btf, child, &bytes)) &&
+			    at - bit / 8 < bytes && size <= bytes - (at - bit / 8))
+				break;
+		}
+		if (i == btf_type_vlen(type))
+			return false;
+		at -= bit / 8;
+		next = kasprintf(GFP_KERNEL, "%s.%s", path,
+				 btf_name_by_offset(reg->btf, member->name_off));
+		kfree(path);
+		path = next;
+		type = child;
+	}
+	if (path && btf_type_is_array(type)) {
+		const struct btf_type *elem;
+		char *key __free(kfree) = NULL;
+
+		elem = btf_type_skip_modifiers(reg->btf, btf_array(type)->type, NULL);
+		if (!elem || !btf_type_is_int(elem) || !elem->size || btf_int_offset(elem) ||
+		    btf_int_bits(elem) != elem->size * 8 || size > elem->size - at % elem->size)
+			return false;
+		key = kasprintf(GFP_KERNEL, "%s+%u/%d", path, at, size);
+		return key && parse_option_str(ebpfos_safe_writes, key) &&
+		       !env->ops->btf_struct_access(env->prog, &env->log, reg, off, size);
+	}
+	return false;
+}
+
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				       const struct bpf_reg_state *reg,
 				       int off, int size)
@@ -9260,7 +9317,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
 		return field && parse_option_str(ebpfos_safe_writes, field);
 	}
-	return false;
+	return ebpfos_array_write_allowed(env, reg, off, size);
 }
 
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
