@@ -25819,26 +25819,41 @@ static int initialize_callback_counts(struct bpf_verifier_env *env,
 	return 0;
 }
 
-/* A byte extent does not authorize stores into a potentially shared
- * record. Use the resident target prototype and allocated variables, not
- * the submitted prototype or write requests. A nominal argument still
- * follows the ordinary field permission checks.
+/* A nominal write needs the actual entry pointee, including its const
+ * qualifier. A byte extent alone cannot authorize a resident variable.
+ * Neither rule supplies any of the required field permissions.
  */
-static bool ebpfos_resident_record_arg(const struct bpf_prog_aux *aux, u32 index)
+static bool ebpfos_readonly_entry_arg(const struct bpf_prog *prog, u32 index,
+				      const struct bpf_subprog_arg_info *arg)
 {
+	const struct bpf_prog_aux *aux = prog->aux;
 	const struct btf *btf = aux->attach_btf;
-	const struct btf_type *proto, *record;
+	const struct btf_type *proto, *ptr, *record, *qual;
+	bool nominal = base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID;
 	u32 id, n;
 
-	if (!btf || btf != btf_vmlinux || !aux->attach_btf_id)
+	if (!aux->ebpfos_component || aux->safety_policy != BPF_POLICY_SAFE ||
+	    !bpf_native_func_entry(prog))
 		return false;
+	if (!btf || btf != btf_vmlinux || !aux->attach_btf_id)
+		return nominal;
 	proto = btf_type_by_id(btf, aux->attach_btf_id);
 	if (proto && btf_type_is_func(proto))
 		proto = btf_type_by_id(btf, proto->type);
 	if (!proto || !btf_type_is_func_proto(proto) || index >= btf_type_vlen(proto))
-		return false;
-	record = btf_type_resolve_ptr(btf, btf_params(proto)[index].type, NULL);
-	if (!record || !btf_type_is_struct(record))
+		return nominal;
+	ptr = btf_type_skip_modifiers(btf, btf_params(proto)[index].type, NULL);
+	if (!btf_type_is_ptr(ptr))
+		return nominal;
+	record = btf_type_skip_modifiers(btf, ptr->type, &id);
+	for (qual = btf_type_by_id(btf, ptr->type); qual != record;
+	     qual = btf_type_by_id(btf, qual->type))
+		if (btf_kind(qual) == BTF_KIND_CONST)
+			return true;
+	if (nominal)
+		return arg->btf != btf || arg->btf_id != id ||
+		       (arg->has_btf_offset && arg->btf_offset);
+	if (!btf_type_is_struct(record))
 		return false;
 
 	n = btf_nr_types(btf);
@@ -26021,11 +26036,8 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 				reg->type |= arg->arg_type &
 					     (PTR_MAYBE_NULL | PTR_UNTRUSTED | MEM_RDONLY |
 					      MEM_USER | MEM_PERCPU);
-				if (!subprog && aux->ebpfos_component &&
-				    aux->safety_policy == BPF_POLICY_SAFE &&
-				    bpf_native_func_entry(env->prog) &&
-				    !(reg->type & MEM_RDONLY) &&
-				    ebpfos_resident_record_arg(aux, ai))
+				if (!subprog && !(reg->type & MEM_RDONLY) &&
+				    ebpfos_readonly_entry_arg(env->prog, ai, arg))
 					reg->type |= MEM_RDONLY;
 				mark_reg_known_zero(env, regs, i);
 				reg->mem_size = arg->mem_size;
@@ -26034,6 +26046,8 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			} else if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID) {
 				reg->type = PTR_TO_BTF_ID;
 				reg->type |= arg->arg_type & (MEM_USER | MEM_PERCPU);
+				if (!subprog && ebpfos_readonly_entry_arg(env->prog, ai, arg))
+					reg->type |= MEM_RDONLY;
 				if (arg->arg_type & PTR_MAYBE_NULL)
 					reg->type |= PTR_MAYBE_NULL;
 				if (arg->arg_type & PTR_UNTRUSTED)
