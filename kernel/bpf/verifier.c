@@ -25819,6 +25819,43 @@ static int initialize_callback_counts(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* A byte extent does not authorize stores into a potentially shared
+ * record. Use the resident target prototype and allocated variables, not
+ * the submitted prototype or write requests. A nominal argument still
+ * follows the ordinary field permission checks.
+ */
+static bool ebpfos_resident_record_arg(const struct bpf_prog_aux *aux, u32 index)
+{
+	const struct btf *btf = aux->attach_btf;
+	const struct btf_type *proto, *record;
+	u32 id, n;
+
+	if (!btf || btf != btf_vmlinux || !aux->attach_btf_id)
+		return false;
+	proto = btf_type_by_id(btf, aux->attach_btf_id);
+	if (proto && btf_type_is_func(proto))
+		proto = btf_type_by_id(btf, proto->type);
+	if (!proto || !btf_type_is_func_proto(proto) || index >= btf_type_vlen(proto))
+		return false;
+	record = btf_type_resolve_ptr(btf, btf_params(proto)[index].type, NULL);
+	if (!record || !btf_type_is_struct(record))
+		return false;
+
+	n = btf_nr_types(btf);
+	for (id = btf_named_start_id(btf, false); id < n; id++) {
+		const struct btf_type *t = btf_type_by_id(btf, id);
+		const struct btf_var *var;
+
+		if (!t || !btf_type_is_var(t))
+			continue;
+		var = (const struct btf_var *)(t + 1);
+		if (var->linkage != BTF_VAR_GLOBAL_EXTERN &&
+		    btf_type_skip_modifiers(btf, t->type, NULL) == record)
+			return true;
+	}
+	return false;
+}
+
 static int do_check_common(struct bpf_verifier_env *env, int subprog)
 {
 	bool pop_log = !(env->log.level & BPF_LOG_LEVEL2);
@@ -25984,6 +26021,12 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 				reg->type |= arg->arg_type &
 					     (PTR_MAYBE_NULL | PTR_UNTRUSTED | MEM_RDONLY |
 					      MEM_USER | MEM_PERCPU);
+				if (!subprog && aux->ebpfos_component &&
+				    aux->safety_policy == BPF_POLICY_SAFE &&
+				    bpf_native_func_entry(env->prog) &&
+				    !(reg->type & MEM_RDONLY) &&
+				    ebpfos_resident_record_arg(aux, ai))
+					reg->type |= MEM_RDONLY;
 				mark_reg_known_zero(env, regs, i);
 				reg->mem_size = arg->mem_size;
 				if (arg->arg_type & PTR_MAYBE_NULL)
