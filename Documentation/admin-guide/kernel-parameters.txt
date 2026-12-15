@@ -1592,6 +1592,18 @@ Kernel parameters
 			PCI device even when its classcode is not of the
 			UART class.
 
+	ebpfos_safe_warn_once= [BPF,X86-64]
+			Comma-separated function:site or struct.member:site
+			grants for verified safe components. Disabled by default.
+			Site is a decimal zero-based index into the entire
+			built-in __bug_table of this exact kernel image. Recheck
+			all indices after rebuilding. Only returning, message-free
+			WARN_ON_ONCE records in permanent text are eligible.
+			Loading requires CAP_SYS_BOOT. Reports run on a worker
+			and may follow the caller's return. They share the native
+			once bit, taint and panic_on_warn policy. Grant only
+			where the operator accepts those effects.
+
 	ebpfos_safe_writes= [BPF]
 			Comma-separated list of vmlinux struct.member names.
 			By default, safe components cannot write shared fields.

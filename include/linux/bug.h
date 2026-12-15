@@ -45,9 +45,9 @@ enum bug_trap_type report_bug(unsigned long bug_addr, struct pt_regs *regs);
 enum bug_trap_type report_bug_entry(struct bug_entry *bug, struct pt_regs *regs);
 #if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
 bool ebpfos_warn_once_site(u32 site);
+bool ebpfos_warn_once_granted(const char *key);
 void bpf_ebpfos_warn_once(u32 site);
 #endif
-
 
 /* These are defined by the architecture */
 int is_valid_bugaddr(unsigned long addr);

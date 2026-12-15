@@ -19285,9 +19285,6 @@ static int check_return_code(struct bpf_verifier_env *env, int regno, const char
  * resident function or struct.member and a full built-in table ordinal.
  * A component name is only a request until entry publication checks it.
  */
-static char *ebpfos_safe_warn_once __ro_after_init;
-core_param(ebpfos_safe_warn_once, ebpfos_safe_warn_once, charp, 0);
-
 static int check_ebpfos_warn_once(struct bpf_verifier_env *env)
 {
 	struct bpf_prog *prog = env->prog;
@@ -19330,7 +19327,7 @@ static int check_ebpfos_warn_once(struct bpf_verifier_env *env)
 	}
 	if (!key)
 		return -ENOMEM;
-	if (!ebpfos_safe_warn_once || !parse_option_str(ebpfos_safe_warn_once, key)) {
+	if (!ebpfos_warn_once_granted(key)) {
 		verbose(env, "warning site not granted for %s\n", key);
 		return -EACCES;
 	}
