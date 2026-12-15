@@ -9165,14 +9165,13 @@ static bool has_owned_scalar_contract(struct bpf_verifier_env *env,
 static int check_owned_scalar_access(struct bpf_verifier_env *env,
 				     struct bpf_reg_state *regs, int regno,
 				     int off, int size, enum bpf_access_type atype,
-				     int value_regno, bool *handled)
+				     int value_regno, u64 stored_max, bool *handled)
 {
 	struct bpf_reg_state *reg = regs + regno;
 	struct bpf_reg_state source = *reg;
 	u32 id = reg->btf_id, bytes, begin, end;
 	const struct btf_type *t;
 	bool owned;
-	int err;
 
 	if (!is_trusted_reg(reg) || size <= 0 ||
 	    reg->type & (PTR_UNTRUSTED | PTR_MAYBE_NULL | MEM_USER | MEM_PERCPU) ||
@@ -9204,9 +9203,7 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 		return 0;
 	if (atype == BPF_READ && value_regno >= 0) {
 		mark_reg_unknown(env, regs, value_regno);
-		err = check_btf_field_ranges(env, regs, regno, off, size, atype, value_regno, &source);
-		if (err)
-			return err;
+		check_btf_field_ranges(env, &source, off, size, &regs[value_regno], stored_max);
 	}
 	*handled = true;
 	return 0;
@@ -9337,6 +9334,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	u32 btf_id = 0;
 	bool owned_scalar = false;
 	struct bpf_reg_state source = *reg;
+	u64 stored_max = U64_MAX;
 	int access_off = off;
 	bool array_access = false;
 	/* True when option A admitted this load because no BTF field view
@@ -9396,13 +9394,13 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		return check_btf_global_access(env, regs, regno, off, size, atype, value_regno);
 	}
 
-	if (atype == BPF_WRITE) {
-		ret = check_btf_field_ranges(env, regs, regno, off, size, atype, value_regno, NULL);
+	if (atype == BPF_READ && value_regno >= 0) {
+		ret = btf_private_store_bound(env, reg, &stored_max);
 		if (ret)
 			return ret;
 	}
 	ret = check_owned_scalar_access(env, regs, regno, off, size, atype,
-					value_regno, &owned_scalar);
+					value_regno, stored_max, &owned_scalar);
 	if (ret || owned_scalar)
 		return ret;
 
@@ -9517,11 +9515,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		if (ret < 0)
 			return ret;
 		if (regs[value_regno].type == SCALAR_VALUE) {
-			ret = check_btf_field_ranges(env, regs, regno, access_off,
-						     size, atype, value_regno,
-						     &source);
-			if (ret)
-				return ret;
+			check_btf_field_ranges(env, &source, access_off, size,
+					       &regs[value_regno], stored_max);
 			/* The same rule the positive path applies below: a full
 			 * word read from kernel memory outside every field view
 			 * is an address the kernel supplies, so a compiled
@@ -9722,10 +9717,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		if (ret < 0)
 			return ret;
 		if (regs[value_regno].type == SCALAR_VALUE) {
-			ret = check_btf_field_ranges(env, regs, regno,
-					access_off, size, atype, value_regno, &source);
-			if (ret)
-				return ret;
+			check_btf_field_ranges(env, &source, access_off, size,
+					       &regs[value_regno], stored_max);
 			/* A full-word read of kernel memory is an address the
 			 * kernel supplies; a compiled definition may dereference
 			 * it, as the native function did.
