@@ -1661,7 +1661,7 @@ EBPFOS_COMPONENT_KOP_SET(ebpfos_kprog_rdrand64);
 /* Existing instruction descriptors need their proof services in the same
  * checked component context; native entry admission supplies the caller ABI. */
 #define EBPFOS_X86_COMPONENT_STATE_ROWS(X) \
- X(cpuid) X(rdseed64) X(rdtscp) X(reload_cr3) X(invlpg)
+ X(cpuid) X(rdseed64) X(rdtsc) X(rdtscp) X(reload_cr3) X(invlpg)
 #define EBPFOS_X86_COMPONENT_STATE(name) \
  EBPFOS_COMPONENT_KOP_SET(ebpfos_kprog_##name); \
  static const struct btf_kfunc_id_set ebpfos_kprog_##name##_component_service_set = { \
