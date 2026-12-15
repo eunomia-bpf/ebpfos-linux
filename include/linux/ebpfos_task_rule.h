@@ -3,6 +3,7 @@
 #define _LINUX_EBPFOS_TASK_RULE_H
 #include <linux/types.h>
 #include <linux/ebpfos_ptview.h>
+struct cgroup;
 struct task_struct;
 struct ebpfos_rule_decision;
 struct ebpfos_task_view_request;
@@ -22,6 +23,9 @@ int ebpfos_rule_selected_bindings(struct ebpfos_rule_decision *, ebpfos_rule_bin
 void ebpfos_task_rule_started(struct task_struct *);
 #endif
 #ifdef CONFIG_EBPFOS_ENTRY_LINK
+void ebpfos_rule_scope_offline(struct cgroup *scope);
+bool ebpfos_rule_task_intersects(const struct ebpfos_task_view_request *a,
+                                 const struct ebpfos_task_view_request *b);
 void ebpfos_task_rule_claim(void);
 void ebpfos_task_rule_unclaim(void);
 void ebpfos_task_rule_mark(struct task_struct *);
@@ -38,6 +42,7 @@ void ebpfos_rule_task_copy(struct ebpfos_task_view_request *, void *);
 bool ebpfos_rule_task_choices(struct ebpfos_rule_decision *);
 void ebpfos_rule_task_table(struct ebpfos_rule_decision *, void *);
 #else
+static inline void ebpfos_rule_scope_offline(struct cgroup *scope) {}
 static inline void ebpfos_task_rule_mark(struct task_struct *task) {}
 static inline void ebpfos_task_rules_changed(void) {}
 static inline void ebpfos_task_rule_resume(void) {}

@@ -359,20 +359,48 @@ void ebpfos_rule_cache_destroy(struct ebpfos_rule_cache *cache)
 }
 EXPORT_SYMBOL_GPL(ebpfos_rule_cache_destroy);
 
+static bool rule_unlink(struct kernel_rule_link *link)
+{
+ unsigned long flags;
+
+ lockdep_assert_held(&rule_mutex);
+ if (!link->attached) return false;
+ write_lock_irqsave(&rule_lock, flags);
+ list_del(&link->node);
+ --rule_count;
+ link->attached = false;
+ atomic64_inc(&rule_epoch);
+ write_unlock_irqrestore(&rule_lock, flags);
+ if (link->generation->has_tasks) ebpfos_task_rule_unclaim();
+ return true;
+}
+
+#ifdef CONFIG_CGROUPS
+void ebpfos_rule_scope_offline(struct cgroup *scope)
+{
+ struct kernel_rule_link *link, *next;
+ bool changed = false;
+
+ lockdep_assert_held(&cgroup_mutex);
+ if (!ebpfos_rule_active()) return;
+ mutex_lock(&rule_mutex);
+ list_for_each_entry_safe(link, next, &rule_links, node)
+  if (link->generation->scope == scope)
+   changed |= rule_unlink(link);
+ mutex_unlock(&rule_mutex);
+ if (changed) ebpfos_task_rules_changed();
+}
+#endif
+
 static int rule_detach(struct bpf_link *base)
 {
  struct kernel_rule_link *link = container_of(base, struct kernel_rule_link, link);
- unsigned long flags;
- bool detached = false;
+ bool detached;
+
  mutex_lock(&rule_mutex);
- write_lock_irqsave(&rule_lock, flags);
- if (link->attached) {list_del(&link->node);--rule_count;link->attached = false;detached = true;atomic64_inc(&rule_epoch);}
- write_unlock_irqrestore(&rule_lock, flags);
+ detached = rule_unlink(link);
  mutex_unlock(&rule_mutex);
- if (detached) {
-  if (link->generation->has_tasks) ebpfos_task_rule_unclaim();
-  ebpfos_task_rules_changed();
- }
+ if (detached) ebpfos_task_rules_changed();
  return 0;
 }
 static void rule_release(struct bpf_link *base) { rule_detach(base); }
@@ -389,6 +417,8 @@ static int rule_update(struct bpf_link *base, struct bpf_prog *program, struct b
  unsigned long flags;
  mutex_lock(&rule_mutex);
  before = link->generation;
+ if (!link->attached) {mutex_unlock(&rule_mutex);return -ENOLINK;}
+ if (old && old != before->program) {mutex_unlock(&rule_mutex);return -EPERM;}
  next = kzalloc(struct_size(next, versions, before->count), GFP_KERNEL);
  if (!next) {mutex_unlock(&rule_mutex);return -ENOMEM;}
  refcount_set(&next->refs, 1);
@@ -435,6 +465,42 @@ static const struct bpf_link_ops kernel_rule_link_ops = {
  .release = rule_release, .dealloc = rule_dealloc, .detach = rule_detach,
  .update_prog = rule_update, .fill_link_info = rule_info, .show_fdinfo = rule_fdinfo,
 };
+
+/* Alternatives within one link are mutually exclusive. Independent links
+ * can select any pair of versions, even after a program replacement. */
+static int rule_check_owner(const struct rule_generation *candidate)
+{
+ const struct kernel_rule_link *link;
+ u32 i, j;
+
+ lockdep_assert_held(&rule_mutex);
+#ifdef CONFIG_CGROUPS
+ if (candidate->scope && cgroup_is_dead(candidate->scope)) return -ENODEV;
+#endif
+ list_for_each_entry(link, &rule_links, node) {
+  const struct rule_generation *owner = link->generation;
+
+#ifdef CONFIG_CGROUPS
+  if (candidate->scope && owner->scope &&
+      !cgroup_is_descendant(candidate->scope, owner->scope) &&
+      !cgroup_is_descendant(owner->scope, candidate->scope))
+   continue;
+#endif
+  for (i = 0; i < candidate->count; ++i) {
+   const struct rule_version *a = &candidate->versions[i];
+
+   for (j = 0; j < owner->count; ++j) {
+    const struct rule_version *b = &owner->versions[j];
+
+    if (ebpfos_rule_task_intersects(a->tasks, b->tasks) ||
+        bpf_operations_share_table(a->operations, b->operations))
+     return -EBUSY;
+   }
+  }
+ }
+ return 0;
+}
+
 int bpf_kernel_rule_link_create(const union bpf_attr *attr)
 {
  struct bpf_kernel_rule_version *versions;
@@ -497,18 +563,23 @@ int bpf_kernel_rule_link_create(const union bpf_attr *attr)
  link->generation = generation;
  bpf_prog_inc(program);
  bpf_link_init(&link->link, BPF_LINK_TYPE_KERNEL_RULE, &kernel_rule_link_ops, program, BPF_KERNEL_RULE);
+ /* Serialize the final scope check and insertion with directory removal. */
+ if (generation->scope) cgroup_lock();
  mutex_lock(&rule_mutex);
- {
-  error = bpf_link_prime(&link->link, &primer);
-  if (!error && generation->has_tasks) ebpfos_task_rule_claim();
+ error = rule_check_owner(generation);
+ if (!error) error = bpf_link_prime(&link->link, &primer);
+ if (!error) {
+  if (generation->has_tasks) ebpfos_task_rule_claim();
+  write_lock_irqsave(&rule_lock, flags);
+  list_add_tail(&link->node, &rule_links);
+  ++rule_count;
+  link->attached = true;
+  atomic64_inc(&rule_epoch);
+  write_unlock_irqrestore(&rule_lock, flags);
  }
- if (error) {
-  mutex_unlock(&rule_mutex);bpf_prog_put(program);kfree(link);goto fail;
- }
- write_lock_irqsave(&rule_lock, flags);
- list_add_tail(&link->node, &rule_links);++rule_count;link->attached = true;atomic64_inc(&rule_epoch);
- write_unlock_irqrestore(&rule_lock, flags);
  mutex_unlock(&rule_mutex);
+ if (generation->scope) cgroup_unlock();
+ if (error) {bpf_prog_put(program);kfree(link);goto fail;}
  ebpfos_task_rules_changed();
  return bpf_link_settle(&primer);
 fail:

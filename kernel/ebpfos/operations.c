@@ -319,20 +319,16 @@ void bpf_operations_info(struct bpf_map *map, struct bpf_map_info *info)
 struct bpf_operations_set *bpf_operations_prepare(const u32 *fds, u32 count)
 {
  struct bpf_operations_set *set;
- u32 i, j;
+ u32 i;
  int error;
  if (!count) return NULL;
  set = kvzalloc(struct_size(set, maps, count), GFP_KERNEL);
  if (!set) return ERR_PTR(-ENOMEM);
  refcount_set(&set->refs, 1);set->count = count;
  for (i = 0; i < count; ++i) {
-  struct ebpfos_operations *ops;
   set->maps[i] = bpf_map_get(fds[i]);
   if (IS_ERR(set->maps[i])) {error = PTR_ERR(set->maps[i]);set->maps[i] = NULL;goto fail;}
-  
-  ops = container_of(set->maps[i], struct ebpfos_operations, map);
-  
-  
+  if (set->maps[i]->map_type != BPF_MAP_TYPE_OPERATIONS) {error = -EINVAL;goto fail;}
  }
  return set;
 fail:
@@ -383,6 +379,23 @@ int bpf_operations_visit_changes(const struct bpf_operations_set *set,
 u32 bpf_operations_set_count(const struct bpf_operations_set *set) { return set ? set->count : 0; }
 u32 bpf_operations_set_id(const struct bpf_operations_set *set, u32 at)
 { return set && at < set->count ? set->maps[at]->id : 0; }
+bool bpf_operations_share_table(const struct bpf_operations_set *a, const struct bpf_operations_set *b)
+{
+ u32 i, j;
+
+ if (!a || !b) return false;
+ for (i = 0; i < a->count; ++i) {
+  const struct ebpfos_operations *left = container_of(a->maps[i], struct ebpfos_operations, map);
+
+  for (j = 0; j < b->count; ++j) {
+   const struct ebpfos_operations *right = container_of(b->maps[j], struct ebpfos_operations, map);
+
+   if (left->original == right->original) return true;
+  }
+ }
+ return false;
+}
+
 bool bpf_operations_set_same(const struct bpf_operations_set *a, const struct bpf_operations_set *b)
 {
  u32 i;
