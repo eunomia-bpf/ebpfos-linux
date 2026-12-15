@@ -9183,6 +9183,12 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 	t = btf_field_range_type(reg->btf, &id, &bytes);
 	if (!t || !btf_type_is_struct(t))
 		return 0;
+	/* A type tag cannot prove that this instance is private. Leave
+	 * shared stores to the per-field policy, even for resident types.
+	 */
+	if (atype == BPF_WRITE && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    !type_is_alloc(reg->type))
+		return 0;
 	owned = has_owned_scalar_contract(env, reg, id, t);
 	if (!owned && (atype != BPF_READ || tnum_is_const(reg->var_off)))
 		return 0;
@@ -9214,6 +9220,56 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
  */
 static char *ebpfos_safe_writes __ro_after_init;
 core_param(ebpfos_safe_writes, ebpfos_safe_writes, charp, 0);
+
+/* A struct_ops subsystem may expose an embedded scalar array as writable
+ * callback storage. Require its own access check and the full resident
+ * member path in addition to the subprogram's exact byte request.
+ */
+static bool ebpfos_callback_array_allowed(struct bpf_verifier_env *env,
+					  const struct bpf_reg_state *reg,
+					  int off, int size)
+{
+	const struct btf *btf = reg->btf;
+	const struct btf_type *t = btf_type_by_id(btf, reg->btf_id);
+	char *path __free(kfree) = NULL;
+	u32 pos = off;
+
+	if (env->prog->type != BPF_PROG_TYPE_STRUCT_OPS || !env->ops->btf_struct_access ||
+	    !btf_type_is_scalar_region(btf, reg->btf_id, off, size))
+		return false;
+
+	while (__btf_type_is_struct(t)) {
+		const struct btf_member *m;
+		const struct btf_type *child;
+		u32 i, start, bytes;
+		char *next;
+
+		for_each_member(i, t, m) {
+			start = __btf_member_bit_offset(t, m);
+			if (start % 8 || __btf_member_bitfield_size(t, m) || pos < start / 8)
+				continue;
+			child = btf_type_by_id(btf, m->type);
+			if (!child || IS_ERR(btf_resolve_size(btf, child, &bytes)))
+				return false;
+			if ((u64)pos + size <= (u64)start / 8 + bytes)
+				break;
+		}
+		if (i == btf_type_vlen(t) || !m->name_off)
+			return false;
+		next = kasprintf(GFP_KERNEL, "%s.%s",
+				 path ?: btf_name_by_offset(btf, t->name_off),
+				 btf_name_by_offset(btf, m->name_off));
+		if (!next)
+			return false;
+		kfree(path);
+		path = next;
+		pos -= start / 8;
+		t = child;
+	}
+	return btf_type_is_array(t) && btf_plain_scalar_global(btf, btf_array(t)->type) &&
+	       parse_option_str(ebpfos_safe_writes, path) &&
+	       !env->ops->btf_struct_access(env->prog, &env->log, reg, off, size);
+}
 
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				       const struct bpf_reg_state *reg,
@@ -9254,13 +9310,13 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		leaf = btf_type_skip_modifiers(btf_vmlinux, member->type, NULL);
 		if (!leaf || !btf_type_is_int(leaf) || leaf->size != size ||
 		    btf_int_offset(leaf) || btf_int_bits(leaf) != size * BITS_PER_BYTE)
-			return false;
+			break;
 		field = kasprintf(GFP_KERNEL, "%s.%s",
 				  btf_name_by_offset(btf_vmlinux, type->name_off),
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
 		return field && parse_option_str(ebpfos_safe_writes, field);
 	}
-	return false;
+	return ebpfos_callback_array_allowed(env, reg, off, size);
 }
 
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
@@ -10478,6 +10534,18 @@ static int check_atomic_rmw(struct bpf_verifier_env *env,
 		verbose(env, "BPF_ATOMIC stores into R%d %s is not allowed\n",
 			insn->dst_reg,
 			reg_type_str(env, reg_state(env, insn->dst_reg)->type));
+		return -EACCES;
+	}
+
+	/* FETCH can replace the input register before the store check.
+	 * Check the incoming value against the shared scalar field rule now.
+	 */
+	if (env->prog->aux->ebpfos_component &&
+	    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    base_type(reg_state(env, insn->dst_reg)->type) == PTR_TO_BTF_ID &&
+	    !type_is_alloc(reg_state(env, insn->dst_reg)->type) &&
+	    reg_state(env, insn->src_reg)->type != SCALAR_VALUE) {
+		verbose(env, "safe policy: atomic field write requires a scalar source\n");
 		return -EACCES;
 	}
 
