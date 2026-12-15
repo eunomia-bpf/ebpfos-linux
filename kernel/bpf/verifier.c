@@ -19280,6 +19280,64 @@ static int check_special_kfunc(struct bpf_verifier_env *env, struct bpf_kfunc_ca
 
 static int check_return_code(struct bpf_verifier_env *env, int regno, const char *reg_name);
 
+#if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
+/* Warning effects are opt-in, like field stores. The boot policy names a
+ * resident function or struct.member and a full built-in table ordinal.
+ * A component name is only a request until entry publication checks it.
+ */
+static char *ebpfos_safe_warn_once __ro_after_init;
+core_param(ebpfos_safe_warn_once, ebpfos_safe_warn_once, charp, 0);
+
+static int check_ebpfos_warn_once(struct bpf_verifier_env *env)
+{
+	struct bpf_prog *prog = env->prog;
+	struct bpf_prog_aux *aux = prog->aux;
+	struct bpf_reg_state *reg = &cur_regs(env)[BPF_REG_1];
+	const char *name = aux->attach_func_name;
+	char *key __free(kfree) = NULL;
+	const struct btf_type *t;
+	u32 site;
+	int id, err;
+
+	if (reg->type != SCALAR_VALUE || !tnum_is_const(reg->var_off) ||
+	    reg->var_off.value > U32_MAX) {
+		verbose(env, "warning site must be a constant u32\n");
+		return -EACCES;
+	}
+	err = mark_chain_precision(env, BPF_REG_1);
+	if (err)
+		return err;
+	site = reg->var_off.value;
+	if (!ebpfos_warn_once_site(site)) {
+		verbose(env, "invalid returning warning site %u\n", site);
+		return -EACCES;
+	}
+	if (!aux->ebpfos_component || aux->trusted_kernel ||
+	    aux->safety_policy != BPF_POLICY_SAFE || !name)
+		return -EACCES;
+	if (prog->type == BPF_PROG_TYPE_STRUCT_OPS && aux->attach_btf == btf_vmlinux) {
+		t = btf_type_by_id(btf_vmlinux, aux->attach_btf_id);
+		key = kasprintf(GFP_KERNEL, "%s.%s:%u",
+				btf_name_by_offset(btf_vmlinux, t->name_off), name, site);
+	} else if (bpf_native_func_entry(prog)) {
+		id = btf_find_by_name_kind(btf_vmlinux, name, BTF_KIND_FUNC);
+		if (id <= 0)
+			return -EACCES;
+		aux->ebpfos_warn_target = id;
+		key = kasprintf(GFP_KERNEL, "%s:%u", name, site);
+	} else {
+		return -EACCES;
+	}
+	if (!key)
+		return -ENOMEM;
+	if (!ebpfos_safe_warn_once || !parse_option_str(ebpfos_safe_warn_once, key)) {
+		verbose(env, "warning site not granted for %s\n", key);
+		return -EACCES;
+	}
+	return 0;
+}
+#endif
+
 static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			    int *insn_idx_p)
 {
@@ -19306,6 +19364,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		verbose(env, "calling kernel function %s is not allowed\n", meta.func_name);
 	if (err)
 		return err;
+#if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
+	if (meta.desc && meta.desc->addr == (unsigned long)bpf_ebpfos_warn_once &&
+	    (meta.native_call || insn->off || meta.btf != btf_vmlinux))
+		return -EACCES;
+#endif
 	if (meta.native_call)
 		return check_native_function_call(env, meta.btf, meta.func_proto,
 			btf_type_by_id(meta.btf, meta.func_id), meta.desc);
@@ -19374,6 +19437,13 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (err < 0)
 		return err;
 
+#if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
+	if (meta.desc && meta.desc->addr == (unsigned long)bpf_ebpfos_warn_once) {
+		err = check_ebpfos_warn_once(env);
+		if (err)
+			return err;
+	}
+#endif
 	if (is_bpf_rbtree_add_kfunc(meta.func_id)) {
 		err = push_callback_call(env, insn, insn_idx, meta.subprogno,
 					 set_rbtree_add_callback_state);

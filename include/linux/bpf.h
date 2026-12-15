@@ -1846,6 +1846,8 @@ struct bpf_prog_aux {
 	 */
 	struct bpf_ebpfos_field_access *ebpfos_field_accesses;
 	u32 ebpfos_field_access_cnt;
+	/* A warning grant for an entry must match the eventual native target. */
+	u32 ebpfos_warn_target;
 	void *native_seqs;
 	u32 native_seqs_size;
 	struct bpf_native_image *native_image;

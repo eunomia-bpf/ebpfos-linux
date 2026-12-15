@@ -48,6 +48,11 @@
 #include <linux/rculist.h>
 #include <linux/ftrace.h>
 #include <linux/context_tracking.h>
+#if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
+#include <linux/btf.h>
+#include <linux/nospec.h>
+#include <asm/sections.h>
+#endif
 
 extern struct bug_entry __start___bug_table[], __stop___bug_table[];
 
@@ -268,6 +273,48 @@ enum bug_trap_type report_bug_entry(struct bug_entry *bug, struct pt_regs *regs)
 
 	return ret;
 }
+
+#if defined(CONFIG_EBPFOS_ENTRY_LINK) && defined(CONFIG_GENERIC_BUG_RELATIVE_POINTERS)
+/* The ordinal indexes the complete built-in table, never a module or a
+ * component copy. Only DONE may change after linking. Exclude freed init
+ * text and require the returning, empty-format x86 WARN_ON_ONCE form.
+ */
+static struct bug_entry *ebpfos_warning_record(u32 site)
+{
+	unsigned long count = __stop___bug_table - __start___bug_table;
+	struct bug_entry *bug;
+	unsigned long pc, fmt;
+
+	if (site >= count)
+		return NULL;
+	bug = &__start___bug_table[array_index_nospec(site, count)];
+	if ((READ_ONCE(bug->flags) & ~BUGFLAG_DONE) !=
+	    (BUGFLAG_WARNING | BUGFLAG_ONCE | BUGFLAG_TAINT(TAINT_WARN)))
+		return NULL;
+	pc = bug_addr(bug);
+	fmt = (unsigned long)&bug->format_disp + bug->format_disp;
+	if (!__is_kernel_text(pc) || !__is_kernel_text(pc + 1) ||
+	    !is_valid_bugaddr(pc) || !is_kernel_rodata(fmt) || bug_get_format(bug))
+		return NULL;
+	return bug;
+}
+
+bool ebpfos_warn_once_site(u32 site)
+{
+	return ebpfos_warning_record(site) != NULL;
+}
+
+__bpf_kfunc_start_defs();
+__bpf_kfunc void bpf_ebpfos_warn_once(u32 site)
+{
+	struct bug_entry *bug = ebpfos_warning_record(site);
+
+	/* Share the original warning's once bit, reporting and panic policy. */
+	if (bug)
+		report_bug_entry(bug, NULL);
+}
+__bpf_kfunc_end_defs();
+#endif
 
 enum bug_trap_type report_bug(unsigned long bugaddr, struct pt_regs *regs)
 {
