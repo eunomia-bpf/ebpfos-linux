@@ -9183,6 +9183,12 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 	t = btf_field_range_type(reg->btf, &id, &bytes);
 	if (!t || !btf_type_is_struct(t))
 		return 0;
+	/* A type tag cannot prove that this instance is private. Leave
+	 * shared stores to the per-field policy, even for resident types.
+	 */
+	if (atype == BPF_WRITE && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    !type_is_alloc(reg->type))
+		return 0;
 	owned = has_owned_scalar_contract(env, reg, id, t);
 	if (!owned && (atype != BPF_READ || tnum_is_const(reg->var_off)))
 		return 0;
@@ -10478,6 +10484,18 @@ static int check_atomic_rmw(struct bpf_verifier_env *env,
 		verbose(env, "BPF_ATOMIC stores into R%d %s is not allowed\n",
 			insn->dst_reg,
 			reg_type_str(env, reg_state(env, insn->dst_reg)->type));
+		return -EACCES;
+	}
+
+	/* FETCH can replace the input register before the store check.
+	 * Check the incoming value against the shared scalar field rule now.
+	 */
+	if (env->prog->aux->ebpfos_component &&
+	    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    base_type(reg_state(env, insn->dst_reg)->type) == PTR_TO_BTF_ID &&
+	    !type_is_alloc(reg_state(env, insn->dst_reg)->type) &&
+	    reg_state(env, insn->src_reg)->type != SCALAR_VALUE) {
+		verbose(env, "safe policy: atomic field write requires a scalar source\n");
 		return -EACCES;
 	}
 
