@@ -9221,12 +9221,8 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 static char *ebpfos_safe_writes __ro_after_init;
 core_param(ebpfos_safe_writes, ebpfos_safe_writes, charp, 0);
 
-/* A struct_ops subsystem may expose an embedded scalar array as writable
- * callback storage. Require its own access check and the full resident
- * member path in addition to the subprogram's exact byte request.
- */
-static bool ebpfos_callback_array_allowed(struct bpf_verifier_env *env,
-					  const struct bpf_reg_state *reg,
+/* Match the full resident path of embedded callback storage. */
+static bool ebpfos_callback_array_allowed(const struct bpf_reg_state *reg,
 					  int off, int size)
 {
 	const struct btf *btf = reg->btf;
@@ -9234,8 +9230,7 @@ static bool ebpfos_callback_array_allowed(struct bpf_verifier_env *env,
 	char *path __free(kfree) = NULL;
 	u32 pos = off;
 
-	if (env->prog->type != BPF_PROG_TYPE_STRUCT_OPS || !env->ops->btf_struct_access ||
-	    !btf_type_is_scalar_region(btf, reg->btf_id, off, size))
+	if (!btf_type_is_scalar_region(btf, reg->btf_id, off, size))
 		return false;
 
 	while (__btf_type_is_struct(t)) {
@@ -9267,8 +9262,7 @@ static bool ebpfos_callback_array_allowed(struct bpf_verifier_env *env,
 		t = child;
 	}
 	return btf_type_is_array(t) && btf_plain_scalar_global(btf, btf_array(t)->type) &&
-	       parse_option_str(ebpfos_safe_writes, path) &&
-	       !env->ops->btf_struct_access(env->prog, &env->log, reg, off, size);
+	       parse_option_str(ebpfos_safe_writes, path);
 }
 
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
@@ -9296,6 +9290,14 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	if (i == aux->ebpfos_field_access_cnt)
 		return false;
 
+	/* A boot grant and matching request cannot extend the subsystem's
+	 * writable region. Check the actual store for scalars and arrays.
+	 */
+	if (env->prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
+	    (!env->ops->btf_struct_access ||
+	     env->ops->btf_struct_access(env->prog, &env->log, reg, off, size)))
+		return false;
+
 	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
 	if (!type || !__btf_type_is_struct(type) || !type->name_off)
 		return false;
@@ -9316,7 +9318,8 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
 		return field && parse_option_str(ebpfos_safe_writes, field);
 	}
-	return ebpfos_callback_array_allowed(env, reg, off, size);
+	return env->prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
+	       ebpfos_callback_array_allowed(reg, off, size);
 }
 
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
