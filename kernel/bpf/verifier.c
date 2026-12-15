@@ -14038,6 +14038,13 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			goto check_callee;
 		}
 
+		/* Track writes to the caller's result buffer directly. No field
+		 * may acquire a pointer from a declaration alone.
+		 */
+		if (sub->native_frame && sub->native_abi.result_buffer &&
+		    env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+			goto check_callee;
+
 		if (err || caller_stack) {
 			/* Do not use an independent summary for this call. Keep
 			 * the actual caller capabilities and verify every instruction
@@ -14519,6 +14526,7 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 {
 	struct bpf_verifier_state *state = env->cur_state, *prev_st;
 	struct bpf_func_state *caller, *callee;
+	const struct bpf_subprog_info *sub;
 	struct bpf_reg_state *r0;
 	bool in_callback_fn;
 	int err;
@@ -14529,6 +14537,16 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 		verbose(env, "safe policy: unbalanced RCU read lock on subprogram return\n");
 		return -EINVAL;
 	}
+	sub = &env->subprog_info[callee->subprogno];
+	/* The hidden buffer already contains the effects of the checked
+	 * stores. Do not export its stack address as a second result.
+	 * A caller reading R0 must still fail the initialization check.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    sub->native_frame && sub->native_abi.result_buffer &&
+	    !callee->in_callback_fn)
+		bpf_mark_reg_not_init(env, &callee->regs[BPF_REG_0]);
+
 	r0 = &callee->regs[BPF_REG_0];
 	if (r0->type == PTR_TO_STACK &&
 	    (!callee->result_stack_off || r0->frameno >= state->curframe ||
@@ -23470,27 +23488,29 @@ enforce_retval:
  * exit before allowing that summary to stand.
  */
 static int check_readonly_byte_result(struct bpf_verifier_env *env,
-				      const struct bpf_subprog_info *sub)
+				      u32 regno, u32 size, bool kernel_only)
 {
-	struct bpf_reg_state *reg = reg_state(env, BPF_REG_0);
-	u32 size = sub->readonly_result_size;
+	struct bpf_reg_state *reg = reg_state(env, regno);
 	int err;
 
-	err = check_reg_arg(env, BPF_REG_0, SRC_OP);
+	if (!size || size >= BPF_MAX_VAR_SIZ)
+		return -EACCES;
+
+	err = check_reg_arg(env, regno, SRC_OP);
 	if (err)
 		return err;
 
-	if (reg->type == PTR_TO_MAP_VALUE && !sub->readonly_kernel_result) {
+	if (reg->type == PTR_TO_MAP_VALUE && !kernel_only) {
 		struct bpf_map *map = reg->map_ptr;
 
 		if (map->map_type == BPF_MAP_TYPE_ARRAY && IS_ERR_OR_NULL(map->record) &&
 		    bpf_map_is_rdonly(map))
-			return check_helper_mem_access(env, BPF_REG_0, size, BPF_READ, false, NULL);
+			return check_helper_mem_access(env, regno, size, BPF_READ, false, NULL);
 	}
 	if (reg->type == (PTR_TO_MEM | MEM_RDONLY) && reg->mem_size &&
 	    (reg->mem_stable == BPF_MEM_KERNEL_STABLE ||
-	     (!sub->readonly_kernel_result && reg->mem_stable == BPF_MEM_PROGRAM_STABLE)))
-		return check_mem_region_access(env, BPF_REG_0, 0, size, reg->mem_size, false);
+	     (!kernel_only && reg->mem_stable == BPF_MEM_PROGRAM_STABLE)))
+		return check_mem_region_access(env, regno, 0, size, reg->mem_size, false);
 
 	if (reg->type == PTR_TO_BTF_ID && reg->btf == btf_vmlinux &&
 	    reg->mem_stable == BPF_MEM_KERNEL_STABLE && tnum_is_const(reg->var_off) &&
@@ -23506,6 +23526,34 @@ static int check_readonly_byte_result(struct bpf_verifier_env *env,
 	return -EACCES;
 }
 
+static int check_nullable_result(struct bpf_verifier_env *env,
+				 const struct bpf_subprog_info *sub)
+{
+	struct bpf_reg_state *reg = reg_state(env, BPF_REG_0);
+	u32 id;
+
+	if (bpf_register_is_null(reg))
+		return mark_chain_precision(env, BPF_REG_0);
+	if (sub->null_result) {
+		verbose(env, "safe policy: expected a NULL result\n");
+		return -EACCES;
+	}
+
+	/* Accept a permanent symbol or a previously checked nullable result.
+	 * The caller gets the base object, never an interior pointer.
+	 */
+	if ((reg->type == PTR_TO_BTF_ID || reg->type == (PTR_TO_BTF_ID | MEM_RDONLY) ||
+	     reg->type == (PTR_TO_BTF_ID | MEM_RDONLY | PTR_MAYBE_NULL)) &&
+	    reg->btf == btf_vmlinux && reg->mem_stable == BPF_MEM_KERNEL_STABLE &&
+	    tnum_equals_const(reg->var_off, 0)) {
+		btf_type_skip_modifiers(reg->btf, reg->btf_id, &id);
+		if (id == sub->readonly_result_btf_id)
+			return 0;
+	}
+	verbose(env, "safe policy: typed read-only result requires its permanent core object or NULL\n");
+	return -EACCES;
+}
+
 static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 {
 	struct bpf_func_state *frame = cur_func(env);
@@ -23516,11 +23564,18 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 
 	if (sub->native_frame && sub->native_abi.result_buffer)
 		return 0;
-	if (sub->result_argument || sub->readonly_result_btf_id || sub->null_result)
+	if (sub->result_argument)
 		return check_reg_arg(env, BPF_REG_0, SRC_OP);
+	if (sub->readonly_result_btf_id || sub->null_result) {
+		err = check_reg_arg(env, BPF_REG_0, SRC_OP);
+		if (err || env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+			return err;
+		return check_nullable_result(env, sub);
+	}
 	if (sub->readonly_result_size) {
 		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
-			return check_readonly_byte_result(env, sub);
+			return check_readonly_byte_result(env, BPF_REG_0, sub->readonly_result_size,
+							  sub->readonly_kernel_result);
 		return 0;
 	}
 	if (subprog_returns_void(env, frame->subprogno))
@@ -23538,8 +23593,15 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		err = __check_reg_arg(env, frame->regs, regno, SRC_OP, bytes);
 		if (err)
 			return err;
-		if (sub->readonly_record_result_size[i])
+		if (sub->readonly_record_result_size[i]) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+				err = check_readonly_byte_result(env, regno,
+								 sub->readonly_record_result_size[i], true);
+				if (err)
+					return err;
+			}
 			continue;
+		}
 		if (!result && !i) {
 			if (is_pointer_value(env, BPF_REG_0)) {
 				verbose(env, "R%d leaks addr as return value\n", BPF_REG_0);
