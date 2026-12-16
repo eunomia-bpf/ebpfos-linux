@@ -8873,31 +8873,46 @@ BTF_KFUNCS_END(idle_wake_trace)
 BTF_KFUNCS_START_OPTIONAL(resched_trace)
 BTF_ID_FLAGS(func, __do_trace_sched_set_need_resched_tp, KF_RCU)
 BTF_KFUNCS_END(resched_trace)
+BTF_ID_LIST_SINGLE(entity_owner, struct, task_struct)
+BTF_KFUNCS_START_OPTIONAL(entity_trace)
+BTF_ID_FLAGS(func, __do_trace_pelt_se_tp)
+BTF_KFUNCS_END(entity_trace)
 
-static struct ebpfos_cpu_trace resched_event __ro_after_init = {
+static struct ebpfos_trace_contract resched_event __ro_after_init = {
 	.calls = &resched_trace,
 	.event = &__tracepoint_sched_set_need_resched_tp,
 	.flag_mask = BIT(TIF_NEED_RESCHED) | BIT(TIF_NEED_RESCHED_LAZY),
 };
 
-static int __init sched_register_cpu_trace(void)
+static int __init sched_register_trace_contract(void)
 {
-	static struct ebpfos_cpu_trace wake __ro_after_init = {
+	static struct ebpfos_trace_contract wake __ro_after_init = {
 		.calls = &idle_wake_trace,
 		.event = &__tracepoint_sched_wake_idle_without_ipi,
+	};
+	static struct ebpfos_trace_contract entity __ro_after_init = {
+		.calls = &entity_trace,
+		.event = &__tracepoint_pelt_se_tp,
+		.owner_id = entity_owner,
+		.owner_arg = 1,
+		.member_off = offsetof(struct task_struct, se),
 	};
 	int err;
 
 	static_assert(__same_type(__do_trace_sched_wake_idle_without_ipi, void (int)));
 	static_assert(__same_type(__do_trace_sched_set_need_resched_tp,
 				  void (struct task_struct *, int, int)));
-	if (tracepoint_is_faultable(wake.event) || tracepoint_is_faultable(resched_event.event))
+	static_assert(__same_type(__do_trace_pelt_se_tp, void (struct sched_entity *)));
+	if (tracepoint_is_faultable(wake.event) || tracepoint_is_faultable(resched_event.event) ||
+	    tracepoint_is_faultable(entity.event))
 		return -EINVAL;
-	wake.entry_id = resched_event.entry_id = fair_trace_entry[0];
-	err = ebpfos_register_cpu_trace(&wake);
-	return err ?: ebpfos_register_cpu_trace(&resched_event);
+	entity.entry_id = wake.entry_id = resched_event.entry_id = fair_trace_entry[0];
+	err = ebpfos_register_trace_contract(&wake);
+	if (!err)
+		err = ebpfos_register_trace_contract(&resched_event);
+	return err ?: ebpfos_register_trace_contract(&entity);
 }
-late_initcall(sched_register_cpu_trace);
+late_initcall(sched_register_trace_contract);
 #endif
 
 #if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK)

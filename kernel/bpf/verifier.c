@@ -6012,22 +6012,22 @@ static int add_subprog_and_kfunc(struct bpf_verifier_env *env)
 	return 0;
 }
 
-static struct ebpfos_cpu_trace *cpu_traces __ro_after_init;
+static struct ebpfos_trace_contract *trace_contracts __ro_after_init;
 
-static const struct ebpfos_cpu_trace *resident_cpu_trace(u32 id)
+static const struct ebpfos_trace_contract *resident_trace(u32 id)
 {
-	const struct ebpfos_cpu_trace *rule;
+	const struct ebpfos_trace_contract *rule;
 
-	for (rule = cpu_traces; rule; rule = rule->next)
+	for (rule = trace_contracts; rule; rule = rule->next)
 		if (btf_id_set8_contains(rule->calls, id))
 			return rule;
 	return NULL;
 }
 
 #ifdef CONFIG_EBPFOS
-static int cpu_trace_filter(const struct bpf_prog *prog, u32 id)
+static int resident_trace_filter(const struct bpf_prog *prog, u32 id)
 {
-	const struct ebpfos_cpu_trace *rule = resident_cpu_trace(id);
+	const struct ebpfos_trace_contract *rule = resident_trace(id);
 	const struct bpf_prog_aux *aux = prog->aux;
 
 	if (!rule)
@@ -6038,22 +6038,23 @@ static int cpu_trace_filter(const struct bpf_prog *prog, u32 id)
 	       aux->attach_btf_id == rule->entry_id ? 0 : -EACCES;
 }
 
-int __init ebpfos_register_cpu_trace(struct ebpfos_cpu_trace *rule)
+int __init ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule)
 {
 	const struct btf_kfunc_id_set set = {
 		.set = rule->calls,
-		.filter = cpu_trace_filter,
+		.filter = resident_trace_filter,
 	};
 	int err;
 
 	if (!rule->calls->cnt)
 		return 0;
-	if (!rule->entry_id || rule->calls->cnt != 1 || resident_cpu_trace(rule->calls->pairs[0].id))
+	if (!rule->entry_id || rule->calls->cnt != 1 || resident_trace(rule->calls->pairs[0].id) ||
+	    (rule->owner_id && (!*rule->owner_id || rule->flag_mask)))
 		return -EINVAL;
 	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &set);
 	if (!err) {
-		rule->next = cpu_traces;
-		cpu_traces = rule;
+		rule->next = trace_contracts;
+		trace_contracts = rule;
 	}
 	return err;
 }
@@ -9490,6 +9491,7 @@ void __init ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count)
 }
 #endif
 
+/* A proof-only instruction cannot witness an actual load or store. */
 static bool resident_original_insns(struct bpf_verifier_env *env, int first, int last)
 {
 	u32 i;
@@ -9506,16 +9508,13 @@ static bool resident_original_insns(struct bpf_verifier_env *env, int first, int
 /* Direct local calls copy the checked entry registers. Do not infer
  * the same lifetime from a subprogram prototype or callback frame.
  */
-static bool resident_trace_owner(struct bpf_verifier_env *env,
-				 const struct bpf_reg_state *src,
-				 const struct ebpfos_cpu_trace *trace)
+static bool resident_entry_owner(struct bpf_verifier_env *env,
+				 const struct bpf_reg_state *src, u8 arg)
 {
 	const struct bpf_verifier_state *state = env->cur_state;
 	int i;
 
-	if (!trace || !trace->flag_mask || trace->calls->cnt != 1 ||
-	    trace->entry_id != env->prog->aux->attach_btf_id ||
-	    src->resident_path != RESIDENT_ENTRY || src->resident_arg ||
+	if (src->resident_path != RESIDENT_ENTRY || src->resident_arg != arg ||
 	    src->type != (PTR_TO_BTF_ID | PTR_TRUSTED) || state->frame[0]->subprogno ||
 	    !resident_original_insns(env, env->insn_idx, env->insn_idx))
 		return false;
@@ -9529,6 +9528,14 @@ static bool resident_trace_owner(struct bpf_verifier_env *env,
 			return false;
 	}
 	return true;
+}
+
+static bool resident_trace_owner(struct bpf_verifier_env *env,
+				 const struct bpf_reg_state *src,
+				 const struct ebpfos_trace_contract *trace)
+{
+	return trace && trace->flag_mask && trace->calls->cnt == 1 &&
+	       trace->entry_id == env->prog->aux->attach_btf_id && resident_entry_owner(env, src, 0);
 }
 
 /* Match the actual record and byte offset in vmlinux. Only an argument
@@ -9593,7 +9600,6 @@ static bool resident_cpu_field(const struct ebpfos_borrow *rule,
 		(!rule->cpu_alias || !parse_option_str(ebpfos_safe_writes, rule->cpu_alias)));
 }
 
-/* A proof-only instruction cannot witness an actual load or store. */
 /* A bounded CPU alone does not identify the locked instance. Require a
  * direct index load from the live owner, followed by the template address
  * and at most one independent register copy before per_cpu_ptr().
@@ -20124,10 +20130,21 @@ static int check_ebpfos_warn_once(struct bpf_verifier_env *env)
 }
 #endif
 
-/* Match the positive key test on the registered event. The CPU can be
- * loaded before the test or copied into the argument after it.
- */
-static int check_cpu_trace(struct bpf_verifier_env *env, const struct ebpfos_cpu_trace *rule)
+/* A disabled trace can branch back to the shared return block. */
+static bool resident_trace_return(struct bpf_verifier_env *env, int target)
+{
+	const struct bpf_insn *p = env->prog->insnsi;
+	int end = target;
+
+	if (p[target].code == (BPF_ALU | BPF_MOV | BPF_X) && p[target].dst_reg == BPF_REG_0)
+		end++;
+	return end < env->prog->len && p[end].code == (BPF_JMP | BPF_EXIT) &&
+	       resident_original_insns(env, target, end);
+}
+
+/* Match the positive key test on the registered event. */
+static int check_resident_trace(struct bpf_verifier_env *env,
+				const struct ebpfos_trace_contract *rule)
 {
 	const struct bpf_insn *p = env->prog->insnsi;
 	const struct bpf_reg_state *regs = cur_regs(env);
@@ -20146,13 +20163,17 @@ static int check_cpu_trace(struct bpf_verifier_env *env, const struct ebpfos_cpu
 		    p[jump - 2].dst_reg != BPF_REG_1)
 			goto invalid;
 		jump -= 3;
+	} else if (rule->owner_id) {
+		if (p[jump].code != (BPF_ALU64 | BPF_MOV | BPF_X) || p[jump].dst_reg != BPF_REG_1)
+			goto invalid;
+		jump--;
 	} else if (p[jump].code == (BPF_ALU | BPF_MOV | BPF_X) && p[jump].dst_reg == BPF_REG_1) {
 		jump--;
 	}
 	target = jump + 1 + p[jump].off;
 	if (jump < 3 || p[jump].code != (BPF_JMP32 | BPF_JSLT | BPF_K) ||
 	    p[jump].imm != 1 || target < 0 || target >= env->prog->len ||
-	    (target <= pc && p[target].code != (BPF_JMP | BPF_EXIT)) ||
+	    (target <= pc && !resident_trace_return(env, target)) ||
 	    p[jump - 1].code != (BPF_LDX | BPF_MEM | BPF_W) ||
 	    p[jump - 1].dst_reg != p[jump].dst_reg ||
 	    p[jump - 1].off != offsetof(struct tracepoint, key.key.enabled))
@@ -20167,6 +20188,18 @@ static int check_cpu_trace(struct bpf_verifier_env *env, const struct ebpfos_cpu
 	for (i = base + 2; i <= pc; i++)
 		if (bpf_is_jmp_point(env, i))
 			goto invalid;
+	if (rule->owner_id) {
+		const struct bpf_reg_state *arg = &regs[BPF_REG_1];
+
+		if (!resident_entry_owner(env, arg, rule->owner_arg) ||
+		    arg->btf != btf_vmlinux || arg->btf_id != *rule->owner_id ||
+		    !tnum_is_const(arg->var_off) || arg->var_off.value != rule->member_off) {
+			verbose(env, "safe policy: unproven trace member\n");
+			return -EACCES;
+		}
+		env->prog->aux->ebpfos_resident_target = rule->entry_id;
+		return 0;
+	}
 	if (cpu->type != SCALAR_VALUE || cpu->u32_max_value >= nr_cpu_ids ||
 	    num_possible_cpus() != nr_cpu_ids) {
 		verbose(env, "safe policy: unproven trace CPU\n");
@@ -20230,12 +20263,12 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		return -EACCES;
 #endif
 	if (meta.btf == btf_vmlinux && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
-		const struct ebpfos_cpu_trace *rule = resident_cpu_trace(meta.func_id);
+		const struct ebpfos_trace_contract *rule = resident_trace(meta.func_id);
 
 		if (rule) {
 			if (meta.native_call || insn->off)
 				return -EACCES;
-			err = check_cpu_trace(env, rule);
+			err = check_resident_trace(env, rule);
 			if (err)
 				return err;
 		}

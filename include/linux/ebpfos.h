@@ -51,13 +51,16 @@ struct ebpfos_percpu_borrow {
 	struct ebpfos_percpu_borrow *next;
 };
 
-/* A single-CPU trace wrapper owns its callback data and read-side lock. */
-struct ebpfos_cpu_trace {
+/* A resident trace wrapper owns its callback data and read-side lock. */
+struct ebpfos_trace_contract {
 	struct btf_id_set8 *calls;
 	struct tracepoint *event;
 	u32 entry_id;
 	u32 flag_mask; /* nonzero for (borrow, cpu, flag) */
-	struct ebpfos_cpu_trace *next;
+	const u32 *owner_id; /* single embedded member of an entry argument */
+	u32 member_off;
+	u8 owner_arg;
+	struct ebpfos_trace_contract *next;
 };
 
 /* A locked owner may clear a slot equal to its embedded member. */
@@ -79,7 +82,7 @@ struct ebpfos_borrow {
 	bool (*live_arg)(unsigned long address, u32 index);
 	const struct ebpfos_counted_array *array;
 	const struct ebpfos_percpu_clear *clear;
-	const struct ebpfos_cpu_trace *trace;
+	const struct ebpfos_trace_contract *trace;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;
 };
@@ -96,7 +99,7 @@ static inline int ebpfos_preempt_delta(const struct bpf_kop *kop, u64 payload) {
 #endif
 
 #ifdef CONFIG_EBPFOS
-int ebpfos_register_cpu_trace(struct ebpfos_cpu_trace *rule);
+int ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule);
 void ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule);
 void ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule);
 void ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count);
