@@ -26494,14 +26494,22 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 			reg->id = ++env->id_gen;
 	}
 	record = btf_type_skip_modifiers(btf, ptr->type, &id);
-	if (btf_type_is_struct(record)) {
-		if (nominal && (arg->btf != btf || arg->btf_id != id ||
-				(arg->has_btf_offset && arg->btf_offset))) {
-			verbose(env, "safe policy: arg#%u does not match resident record base\n", index);
-			return -EACCES;
-		}
-		if (!nominal && (arg->mem_size_reg || arg->mem_size > record->size)) {
-			verbose(env, "safe policy: arg#%u exceeds resident record extent\n", index);
+	if (nominal && btf_type_is_struct(record) &&
+	    (arg->btf != btf || arg->btf_id != id ||
+	     (arg->has_btf_offset && arg->btf_offset))) {
+		verbose(env, "safe policy: arg#%u does not match resident record base\n", index);
+		return -EACCES;
+	}
+	/* A scalar output pointer supplies one object too. An opaque
+	 * pointee supplies no bytes, and a length needs a caller proof.
+	 */
+	if (!nominal && (arg->mem_size || arg->mem_size_reg)) {
+		u32 bytes;
+
+		if (arg->mem_size_reg || IS_ERR(btf_resolve_size(btf, record, &bytes)) ||
+		    arg->mem_size > bytes) {
+			verbose(env, "safe policy: arg#%u exceeds resident %s extent\n",
+				index, btf_type_is_struct(record) ? "record" : "pointee");
 			return -EACCES;
 		}
 	}
