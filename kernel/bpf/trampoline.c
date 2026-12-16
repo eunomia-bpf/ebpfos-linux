@@ -1433,37 +1433,56 @@ static __always_inline void notrace __bpf_prog_exit(struct bpf_prog *prog, u64 s
 	rcu_read_unlock_migrate();
 }
 
-/* A short void callback can use one frame for the argument vector,
- * run context and accounting. Retain the metadata word before ctx[0].
+/* Keep the timestamp and program pointer out of the uncounted call's
+ * live registers. The exit check still handles statistics being disabled
+ * during the callback, and __update_prog_stats ignores timestamps <= 1.
  */
+static noinline void notrace run_struct_ops_counted(struct bpf_prog *prog,
+						   u64 *args,
+						   struct bpf_tramp_run_ctx *ctx)
+{
+	u64 start = sched_clock();
+
+	prog->bpf_func(args, prog->insnsi);
+	bpf_reset_run_ctx(ctx->saved_run_ctx);
+	update_prog_stats(prog, start);
+}
+
 static __always_inline void run_struct_ops(struct bpf_prog *prog, u64 *args)
 {
 	struct bpf_tramp_run_ctx ctx = { .bpf_cookie = 0 };
-	u64 start = __bpf_prog_enter(prog, &ctx);
 
-	prog->bpf_func(args + 1, prog->insnsi);
-	__bpf_prog_exit(prog, start, &ctx);
+	rcu_read_lock_dont_migrate();
+	ctx.saved_run_ctx = bpf_set_run_ctx(&ctx.run_ctx);
+	/* The argument count immediately precedes args[0]. */
+	if (static_branch_unlikely(&bpf_stats_enabled_key)) {
+		run_struct_ops_counted(prog, args, &ctx);
+	} else {
+		prog->bpf_func(args, prog->insnsi);
+		bpf_reset_run_ctx(ctx.saved_run_ctx);
+	}
+	rcu_read_unlock_migrate();
 }
 
 static void notrace run_struct_ops1(u64 a, struct bpf_prog *prog)
 {
-	u64 args[] = { 1, a };
+	u64 args[] __aligned(sizeof(u64)) = { 1, a };
 
-	run_struct_ops(prog, args);
+	run_struct_ops(prog, args + 1);
 }
 
 static void notrace run_struct_ops2(u64 a, u64 b, struct bpf_prog *prog)
 {
-	u64 args[] = { 2, a, b };
+	u64 args[] __aligned(sizeof(u64)) = { 2, a, b };
 
-	run_struct_ops(prog, args);
+	run_struct_ops(prog, args + 1);
 }
 
 static void notrace run_struct_ops3(u64 a, u64 b, u64 c, struct bpf_prog *prog)
 {
-	u64 args[] = { 3, a, b, c };
+	u64 args[] __aligned(sizeof(u64)) = { 3, a, b, c };
 
-	run_struct_ops(prog, args);
+	run_struct_ops(prog, args + 1);
 }
 
 void *bpf_struct_ops_dispatch(const struct bpf_prog *prog, u32 nr_args)
