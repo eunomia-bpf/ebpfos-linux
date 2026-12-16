@@ -9354,10 +9354,8 @@ resident_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *src, int
 		return NULL;
 	record = btf_type_by_id(btf_vmlinux, src->btf_id);
 	for (rule = resident_borrows; rule; rule = rule->next) {
-		if (off >= 0 && rule->offset != off &&
-		    (!rule->max_count || rule->count_offset != off))
-			continue;
-		if (rule->callback != callback || rule->owner_size != record->size ||
+		if (rule->callback != callback || (off >= 0 && rule->offset != off) ||
+		    rule->owner_size != record->size ||
 		    strcmp(rule->owner, btf_name_by_offset(btf_vmlinux, record->name_off)))
 			continue;
 		if (rule->entry_prefix && src->resident_path == RESIDENT_ENTRY &&
@@ -9388,89 +9386,88 @@ static void resident_cpu_index(struct bpf_verifier_env *env, const struct bpf_re
 	reg_bounds_sync(dst);
 }
 
-static void resident_count_load(struct bpf_verifier_env *env, const struct bpf_reg_state *src,
-				int off, int size, int dst)
-{
-	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
-	struct bpf_func_state *frame = cur_func(env);
-	struct bpf_reg_state *count = &frame->regs[dst];
-	const struct ebpfos_borrow *rule;
-
-	if (src->resident_path != RESIDENT_FIELD || off < 0 || size != sizeof(u32) ||
-	    src->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | MEM_RDONLY) ||
-	    insn->code != (BPF_LDX | BPF_MEM | BPF_W) || insn->src_reg == dst)
-		return;
-	rule = resident_rule(env, src, off);
-	if (!rule || !rule->max_count || rule->count_offset != off || !rule->count_grant ||
-	    !rule->stride || rule->max_count > INT_MAX / rule->stride ||
-	    (ebpfos_safe_writes && parse_option_str(ebpfos_safe_writes, rule->count_grant)))
-		return;
-
-	count->umax_value = rule->max_count;
-	count->var_off = tnum_range(0, count->umax_value);
-	reg_bounds_sync(count);
-	frame->walk = (struct bpf_resident_walk) {
-		.rule = rule, .base_reg = insn->src_reg, .count_reg = dst,
-	};
-}
-
-/* For N elements, remaining + consumed == N. Require remaining > 0
- * and the exact byte position of element consumed on every access.
+/* Recognize a closed read-only walk. The first iteration skips the step.
+ * Every subsequent iteration advances one element, consumes one count
+ * and exits on zero before the next read. Neither register can escape.
  */
-static bool resident_in_bounds(const struct bpf_func_state *frame, int regno,
-			       struct tnum offset, bool cursor)
+static bool counted_word_walk(const struct bpf_insn *p, int len, int ptr, int n,
+			      const struct ebpfos_counted_array *a)
 {
-	const struct bpf_resident_walk *w = &frame->walk;
-	const struct ebpfos_borrow *rule = w->rule;
-	const struct bpf_reg_state *n;
+	int i, body, end;
 
-	if (!rule || w->cursor != cursor || w->base_reg != regno || w->consumed >= rule->max_count)
+	if (len < 7 || p[0].code != (BPF_JMP | BPF_JA) || p[0].off < 3)
 		return false;
-	n = &frame->regs[w->count_reg];
-	return n->type == SCALAR_VALUE && n->umin_value > 0 &&
-	       n->umax_value <= rule->max_count - w->consumed &&
-	       tnum_equals_const(offset, (u64)w->consumed * rule->stride);
+	body = 1 + p[0].off;
+	if (body >= len || p[1].code != (BPF_ALU64 | BPF_ADD | BPF_K) ||
+	    p[1].dst_reg != ptr || p[1].imm != a->stride ||
+	    p[2].code != (BPF_ALU64 | BPF_ADD | BPF_K) ||
+	    p[2].dst_reg != n || p[2].imm != -1)
+		return false;
+	for (i = 3; i < body - 1; i++)
+		if (p[i].code != (BPF_ALU | BPF_MOV | BPF_K) || p[i].dst_reg != BPF_REG_0)
+			return false;
+	if (p[i].code != (BPF_JMP | BPF_JEQ | BPF_K) || p[i].dst_reg != n || p[i].imm)
+		return false;
+	end = body + p[i].off;
+	if (end < body + 2 || end >= len || p[end].code != (BPF_JMP | BPF_EXIT))
+		return false;
+	for (i = body; i < end - 1; i++) {
+		if (p[i].dst_reg == n || p[i].dst_reg == ptr)
+			return false;
+		if (p[i].code == (BPF_ALU | BPF_MOV | BPF_K))
+			continue;
+		if (p[i].code != (BPF_LDX | BPF_MEM | BPF_W) ||
+		    p[i].src_reg != ptr || p[i].off != a->word_off)
+			return false;
+	}
+	return p[i].code == (BPF_JMP32 | BPF_JEQ | BPF_X) && p[i].off == -i &&
+	       p[i].src_reg != ptr && p[i].dst_reg != ptr;
 }
 
-/* Invalidate on calls, stores or replacement of either register. An
- * in-place owner load and cursor add are checked at their use sites.
+/* Find the dominating positive count test on the same unmodified owner.
+ * Only independent register computations may intervene. The kernel supplies
+ * the allocation limit, and ordinary scalar verification checks termination.
  */
-static void track_resident_walk(struct bpf_func_state *frame, const struct bpf_insn *insn)
+static bool resident_counted_array(struct bpf_verifier_env *env, u32 id,
+				   const struct ebpfos_counted_array *a)
 {
-	struct bpf_resident_walk *w = &frame->walk;
-	const struct bpf_reg_state *n = &frame->regs[w->count_reg];
+	const struct bpf_insn *p = env->prog->insnsi;
+	const struct btf_type *elem = btf_type_by_id(btf_vmlinux, id);
+	int pc = env->insn_idx, ptr = p[pc].dst_reg, owner = p[pc].src_reg;
+	struct bpf_reg_state *count;
+	int i, n;
 
-	switch (BPF_CLASS(insn->code)) {
-	case BPF_JMP:
-	case BPF_JMP32:
-		if (BPF_OP(insn->code) != BPF_CALL)
-			return;
-		break;
-	case BPF_LD:
-		if (insn->code != (BPF_LD | BPF_DW | BPF_IMM))
+	if (!elem || !__btf_type_is_struct(elem) || elem->size != a->stride ||
+	    !btf_int_word_field(btf_vmlinux, id, a->word_off, sizeof(u32)))
+		return false;
+	if (!ptr || env->kop_region_cnt || env->cur_state->speculative || bpf_is_jmp_point(env, pc))
+		return false;
+	for (i = pc - 1; i > 0; i--) {
+		if (bpf_is_jmp_point(env, i))
+			return false;
+		if (p[i].code == (BPF_JMP32 | BPF_JSLT | BPF_K))
 			break;
-		fallthrough;
-	case BPF_LDX:
-	case BPF_ALU:
-	case BPF_ALU64:
-		if (insn->dst_reg == w->base_reg) {
-			if (w->cursor && insn->code == (BPF_ALU64 | BPF_ADD | BPF_K))
-				return;
-			if (!w->cursor && insn->code == (BPF_LDX | BPF_MEM | BPF_DW) &&
-			    insn->src_reg == w->base_reg && insn->off == w->rule->offset)
-				return;
-			break;
-		}
-		if (insn->dst_reg != w->count_reg)
-			return;
-		if (insn->code == (BPF_ALU64 | BPF_ADD | BPF_K) && insn->imm == -1 &&
-		    n->type == SCALAR_VALUE && n->umin_value > 0) {
-			w->consumed++;
-			return;
-		}
-		break;
+		if (BPF_CLASS(p[i].code) != BPF_ALU64 && BPF_CLASS(p[i].code) != BPF_LDX &&
+		    p[i].code != (BPF_LD | BPF_IMM | BPF_DW) && p[i].code)
+			return false;
 	}
-	w->rule = NULL;
+	if (i <= 0 || p[i].imm != 1 || p[i].off < pc - i ||
+	    p[i - 1].code != (BPF_LDX | BPF_MEM | BPF_W) ||
+	    p[i - 1].src_reg != owner || p[i - 1].off != a->count_off)
+		return false;
+	n = p[i].dst_reg;
+	if (!n || n == ptr || n == owner || p[i - 1].dst_reg != n)
+		return false;
+	for (i++; i < pc; i++)
+		if (p[i].dst_reg == n || p[i].dst_reg == owner)
+			return false;
+	count = &cur_regs(env)[n];
+	if (count->type != SCALAR_VALUE || !count->umin_value || count->umin_value > a->limit ||
+	    !counted_word_walk(p + pc + 1, env->subprog_info[1].start - pc - 1, ptr, n, a))
+		return false;
+	count->umax_value = min_t(u64, count->umax_value, a->limit);
+	reg_bounds_sync(count);
+	return true;
 }
 
 static bool resident_pointer_load(struct bpf_verifier_env *env,
@@ -9484,7 +9481,7 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	    env->prog->insnsi[env->insn_idx].code != (BPF_LDX | BPF_MEM | BPF_DW))
 		return false;
 	rule = resident_rule(env, src, off);
-	if (!rule || !rule->target || rule->percpu || rule->offset != off)
+	if (!rule || !rule->target || rule->percpu)
 		return false;
 	if (rule->entry_prefix) {
 		int type;
@@ -9498,15 +9495,15 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	} else if (kind != PTR_TO_BTF_ID || strcmp(btf_type_name(btf_vmlinux, id), rule->target)) {
 		return false;
 	}
-	if (rule->max_count) {
-		const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
-		struct bpf_func_state *frame = cur_func(env);
+	if (rule->array) {
+		const struct ebpfos_counted_array *a = rule->array;
 
-		if (frame->walk.rule != rule || btf_type_by_id(btf_vmlinux, id)->size != rule->stride ||
-		    !resident_in_bounds(frame, insn->src_reg, src->var_off, false))
+		if (src->resident_path != RESIDENT_FIELD ||
+		    env->prog->insnsi[env->insn_idx].off != off ||
+		    !btf_int_word_field(src->btf, src->btf_id, a->count_off, sizeof(u32)) ||
+		    (ebpfos_safe_writes && parse_option_str(ebpfos_safe_writes, a->count_grant)) ||
+		    !resident_counted_array(env, id, a))
 			return false;
-		frame->walk.cursor = true;
-		frame->walk.base_reg = insn->dst_reg;
 	}
 	if (!rule->callback)
 		env->prog->aux->ebpfos_resident_target = env->prog->aux->attach_btf_id;
@@ -9514,9 +9511,10 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	dst->type = PTR_TO_BTF_ID | PTR_UNTRUSTED | MEM_RDONLY | (flags & MEM_RCU);
 	dst->btf = btf_vmlinux;
 	dst->btf_id = id;
-	dst->resident_path = rule->callback ? RESIDENT_CALLBACK_FIELD : RESIDENT_FIELD;
-	if (rule->max_count)
-		dst->resident_path = RESIDENT_ARRAY;
+	if (rule->array)
+		dst->resident_path = RESIDENT_CURSOR;
+	else
+		dst->resident_path = rule->callback ? RESIDENT_CALLBACK_FIELD : RESIDENT_FIELD;
 	return true;
 }
 
@@ -9550,18 +9548,6 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			"'struct %s' access is allowed only to CAP_PERFMON and CAP_SYS_ADMIN\n",
 			tname);
 		return -EPERM;
-	}
-
-	if (reg->resident_path == RESIDENT_ARRAY) {
-		if (atype != BPF_READ || value_regno < 0 || off || size != sizeof(u32) ||
-		    reg->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | MEM_RDONLY) ||
-		    env->prog->insnsi[env->insn_idx].code != (BPF_LDX | BPF_MEM | BPF_W) ||
-		    !resident_in_bounds(cur_func(env), regno, reg->var_off, true)) {
-			verbose(env, "safe policy: unproven resident array read\n");
-			return -EACCES;
-		}
-		/* Rebase only this checked access for the ordinary element walk. */
-		off = -(int)reg->var_off.value;
 	}
 
 	/* The subsystem's context access check can supply an enclosing
@@ -9950,10 +9936,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		if (regs[value_regno].type == SCALAR_VALUE) {
 			check_btf_field_ranges(env, &source, access_off, size,
 					       &regs[value_regno], stored_max);
-			if (!array_access && !outside_field_view) {
+			if (!array_access && !outside_field_view)
 				resident_cpu_index(env, &source, off, size, &regs[value_regno]);
-				resident_count_load(env, &source, off, size, value_regno);
-			}
 			/* A full-word read of kernel memory is an address the
 			 * kernel supplies; a compiled definition may dereference
 			 * it, as the native function did.
@@ -20603,19 +20587,11 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 	 * source's own `p->field + index` (623 census rows, 11-17, 400 of
 	 * them per-cpu).
 	 */
-	if (ptr_reg->resident_path == RESIDENT_ARRAY) {
-		const struct bpf_func_state *frame = cur_func(env);
-
-		if (ptr_reg != dst_reg || insn->code != (BPF_ALU64 | BPF_ADD | BPF_K) ||
-		    !resident_in_bounds(frame, dst, ptr_reg->var_off, true) ||
-		    insn->imm != frame->walk.rule->stride) {
-			verbose(env, "safe policy: unproven resident array step\n");
-			return -EACCES;
-		}
-		___mark_reg_known(dst_reg, ptr_reg->var_off.value + insn->imm);
-		return 0;
-	}
 	if (ptr_reg->type & PTR_UNTRUSTED) {
+		if (ptr_reg->resident_path == RESIDENT_CURSOR && ptr_reg->btf == btf_vmlinux &&
+		    insn->code == (BPF_ALU64 | BPF_ADD | BPF_K) &&
+		    insn->imm == btf_type_by_id(btf_vmlinux, ptr_reg->btf_id)->size)
+			return 0;
 		if (ptr_reg->resident_path)
 			return -EACCES;
 		return 0;
@@ -24731,9 +24707,6 @@ static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 	int err;
 	struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
 	u8 class = BPF_CLASS(insn->code);
-
-	if (cur_func(env)->walk.rule)
-		track_resident_walk(cur_func(env), insn);
 
 	switch (class) {
 	case BPF_ALU:

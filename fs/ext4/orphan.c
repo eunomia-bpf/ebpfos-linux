@@ -516,6 +516,7 @@ void ext4_release_orphan_info(struct super_block *sb)
 	for (i = 0; i < blocks; i++)
 		brelse(oi->of_binfo[i].ob_bh);
 	kvfree(oi->of_binfo);
+	oi->of_binfo = NULL;
 }
 
 static struct ext4_orphan_block_tail *ext4_orphan_block_tail(
@@ -632,7 +633,7 @@ int ext4_init_orphan_info(struct super_block *sb)
 				free++;
 		atomic_set(&oi->of_binfo[i].ob_free_entries, free);
 	}
-	/* A positive count is visible only for a fully populated array. */
+	/* A positive count denotes a fully initialized array. */
 	oi->of_blocks = blocks;
 	iput(inode);
 	return 0;
@@ -640,6 +641,7 @@ out_free:
 	for (i--; i >= 0; i--)
 		brelse(oi->of_binfo[i].ob_bh);
 	kvfree(oi->of_binfo);
+	oi->of_binfo = NULL;
 out_put:
 	iput(inode);
 	return ret;

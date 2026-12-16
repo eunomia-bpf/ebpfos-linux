@@ -29,6 +29,12 @@ struct ebpfos_component_call_frame {
 #define EBPFOS_COMPONENT_CALL_CONTEXT_SIZE \
 	((u32)sizeof(struct ebpfos_component_call_frame))
 
+/* A positive count covers this many live elements until the entry returns. */
+struct ebpfos_counted_array {
+	u32 count_off, limit, stride, word_off;
+	const char *count_grant;
+};
+
 /* Built-in owners register live fields before the end of kernel init.
  * A private pointer requires the resident function's namespace at entry.
  */
@@ -36,12 +42,8 @@ struct ebpfos_borrow {
 	const char *owner, *target;
 	u32 owner_size, offset;
 	const char *entry_prefix, *cpu_grant;
+	const struct ebpfos_counted_array *array;
 	bool callback, percpu;
-	/* A positive count pins that many initialized records until return.
-	 * The bound limits verification work, never the allocation extent.
-	 */
-	const char *count_grant;
-	u32 count_offset, max_count, stride;
 	struct ebpfos_borrow *next;
 };
 

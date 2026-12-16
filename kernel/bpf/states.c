@@ -939,19 +939,6 @@ static bool func_states_equal(struct bpf_verifier_env *env, struct bpf_func_stat
 	u16 live_regs = env->insn_aux_data[insn_idx].live_regs_before;
 	u16 i;
 
-	/* An array read depends on the remaining count even if it doesn't
-	 * explicitly name that register. Never prune across different walks.
-	 */
-	if (old->walk.rule != cur->walk.rule)
-		return false;
-	if (old->walk.rule &&
-	    (old->walk.consumed != cur->walk.consumed ||
-	     old->walk.base_reg != cur->walk.base_reg ||
-	     old->walk.count_reg != cur->walk.count_reg ||
-	     old->walk.cursor != cur->walk.cursor ||
-	     !regs_exact(&old->regs[old->walk.count_reg], &cur->regs[cur->walk.count_reg],
-			 &env->idmap_scratch)))
-		return false;
 	if (old->callback_depth > cur->callback_depth)
 		return false;
 	if (old->inherited_rcu_locks != cur->inherited_rcu_locks)
