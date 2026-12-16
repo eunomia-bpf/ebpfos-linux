@@ -9451,7 +9451,8 @@ resident_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *src, int
 
 	if (!src->resident_path || src->btf != btf_vmlinux || cur_func(env)->subprogno ||
 	    !tnum_is_const(src->var_off) || src->var_off.value ||
-	    src->type & (PTR_MAYBE_NULL | MEM_USER | MEM_PERCPU | MEM_ALLOC | NON_OWN_REF))
+	    (off >= 0 && src->type & PTR_MAYBE_NULL) ||
+	    src->type & (MEM_USER | MEM_PERCPU | MEM_ALLOC | NON_OWN_REF))
 		return NULL;
 	callback = src->resident_path == RESIDENT_CALLBACK ||
 		   src->resident_path == RESIDENT_CALLBACK_FIELD;
@@ -9463,6 +9464,10 @@ resident_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *src, int
 		if (rule->callback != callback || (off >= 0 && rule->offset != off) ||
 		    rule->owner_size != record->size ||
 		    strcmp(rule->owner, btf_name_by_offset(btf_vmlinux, record->name_off)))
+			continue;
+		if (rule->live_arg &&
+		    (src->resident_path != RESIDENT_ENTRY ||
+		     !rule->live_arg(kallsyms_lookup_name(aux->attach_func_name), src->resident_arg)))
 			continue;
 		if (rule->entry_prefix && src->resident_path == RESIDENT_ENTRY &&
 		    !str_has_prefix(aux->attach_func_name, rule->entry_prefix))
@@ -9484,7 +9489,9 @@ static void resident_cpu_index(struct bpf_verifier_env *env, const struct bpf_re
 		return;
 	rule = resident_rule(env, src, off);
 	if (!rule || !rule->cpu_grant || !btf_int_word_field(src->btf, src->btf_id, off, size) ||
-	    (ebpfos_safe_writes && parse_option_str(ebpfos_safe_writes, rule->cpu_grant)))
+	    (ebpfos_safe_writes &&
+	     (parse_option_str(ebpfos_safe_writes, rule->cpu_grant) ||
+	      (rule->cpu_alias && parse_option_str(ebpfos_safe_writes, rule->cpu_alias)))))
 		return;
 	env->prog->aux->ebpfos_resident_target = env->prog->aux->attach_btf_id;
 	dst->umax_value = nr_cpu_ids - 1;
@@ -26564,6 +26571,7 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int m
 	const struct btf_type *fn, *proto, *ptr, *record, *qual;
 	enum bpf_type_flag flags = 0;
 	bool nominal = base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID;
+	bool nullable;
 	u32 id;
 
 	if (!aux->ebpfos_component || aux->safety_policy != BPF_POLICY_SAFE ||
@@ -26614,9 +26622,10 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int m
 	 * identity across copies so an actual null check refines them all.
 	 */
 	fn = btf_type_by_id(btf, aux->attach_btf_id);
-	if (member_off >= 0 || is_kfunc_arg_nullable(btf, &btf_params(proto)[index]) ||
-	    btf_find_next_decl_tag(btf, fn, index, "arg:nullable",
-				   btf_named_start_id(btf, false) - 1) > 0) {
+	nullable = member_off >= 0 || is_kfunc_arg_nullable(btf, &btf_params(proto)[index]) ||
+		   btf_find_next_decl_tag(btf, fn, index, "arg:nullable",
+					  btf_named_start_id(btf, false) - 1) > 0;
+	if (nullable) {
 		reg->type |= PTR_MAYBE_NULL;
 		if (!reg->id)
 			reg->id = ++env->id_gen;
@@ -26664,10 +26673,22 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int m
 		if (btf_type_is_func(fn) && aux->attach_func_name &&
 		    !strcmp(btf_name_by_offset(btf, fn->name_off), aux->attach_func_name) &&
 		    !aux->trusted_kernel && !aux->dst_prog && __btf_type_is_struct(record) &&
-		    !(reg->type & (PTR_MAYBE_NULL | MEM_PERCPU | MEM_USER))) {
+		    !nullable && !(reg->type & (MEM_PERCPU | MEM_USER))) {
+			const struct ebpfos_borrow *rule;
+
 			reg->resident_path = RESIDENT_ENTRY;
-			if (!resident_rule(env, reg, -1))
+			reg->resident_arg = index;
+			rule = resident_rule(env, reg, -1);
+			/* Only the resident caller can discharge a nullable input.
+			 * A nullable native prototype always takes precedence.
+			 */
+			if (rule && rule->live_arg && (reg->type & PTR_TRUSTED)) {
+				env->prog->aux->ebpfos_resident_target = aux->attach_btf_id;
+				reg->type &= ~PTR_MAYBE_NULL;
+			} else if (!rule || reg->type & PTR_MAYBE_NULL) {
 				reg->resident_path = RESIDENT_NONE;
+				reg->resident_arg = 0;
+			}
 		}
 		return 0;
 	}

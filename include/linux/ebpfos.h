@@ -57,7 +57,9 @@ struct ebpfos_percpu_borrow {
 struct ebpfos_borrow {
 	const char *owner, *target;
 	u32 owner_size, offset;
-	const char *entry_prefix, *cpu_grant;
+	const char *entry_prefix, *cpu_grant, *cpu_alias;
+	/* A built-in caller can guarantee a live argument at a specific slot. */
+	bool (*live_arg)(unsigned long address, u32 index);
 	const struct ebpfos_counted_array *array;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;

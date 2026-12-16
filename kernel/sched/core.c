@@ -8863,6 +8863,23 @@ void __init sched_init_smp(void)
 }
 
 #ifdef CONFIG_EBPFOS
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK)
+/* The class receives the selected task under the runqueue lock. Its CPU
+ * is assigned, but need not be the CPU executing the callback.
+ */
+static bool sched_selected_task(unsigned long address, u32 index)
+{
+	const struct sched_class *class;
+
+	if (!address || index != 1)
+		return false;
+	for_each_class(class)
+		if ((unsigned long)class->set_next_task == address)
+			return true;
+	return false;
+}
+#endif
+
 /* Without proxy execution curr and donor occupy the same slot. */
 static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	{ EBPFOS_FIELD(rq, curr), .target = "task_struct" },
@@ -8871,6 +8888,10 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 #endif
 #ifdef CONFIG_SMP
 	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu" },
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	{ EBPFOS_FIELD(task_struct, thread_info.cpu), .live_arg = sched_selected_task,
+	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu" },
+#endif
 #endif
 };
 #endif
