@@ -26444,7 +26444,7 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 {
 	const struct bpf_prog_aux *aux = env->prog->aux;
 	const struct btf *btf = aux->attach_btf;
-	const struct btf_type *proto, *ptr, *record, *qual;
+	const struct btf_type *fn, *proto, *ptr, *record, *qual;
 	enum bpf_type_flag flags = 0;
 	bool nominal = base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID;
 	u32 id;
@@ -26471,6 +26471,17 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 			index);
 		return -EACCES;
 	}
+	/* A component cannot remove a resident null case. Keep the same
+	 * identity across copies so an actual null check refines them all.
+	 */
+	fn = btf_type_by_id(btf, aux->attach_btf_id);
+	if (is_kfunc_arg_nullable(btf, &btf_params(proto)[index]) ||
+	    btf_find_next_decl_tag(btf, fn, index, "arg:nullable",
+				   btf_named_start_id(btf, false) - 1) > 0) {
+		reg->type |= PTR_MAYBE_NULL;
+		if (!reg->id)
+			reg->id = ++env->id_gen;
+	}
 	record = btf_type_skip_modifiers(btf, ptr->type, &id);
 	if (btf_type_is_struct(record)) {
 		if (nominal && (arg->btf != btf || arg->btf_id != id ||
@@ -26488,8 +26499,6 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 		if (btf_kind(qual) == BTF_KIND_CONST)
 			reg->type |= MEM_RDONLY;
 	if (nominal) {
-		const struct btf_type *fn = btf_type_by_id(btf, aux->attach_btf_id);
-
 		if (btf_type_is_func(fn) && aux->attach_func_name &&
 		    !strcmp(btf_name_by_offset(btf, fn->name_off), aux->attach_func_name) &&
 		    !aux->trusted_kernel && !aux->dst_prog && __btf_type_is_struct(record) &&
