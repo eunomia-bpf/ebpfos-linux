@@ -25857,11 +25857,17 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 	proto = btf_type_by_id(btf, aux->attach_btf_id);
 	if (proto && btf_type_is_func(proto))
 		proto = btf_type_by_id(btf, proto->type);
-	if (!proto || !btf_type_is_func_proto(proto) || index >= btf_type_vlen(proto))
+	if (!proto || !btf_type_is_func_proto(proto))
 		goto unbound;
-	ptr = btf_type_skip_modifiers(btf, btf_params(proto)[index].type, NULL);
-	if (!btf_type_is_ptr(ptr))
-		goto unbound;
+	/* A memory argument needs an actual pointer in the resident slot.
+	 * A read-only view cannot supply missing pointer provenance.
+	 */
+	ptr = index < btf_type_vlen(proto) ?
+		btf_type_skip_modifiers(btf, btf_params(proto)[index].type, NULL) : NULL;
+	if (!ptr || !btf_type_is_ptr(ptr)) {
+		verbose(env, "safe policy: arg#%u requires a resident pointer parameter\n", index);
+		return -EACCES;
+	}
 	record = btf_type_skip_modifiers(btf, ptr->type, &id);
 	if (btf_type_is_struct(record)) {
 		if (nominal && (arg->btf != btf || arg->btf_id != id ||
