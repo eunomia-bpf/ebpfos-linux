@@ -247,6 +247,7 @@ int bpf_native_abi_tail(struct btf *btf, const struct btf_type *function,
  u32 registers = MAX_BPF_NATIVE_REG_ARGS - abi->next_reg;
  u32 overflow;
  if (!count) return 0;
+ if (count == ~0U) return -EINVAL;
  overflow = count > registers ? count - registers : 0;
  abi->tail_types = types + sizeof(prefix) - 1;
  abi->tail_count = count;

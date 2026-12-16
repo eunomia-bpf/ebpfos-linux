@@ -26342,6 +26342,22 @@ static int ebpfos_check_entry_slots(struct bpf_verifier_env *env,
 		verbose(env, "safe policy: incompatible resident entry frame\n");
 		return -EACCES;
 	}
+	/* An ellipsis alone promises no inputs. A typed tail also needs
+	 * the same starting register and stack position as its caller.
+	 */
+	if (entry->tail_count) {
+		const struct btf_type *fn = btf_type_by_id(aux->attach_btf, aux->attach_btf_id);
+
+		if (bpf_native_abi_tail(aux->attach_btf, fn, &resident) ||
+		    entry->nr_args != resident.nr_args ||
+		    entry->next_reg != resident.next_reg ||
+		    entry->tail_stack_start != resident.tail_stack_start ||
+		    entry->tail_count != resident.tail_count ||
+		    strcmp(entry->tail_types, resident.tail_types)) {
+			verbose(env, "safe policy: incompatible resident variadic inputs\n");
+			return -EACCES;
+		}
+	}
 	for (u32 i = 0; i < entry->nr_args; i++) {
 		const struct bpf_native_arg *arg = &entry->args[i];
 		const struct bpf_native_arg *slot = &resident.args[i];
