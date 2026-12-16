@@ -6012,6 +6012,53 @@ static int add_subprog_and_kfunc(struct bpf_verifier_env *env)
 	return 0;
 }
 
+static struct ebpfos_cpu_trace *cpu_traces __ro_after_init;
+
+static const struct ebpfos_cpu_trace *resident_cpu_trace(u32 id)
+{
+	const struct ebpfos_cpu_trace *rule;
+
+	for (rule = cpu_traces; rule; rule = rule->next)
+		if (btf_id_set8_contains(rule->calls, id))
+			return rule;
+	return NULL;
+}
+
+#ifdef CONFIG_EBPFOS
+static int cpu_trace_filter(const struct bpf_prog *prog, u32 id)
+{
+	const struct ebpfos_cpu_trace *rule = resident_cpu_trace(id);
+	const struct bpf_prog_aux *aux = prog->aux;
+
+	if (!rule)
+		return 0;
+	return aux->ebpfos_component && aux->safety_policy == BPF_POLICY_SAFE &&
+	       prog->expected_attach_type == BPF_TRACE_REPLACE && !aux->trusted_kernel &&
+	       !aux->dst_prog && aux->attach_btf == btf_vmlinux &&
+	       aux->attach_btf_id == rule->entry_id ? 0 : -EACCES;
+}
+
+int __init ebpfos_register_cpu_trace(struct ebpfos_cpu_trace *rule)
+{
+	const struct btf_kfunc_id_set set = {
+		.set = rule->calls,
+		.filter = cpu_trace_filter,
+	};
+	int err;
+
+	if (!rule->calls->cnt)
+		return 0;
+	if (!rule->entry_id || rule->calls->cnt != 1 || resident_cpu_trace(rule->calls->pairs[0].id))
+		return -EINVAL;
+	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &set);
+	if (!err) {
+		rule->next = cpu_traces;
+		cpu_traces = rule;
+	}
+	return err;
+}
+#endif
+
 /* Local calls and callbacks share this program's verification. For external
  * calls require a base-kernel contract. A source declaration, a sleepability
  * tag or a matching prototype alone cannot establish the callee's tier.
@@ -20044,6 +20091,49 @@ static int check_ebpfos_warn_once(struct bpf_verifier_env *env)
 }
 #endif
 
+/* Match the positive key test on the registered event. The CPU can be
+ * loaded before the test or copied into the argument after it.
+ */
+static int check_cpu_trace(struct bpf_verifier_env *env, const struct ebpfos_cpu_trace *rule)
+{
+	const struct bpf_insn *p = env->prog->insnsi;
+	const struct bpf_reg_state *cpu = &cur_regs(env)[BPF_REG_1];
+	int pc = env->insn_idx, jump = pc - 1, base, target, i;
+
+	if (!bpf_native_func_entry(env->prog) || env->cur_state->speculative || pc < 4)
+		goto invalid;
+	if (p[jump].code == (BPF_ALU | BPF_MOV | BPF_X) && p[jump].dst_reg == BPF_REG_1)
+		jump--;
+	target = jump + 1 + p[jump].off;
+	if (jump < 3 || p[jump].code != (BPF_JMP32 | BPF_JSLT | BPF_K) ||
+	    p[jump].imm != 1 || target < 0 || target >= env->prog->len ||
+	    (target <= pc && p[target].code != (BPF_JMP | BPF_EXIT)) ||
+	    p[jump - 1].code != (BPF_LDX | BPF_MEM | BPF_W) ||
+	    p[jump - 1].dst_reg != p[jump].dst_reg ||
+	    p[jump - 1].off != offsetof(struct tracepoint, key.key.enabled))
+		goto invalid;
+	base = jump - 3;
+	if (base > 0 && p[base + 1].code == (BPF_LDX | BPF_MEM | BPF_W) &&
+	    p[base + 1].dst_reg != p[jump - 1].src_reg)
+		base--;
+	if (!resident_var_at(env, base, rule->event) || p[base].dst_reg != p[jump - 1].src_reg ||
+	    !resident_original_insns(env, base, pc))
+		goto invalid;
+	for (i = base + 2; i <= pc; i++)
+		if (bpf_is_jmp_point(env, i))
+			goto invalid;
+	if (cpu->type != SCALAR_VALUE || cpu->u32_max_value >= nr_cpu_ids ||
+	    num_possible_cpus() != nr_cpu_ids) {
+		verbose(env, "safe policy: unproven trace CPU\n");
+		return -EACCES;
+	}
+	env->prog->aux->ebpfos_resident_target = rule->entry_id;
+	return mark_chain_precision(env, BPF_REG_1);
+invalid:
+	verbose(env, "safe policy: missing resident trace guard\n");
+	return -EACCES;
+}
+
 static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			    int *insn_idx_p)
 {
@@ -20075,6 +20165,17 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	    (meta.native_call || insn->off || meta.btf != btf_vmlinux))
 		return -EACCES;
 #endif
+	if (meta.btf == btf_vmlinux && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		const struct ebpfos_cpu_trace *rule = resident_cpu_trace(meta.func_id);
+
+		if (rule) {
+			if (meta.native_call || insn->off)
+				return -EACCES;
+			err = check_cpu_trace(env, rule);
+			if (err)
+				return err;
+		}
+	}
 	if (meta.native_call)
 		return check_native_function_call(env, meta.btf, meta.func_proto,
 			btf_type_by_id(meta.btf, meta.func_id), meta.desc);

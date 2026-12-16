@@ -10,6 +10,7 @@
 #define INSTANTIATE_EXPORTED_MIGRATE_DISABLE
 #include <linux/ebpfos_ptview.h>
 #include <linux/ebpfos.h>
+#include <linux/btf_ids.h>
 #include <linux/sched.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer_api.h>
@@ -8863,6 +8864,28 @@ void __init sched_init_smp(void)
 }
 
 #ifdef CONFIG_EBPFOS
+#if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
+BTF_ID_LIST_SINGLE(fair_trace_entry, func, set_next_task_fair)
+BTF_KFUNCS_START_OPTIONAL(idle_wake_trace)
+BTF_ID_FLAGS(func, __do_trace_sched_wake_idle_without_ipi)
+BTF_KFUNCS_END(idle_wake_trace)
+
+static int __init sched_register_cpu_trace(void)
+{
+	static struct ebpfos_cpu_trace wake __ro_after_init = {
+		.calls = &idle_wake_trace,
+		.event = &__tracepoint_sched_wake_idle_without_ipi,
+	};
+
+	static_assert(__same_type(__do_trace_sched_wake_idle_without_ipi, void (int)));
+	if (tracepoint_is_faultable(&__tracepoint_sched_wake_idle_without_ipi))
+		return -EINVAL;
+	wake.entry_id = fair_trace_entry[0];
+	return ebpfos_register_cpu_trace(&wake);
+}
+late_initcall(sched_register_cpu_trace);
+#endif
+
 #if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK)
 /* The class receives the selected task under the runqueue lock. Its CPU
  * is assigned, but need not be the CPU executing the callback.
