@@ -38,7 +38,18 @@
 
 #include <uapi/linux/sched/types.h>
 
+/* The policy and fair translation units both instantiate this wrapper.
+ * Give the policy copy a stable identity for its resident contract.
+ */
+#if defined(CONFIG_EBPFOS) && defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS) && \
+    !defined(CONFIG_FAIR_GROUP_SCHED)
+#define __do_trace_pelt_cfs_tp __do_trace_pelt_cfs_policy_tp
+#endif
 #include "sched.h"
+#ifdef __do_trace_pelt_cfs_tp
+static_assert(__same_type(__do_trace_pelt_cfs_policy_tp, void (struct cfs_rq *)));
+#undef __do_trace_pelt_cfs_tp
+#endif
 #include "smp.h"
 
 #include "autogroup.h"
