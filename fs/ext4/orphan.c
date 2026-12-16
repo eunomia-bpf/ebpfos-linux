@@ -2,6 +2,7 @@
  * Ext4 orphan inode handling
  */
 #include <linux/fs.h>
+#include <linux/ebpfos.h>
 #include <linux/quotaops.h>
 #include <linux/buffer_head.h>
 
@@ -9,6 +10,19 @@
 #include "ext4_jbd2.h"
 
 #define EXT4_MAX_ORPHAN_FILE_BLOCKS 512
+
+#ifdef CONFIG_EBPFOS
+/* ext4_orphan_file_empty runs after successful initialization and before
+ * release. A positive count pins exactly that many block descriptors.
+ */
+const struct ebpfos_counted_array ext4_orphan_blocks = {
+	.count_off = offsetof(struct ext4_sb_info, s_orphan_info.of_blocks),
+	.array_off = offsetof(struct ext4_sb_info, s_orphan_info.of_binfo),
+	.limit = EXT4_MAX_ORPHAN_FILE_BLOCKS,
+	.stride = sizeof(struct ext4_orphan_block),
+	.word_off = offsetof(struct ext4_orphan_block, ob_free_entries),
+};
+#endif
 
 static int ext4_orphan_file_add(handle_t *handle, struct inode *inode)
 {

@@ -29,6 +29,13 @@ struct ebpfos_component_call_frame {
 #define EBPFOS_COMPONENT_CALL_CONTEXT_SIZE \
 	((u32)sizeof(struct ebpfos_component_call_frame))
 
+/* Installed by the subsystem that owns the allocation and its lifetime. */
+struct ebpfos_counted_array {
+	u32 count_off, array_off, limit, stride, word_off;
+};
+
+extern const struct ebpfos_counted_array ext4_orphan_blocks;
+
 #ifdef CONFIG_EBPFOS
 bool ebpfos_native_kfunc(u32 id);
 #else
