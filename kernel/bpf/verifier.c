@@ -9370,13 +9370,14 @@ static void resident_cpu_index(struct bpf_verifier_env *env, const struct bpf_re
 			       int off, int size, struct bpf_reg_state *dst)
 {
 	const struct ebpfos_borrow *rule;
+	u8 code = env->prog->insnsi[env->insn_idx].code;
 
 	if (off < 0 || src->resident_path != RESIDENT_ENTRY || size != sizeof(u32) ||
 	    (src->type & ~MEM_RDONLY) != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
-	    env->prog->insnsi[env->insn_idx].code != (BPF_LDX | BPF_MEM | BPF_W))
+	    (code != (BPF_LDX | BPF_MEM | BPF_W) && code != (BPF_LDX | BPF_MEMSX | BPF_W)))
 		return;
 	rule = resident_rule(env, src, off);
-	if (!rule || !rule->cpu_grant ||
+	if (!rule || !rule->cpu_grant || !btf_int_word_field(src->btf, src->btf_id, off, size) ||
 	    (ebpfos_safe_writes && parse_option_str(ebpfos_safe_writes, rule->cpu_grant)))
 		return;
 	env->prog->aux->ebpfos_resident_target = env->prog->aux->attach_btf_id;
