@@ -9369,6 +9369,42 @@ static u8 resident_entry_path(const struct bpf_prog_aux *aux, u32 index,
 	return RESIDENT_NONE;
 }
 
+/* sched_init assigns cpu_rq(i)->cpu = i for each possible CPU. The
+ * assignment is permanent. Refuse to depend on it under a write grant.
+ * Only the locked native argument carries this instance invariant.
+ */
+static void resident_cpu_index(struct bpf_verifier_env *env, const struct bpf_reg_state *src,
+			       int off, int size, struct bpf_reg_state *dst)
+{
+	const struct btf_type *rq, *type;
+	const struct btf_member *m;
+	u32 i;
+
+	if (src->resident_path != LOCKED_RQ || src->btf != btf_vmlinux ||
+	    src->type != (PTR_TO_BTF_ID | PTR_TRUSTED) || cur_func(env)->subprogno ||
+	    !tnum_is_const(src->var_off) || src->var_off.value || size != sizeof(int) ||
+	    BPF_CLASS(env->prog->insnsi[env->insn_idx].code) != BPF_LDX ||
+	    (ebpfos_safe_writes && parse_option_str(ebpfos_safe_writes, "rq.cpu")))
+		return;
+
+	rq = btf_type_by_id(btf_vmlinux, src->btf_id);
+	for_each_member(i, rq, m) {
+		if (__btf_member_bit_offset(rq, m) != (u64)off * BITS_PER_BYTE ||
+		    __btf_member_bitfield_size(rq, m) ||
+		    strcmp(btf_name_by_offset(btf_vmlinux, m->name_off), "cpu"))
+			continue;
+		type = btf_type_by_id(btf_vmlinux, m->type);
+		if (!btf_type_is_int(type) || type->size != size || btf_int_offset(type) ||
+		    btf_int_bits(type) != size * BITS_PER_BYTE)
+			return;
+		env->prog->aux->ebpfos_resident_target = env->prog->aux->attach_btf_id;
+		dst->umax_value = nr_cpu_ids - 1;
+		dst->var_off = tnum_range(0, dst->umax_value);
+		reg_bounds_sync(dst);
+		return;
+	}
+}
+
 /* Consume one exact pointer load after the resident layout walk. Preserve
  * probe and lifetime restrictions. A non-null borrow is never a grant to
  * write, call through the pointer, or publish at another target.
@@ -9851,6 +9887,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		if (regs[value_regno].type == SCALAR_VALUE) {
 			check_btf_field_ranges(env, &source, access_off, size,
 					       &regs[value_regno], stored_max);
+			if (!array_access && !outside_field_view)
+				resident_cpu_index(env, &source, off, size, &regs[value_regno]);
 			/* A full-word read of kernel memory is an address the
 			 * kernel supplies; a compiled definition may dereference
 			 * it, as the native function did.
