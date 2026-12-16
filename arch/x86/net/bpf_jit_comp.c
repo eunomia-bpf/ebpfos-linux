@@ -1646,6 +1646,17 @@ static void emit_st_r12(u8 **pprog, u32 size, u32 dst_reg, int off, int imm)
 
 static void emit_store_stack_imm64(u8 **pprog, int reg, int stack_off, u64 imm64)
 {
+	/* A memory destination accepts a sign-extended 32-bit immediate. */
+	if (is_simm32(imm64)) {
+		u8 *prog = *pprog;
+
+		EMIT2(0x48, 0xC7);
+		emit_insn_suffix(&prog, BPF_REG_FP, BPF_REG_0, stack_off);
+		EMIT(imm64, 4);
+		*pprog = prog;
+		return;
+	}
+
 	/*
 	 * mov reg, imm64
 	 * mov QWORD PTR [rbp + stack_off], reg
@@ -3828,7 +3839,7 @@ static void restore_trampoline_ret(u8 **prog, const struct btf_func_model *m)
 
 static int invoke_bpf_prog(const struct btf_func_model *m, u8 **pprog,
 			   struct bpf_tramp_link *l, int stack_size,
-			   int run_ctx_off, bool save_ret,
+			   int run_ctx_off, int start_off, bool save_ret,
 			   void *image, void *rw_image)
 {
 	u8 *prog = *pprog;
@@ -3842,17 +3853,7 @@ static int invoke_bpf_prog(const struct btf_func_model *m, u8 **pprog,
 	bool check_return = p->expected_attach_type != BPF_TRACE_REPLACE &&
 			    bpf_prog_check_recur(p);
 
-	/* mov rdi, cookie */
-	emit_mov_imm64(&prog, BPF_REG_1, (long) cookie >> 32, (u32) (long) cookie);
-
-	/* Prepare struct bpf_tramp_run_ctx.
-	 *
-	 * bpf_tramp_run_ctx is already preserved by
-	 * arch_prepare_bpf_trampoline().
-	 *
-	 * mov QWORD PTR [rbp - run_ctx_off + ctx_cookie_off], rdi
-	 */
-	emit_stx(&prog, BPF_DW, BPF_REG_FP, BPF_REG_1, -run_ctx_off + ctx_cookie_off);
+	emit_store_stack_imm64(&prog, BPF_REG_1, -run_ctx_off + ctx_cookie_off, cookie);
 
 	/* arg1: mov rdi, progs[i] */
 	emit_mov_imm64(&prog, BPF_REG_1, (long) p >> 32, (u32) (long) p);
@@ -3864,8 +3865,11 @@ static int invoke_bpf_prog(const struct btf_func_model *m, u8 **pprog,
 
 	if (emit_rsb_call(&prog, bpf_trampoline_enter(p), image + (prog - (u8 *)rw_image)))
 		return -EINVAL;
-	/* remember prog start time returned by __bpf_prog_enter */
-	emit_mov_reg(&prog, true, BPF_REG_6, BPF_REG_0);
+	/* Preserve the enter result even on the recursive skip path. */
+	if (start_off)
+		emit_stx(&prog, BPF_DW, BPF_REG_FP, BPF_REG_0, -start_off);
+	else
+		emit_mov_reg(&prog, true, BPF_REG_6, BPF_REG_0);
 
 	/* if (__bpf_prog_enter*(prog) == 0)
 	 *	goto skip_exec_of_prog;
@@ -3910,8 +3914,11 @@ static int invoke_bpf_prog(const struct btf_func_model *m, u8 **pprog,
 
 	/* arg1: mov rdi, progs[i] */
 	emit_mov_imm64(&prog, BPF_REG_1, (long) p >> 32, (u32) (long) p);
-	/* arg2: mov rsi, rbx <- start time in nsec */
-	emit_mov_reg(&prog, true, BPF_REG_2, BPF_REG_6);
+	/* arg2: start time in nsec */
+	if (start_off)
+		emit_ldx(&prog, BPF_DW, BPF_REG_2, BPF_REG_FP, -start_off);
+	else
+		emit_mov_reg(&prog, true, BPF_REG_2, BPF_REG_6);
 	/* arg3: lea rdx, [rbp - run_ctx_off] */
 	if (!is_imm8(-run_ctx_off))
 		EMIT3_off32(0x48, 0x8D, 0x95, -run_ctx_off);
@@ -3952,7 +3959,7 @@ static int emit_cond_near_jump(u8 **pprog, void *func, void *ip, u8 jmp_cond)
 
 static int invoke_bpf(const struct btf_func_model *m, u8 **pprog,
 		      struct bpf_tramp_links *tl, int stack_size,
-		      int run_ctx_off, int func_meta_off, bool save_ret,
+		      int run_ctx_off, int start_off, int func_meta_off, bool save_ret,
 		      void *image, void *rw_image, u64 func_meta,
 		      int cookie_off, struct bpf_tramp_link **replacement)
 {
@@ -3973,7 +3980,7 @@ static int invoke_bpf(const struct btf_func_model *m, u8 **pprog,
 			cur_cookie--;
 		}
 		if (invoke_bpf_prog(m, &prog, tl->links[i], stack_size,
-				    run_ctx_off, save_ret, image, rw_image))
+				    run_ctx_off, start_off, save_ret, image, rw_image))
 			return -EINVAL;
 	}
 	*pprog = prog;
@@ -3993,7 +4000,7 @@ static int invoke_bpf_mod_ret(const struct btf_func_model *m, u8 **pprog,
 	 */
 	clear_trampoline_ret(&prog, m);
 	for (i = 0; i < tl->nr_links; i++) {
-		if (invoke_bpf_prog(m, &prog, tl->links[i], stack_size, run_ctx_off, true,
+		if (invoke_bpf_prog(m, &prog, tl->links[i], stack_size, run_ctx_off, 0, true,
 				    image, rw_image))
 			return -EINVAL;
 
@@ -4028,20 +4035,18 @@ static int invoke_bpf_mod_ret(const struct btf_func_model *m, u8 **pprog,
  *
  * push rbp
  * mov rbp, rsp
- * sub rsp, 16                     // space for skb and dev
- * push rbx                        // temp regs to pass start time
+ * sub rsp, stack_size             // arguments, metadata, timestamp and run context
  * mov qword ptr [rbp - 16], rdi   // save skb pointer to stack
  * mov qword ptr [rbp - 8], rsi    // save dev pointer to stack
  * call __bpf_prog_enter           // rcu_read_lock and preempt_disable
- * mov rbx, rax                    // remember start time in bpf stats are enabled
+ * mov [rbp - start_off], rax      // remember start time
  * lea rdi, [rbp - 16]             // R1==ctx of bpf prog
  * call addr_of_jited_FENTRY_prog
  * movabsq rdi, 64bit_addr_of_struct_bpf_prog  // unused if bpf stats are off
- * mov rsi, rbx                    // prog start time
+ * mov rsi, [rbp - start_off]      // prog start time
  * call __bpf_prog_exit            // rcu_read_unlock, preempt_enable and stats math
  * mov rdi, qword ptr [rbp - 16]   // restore skb pointer from stack
  * mov rsi, qword ptr [rbp - 8]    // restore dev pointer from stack
- * pop rbx
  * leave
  * ret
  *
@@ -4094,7 +4099,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 	struct bpf_tramp_links *fmod_ret = &tlinks[BPF_TRAMP_MODIFY_RETURN];
 	struct bpf_tramp_link *replacement = NULL;
 	void *orig_call = func_addr;
-	int cookie_off, cookie_cnt;
+	int cookie_off, cookie_cnt, start_off;
 	u8 **branches = NULL;
 	u64 func_meta;
 	u8 *prog;
@@ -4136,7 +4141,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 	 *
 	 * RBP - ip_off    [ traced function ]  BPF_TRAMP_F_IP_ARG flag
 	 *
-	 * RBP - rbx_off   [ rbx value       ]  always
+	 * RBP - rbx_off   [ saved rbx or single callback start time ]
 	 *
 	 * RBP - run_ctx_off [ bpf_tramp_run_ctx ]
 	 *
@@ -4173,6 +4178,11 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 
 	stack_size += 8;
 	rbx_off = stack_size;
+	/* For one callback the existing spill slot can hold the timestamp
+	 * directly. Keep rbx for chains and for the original-stack call.
+	 */
+	start_off = fentry->nr_links == 1 && !fexit->nr_links && !fmod_ret->nr_links &&
+		    !(flags & BPF_TRAMP_F_ORIG_STACK) ? rbx_off : 0;
 
 	stack_size += (sizeof(struct bpf_tramp_run_ctx) + 7) & ~0x7;
 	run_ctx_off = stack_size;
@@ -4235,8 +4245,8 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 	}
 	if (flags & BPF_TRAMP_F_TAIL_CALL_CTX)
 		EMIT1(0x50);		/* push rax */
-	/* mov QWORD PTR [rbp - rbx_off], rbx */
-	emit_stx(&prog, BPF_DW, BPF_REG_FP, BPF_REG_6, -rbx_off);
+	if (!start_off)
+		emit_stx(&prog, BPF_DW, BPF_REG_FP, BPF_REG_6, -rbx_off);
 
 	func_meta = nr_regs;
 	/* Store number of argument registers of the traced function */
@@ -4268,7 +4278,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 	}
 
 	if (fentry->nr_links) {
-		if (invoke_bpf(m, &prog, fentry, regs_off, run_ctx_off, func_meta_off,
+		if (invoke_bpf(m, &prog, fentry, regs_off, run_ctx_off, start_off, func_meta_off,
 			       (flags & BPF_TRAMP_F_RET_FENTRY_RET) && !(flags & BPF_TRAMP_F_NATIVE_REPLACE),
 			       image, rw_image, func_meta, cookie_off,
 			       flags & BPF_TRAMP_F_NATIVE_REPLACE ? &replacement : NULL))
@@ -4289,7 +4299,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 	}
 
 	if (flags & BPF_TRAMP_F_NATIVE_REPLACE) {
-		if (invoke_bpf_prog(m, &prog, replacement, regs_off, run_ctx_off,
+		if (invoke_bpf_prog(m, &prog, replacement, regs_off, run_ctx_off, start_off,
 				    true, image, rw_image)) {
 			ret = -EINVAL;
 			goto cleanup;
@@ -4347,7 +4357,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 		emit_store_stack_imm64(&prog, BPF_REG_0, -func_meta_off, func_meta);
 
 	if (fexit->nr_links) {
-		if (invoke_bpf(m, &prog, fexit, regs_off, run_ctx_off, func_meta_off,
+		if (invoke_bpf(m, &prog, fexit, regs_off, run_ctx_off, 0, func_meta_off,
 			       false, image, rw_image, func_meta, cookie_off, NULL)) {
 			ret = -EINVAL;
 			goto cleanup;
@@ -4380,7 +4390,8 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 	if (save_ret)
 		restore_trampoline_ret(&prog, m);
 
-	emit_ldx(&prog, BPF_DW, BPF_REG_6, BPF_REG_FP, -rbx_off);
+	if (!start_off)
+		emit_ldx(&prog, BPF_DW, BPF_REG_6, BPF_REG_FP, -rbx_off);
 
 	EMIT1(0xC9); /* leave */
 	if (im)
