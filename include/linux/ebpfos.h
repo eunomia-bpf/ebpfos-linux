@@ -58,6 +58,7 @@ struct ebpfos_trace_contract {
 	u32 entry_id;
 	u32 flag_mask; /* nonzero for (borrow, cpu, flag) */
 	const u32 *owner_id; /* single embedded member of an entry argument */
+	const void __percpu *cpu_member; /* exact member on the owner's CPU */
 	u32 member_off;
 	u8 owner_arg;
 	struct ebpfos_trace_contract *next;

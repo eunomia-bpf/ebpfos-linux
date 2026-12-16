@@ -6049,7 +6049,8 @@ int __init ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule)
 	if (!rule->calls->cnt)
 		return 0;
 	if (!rule->entry_id || rule->calls->cnt != 1 || resident_trace(rule->calls->pairs[0].id) ||
-	    (rule->owner_id && (!*rule->owner_id || rule->flag_mask)))
+	    (rule->owner_id && (!*rule->owner_id || rule->flag_mask || rule->cpu_member)) ||
+	    (rule->cpu_member && rule->flag_mask))
 		return -EINVAL;
 	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &set);
 	if (!err) {
@@ -9508,14 +9509,12 @@ static bool resident_original_insns(struct bpf_verifier_env *env, int first, int
 /* Direct local calls copy the checked entry registers. Do not infer
  * the same lifetime from a subprogram prototype or callback frame.
  */
-static bool resident_entry_owner(struct bpf_verifier_env *env,
-				 const struct bpf_reg_state *src, u8 arg)
+static bool resident_private_chain(struct bpf_verifier_env *env)
 {
 	const struct bpf_verifier_state *state = env->cur_state;
 	int i;
 
-	if (src->resident_path != RESIDENT_ENTRY || src->resident_arg != arg ||
-	    src->type != (PTR_TO_BTF_ID | PTR_TRUSTED) || state->frame[0]->subprogno ||
+	if (state->frame[0]->subprogno ||
 	    !resident_original_insns(env, env->insn_idx, env->insn_idx))
 		return false;
 	for (i = state->curframe; i; i--) {
@@ -9528,6 +9527,13 @@ static bool resident_entry_owner(struct bpf_verifier_env *env,
 			return false;
 	}
 	return true;
+}
+
+static bool resident_entry_owner(struct bpf_verifier_env *env,
+				 const struct bpf_reg_state *src, u8 arg)
+{
+	return src->resident_path == RESIDENT_ENTRY && src->resident_arg == arg &&
+	       src->type == (PTR_TO_BTF_ID | PTR_TRUSTED) && resident_private_chain(env);
 }
 
 static bool resident_trace_owner(struct bpf_verifier_env *env,
@@ -9612,7 +9618,8 @@ static int resident_owner_arg(struct bpf_verifier_env *env)
 	const struct ebpfos_borrow *rule;
 	int copy = -1;
 
-	if (!ebpfos_safe_writes || pc < 3 || env->cur_state->speculative || bpf_is_jmp_point(env, pc))
+	/* Identifying a locked instance is independent of write permission. */
+	if (pc < 3 || env->cur_state->speculative || bpf_is_jmp_point(env, pc))
 		return -1;
 	if (p[i].code == (BPF_ALU64 | BPF_MOV | BPF_X)) {
 		copy = p[i].dst_reg;
@@ -20163,7 +20170,7 @@ static int check_resident_trace(struct bpf_verifier_env *env,
 		    p[jump - 2].dst_reg != BPF_REG_1)
 			goto invalid;
 		jump -= 3;
-	} else if (rule->owner_id) {
+	} else if (rule->owner_id || rule->cpu_member) {
 		if (p[jump].code != (BPF_ALU64 | BPF_MOV | BPF_X) || p[jump].dst_reg != BPF_REG_1)
 			goto invalid;
 		jump--;
@@ -20188,6 +20195,20 @@ static int check_resident_trace(struct bpf_verifier_env *env,
 	for (i = base + 2; i <= pc; i++)
 		if (bpf_is_jmp_point(env, i))
 			goto invalid;
+	if (rule->cpu_member) {
+		const struct bpf_reg_state *arg = &regs[BPF_REG_1];
+		unsigned long off = (unsigned long)rule->cpu_member - (unsigned long)__per_cpu_start;
+
+		if (arg->type != PTR_TO_BTF_ID || arg->btf != btf_vmlinux ||
+		    arg->resident_path != RESIDENT_OWNER_CPU || arg->resident_arg != rule->owner_arg ||
+		    !tnum_is_const(arg->var_off) || arg->var_off.value != off ||
+		    !resident_private_chain(env)) {
+			verbose(env, "safe policy: unproven per-CPU trace member\n");
+			return -EACCES;
+		}
+		env->prog->aux->ebpfos_resident_target = rule->entry_id;
+		return 0;
+	}
 	if (rule->owner_id) {
 		const struct bpf_reg_state *arg = &regs[BPF_REG_1];
 
@@ -20235,6 +20256,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			    int *insn_idx_p)
 {
 	bool sleepable, rcu_lock, rcu_unlock, preempt_disable, preempt_enable;
+	bool cpu_member = false;
 	u32 i, nargs, ptr_type_id, release_ref_obj_id;
 	struct bpf_reg_state *regs = cur_regs(env);
 	const char *func_name, *ptr_type_name;
@@ -20271,6 +20293,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			err = check_resident_trace(env, rule);
 			if (err)
 				return err;
+			cpu_member = !!rule->cpu_member;
 		}
 	}
 	if (meta.native_call)
@@ -20336,8 +20359,15 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (!in_sleepable_context(env))
 		insn_aux->non_sleepable = true;
 
-	/* Check the arguments */
+	/* Only the exact member proved live above may be passed to this
+	 * observer. Keep the normal type and offset checks and leave aliases
+	 * and the original per-CPU register permissions untouched.
+	 */
+	if (cpu_member)
+		regs[BPF_REG_1].type |= PTR_TRUSTED;
 	err = check_kfunc_args(env, &meta, insn_idx, &native_result, &native_result_size);
+	if (cpu_member)
+		regs[BPF_REG_1].type &= ~PTR_TRUSTED;
 	if (err < 0)
 		return err;
 

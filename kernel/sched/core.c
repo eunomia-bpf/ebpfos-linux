@@ -8877,6 +8877,11 @@ BTF_ID_LIST_SINGLE(entity_owner, struct, task_struct)
 BTF_KFUNCS_START_OPTIONAL(entity_trace)
 BTF_ID_FLAGS(func, __do_trace_pelt_se_tp)
 BTF_KFUNCS_END(entity_trace)
+#ifndef CONFIG_FAIR_GROUP_SCHED
+BTF_KFUNCS_START_OPTIONAL(cfs_trace)
+BTF_ID_FLAGS(func, __do_trace_pelt_cfs_policy_tp)
+BTF_KFUNCS_END(cfs_trace)
+#endif
 
 static struct ebpfos_trace_contract resched_event __ro_after_init = {
 	.calls = &resched_trace,
@@ -8897,6 +8902,14 @@ static int __init sched_register_trace_contract(void)
 		.owner_arg = 1,
 		.member_off = offsetof(struct task_struct, se),
 	};
+#ifndef CONFIG_FAIR_GROUP_SCHED
+	static struct ebpfos_trace_contract queue __ro_after_init = {
+		.calls = &cfs_trace,
+		.event = &__tracepoint_pelt_cfs_tp,
+		.owner_arg = 1,
+		.cpu_member = &runqueues.cfs,
+	};
+#endif
 	int err;
 
 	static_assert(__same_type(__do_trace_sched_wake_idle_without_ipi, void (int)));
@@ -8910,7 +8923,15 @@ static int __init sched_register_trace_contract(void)
 	err = ebpfos_register_trace_contract(&wake);
 	if (!err)
 		err = ebpfos_register_trace_contract(&resched_event);
-	return err ?: ebpfos_register_trace_contract(&entity);
+	if (!err)
+		err = ebpfos_register_trace_contract(&entity);
+#ifndef CONFIG_FAIR_GROUP_SCHED
+	if (!err && !tracepoint_is_faultable(queue.event)) {
+		queue.entry_id = fair_trace_entry[0];
+		err = ebpfos_register_trace_contract(&queue);
+	}
+#endif
+	return err;
 }
 late_initcall(sched_register_trace_contract);
 #endif
