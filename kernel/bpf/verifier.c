@@ -26031,7 +26031,10 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 					location->type_id, NULL), &sign);
 
 				coerce_reg_to_size(reg, 4);
-				if (bits < 32) {
+				/* A checked maximum bounds the promoted word. Replacing it
+				 * with the source type's range can lose that proof.
+				 */
+				if (bits < 32 && !(bounded && aux->safety_policy == BPF_POLICY_SAFE)) {
 					if (sign) {
 						reg->s32_min_value = -(1 << (bits - 1));
 						reg->s32_max_value = (1 << (bits - 1)) - 1;
