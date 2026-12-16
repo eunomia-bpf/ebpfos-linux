@@ -13986,6 +13986,14 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	if (!type_may_be_null(arg->arg_type) &&
 	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
 		return -EACCES;
+	/* Global BTF matching compares the underlying types after removing
+	 * address spaces. Prove the qualifiers before using that summary.
+	 * A literal NULL has no address space.
+	 */
+	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
+	    !bpf_register_is_null(reg) &&
+	    ((arg->arg_type ^ reg->type) & (MEM_USER | MEM_PERCPU)))
+		return -EACCES;
 	/* The type check below compares enclosing objects at offset zero.
 	 * Prove the original displacement before normalizing the copy.
 	 */
