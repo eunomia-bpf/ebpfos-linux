@@ -571,6 +571,37 @@ static void emit_prologue(u8 **pprog, u8 *ip, u32 stack_depth, bool ebpf_from_cb
 	*pprog = prog;
 }
 
+#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_SMP)
+/* Match bpf_per_cpu_ptr() including the u32 argument conversion and the
+ * NULL result for an out-of-range CPU. Only RAX is clobbered.
+ */
+static bool emit_per_cpu_ptr(u8 **pprog)
+{
+	u8 *prog = *pprog, *skip;
+
+	if (!is_simm32((long)__per_cpu_offset))
+		return false;
+#ifndef nr_cpu_ids
+	if (!is_simm32((long)&nr_cpu_ids))
+		return false;
+#endif
+	EMIT2(0x31, 0xc0); /* xor eax, eax */
+#ifdef nr_cpu_ids
+	EMIT2_off32(0x81, 0xfe, nr_cpu_ids); /* cmp esi, limit */
+#else
+	EMIT3_off32(0x3b, 0x34, 0x25, (long)&nr_cpu_ids); /* cmp esi, [nr_cpu_ids] */
+#endif
+	EMIT2(X86_JAE, 0);
+	skip = prog;
+	EMIT2(0x89, 0xf0); /* mov eax, esi */
+	EMIT4_off32(0x48, 0x8b, 0x04, 0xc5, (long)__per_cpu_offset); /* mov rax, [rax*8 + offsets] */
+	EMIT3(0x48, 0x01, 0xf8); /* add rax, rdi */
+	skip[-1] = prog - skip;
+	*pprog = prog;
+	return true;
+}
+#endif
+
 static int emit_patch(u8 **pprog, void *func, void *ip, u8 opcode)
 {
 	u8 *prog = *pprog;
@@ -3028,6 +3059,12 @@ populate_extable:
 				 * cleanup or register changes are not yet modeled.
 				 */
 			}
+#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_SMP)
+			/* Leave relocations and exception recovery on the normal call path. */
+			if (!ctx->aot && !fault_call && !src_reg &&
+			    func == (u8 *)bpf_per_cpu_ptr_proto.func && emit_per_cpu_ptr(&prog))
+				break;
+#endif
 			if (src_reg == BPF_PSEUDO_CALL && tail_call_reachable) {
 				LOAD_TAIL_CALL_CNT_PTR(stack_depth);
 				ip += 7;
