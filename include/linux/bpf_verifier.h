@@ -86,6 +86,7 @@ struct bpf_reg_state {
 		struct { /* for PTR_TO_MEM | PTR_TO_MEM_OR_NULL */
 			u32 mem_size;
 			u32 dynptr_id; /* for dynptr slices */
+			u32 mem_btf_id; /* resident pointee of a safe entry window */
 		};
 
 		/* For dynptr stack slots */

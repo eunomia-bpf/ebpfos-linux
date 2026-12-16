@@ -7536,6 +7536,29 @@ static int check_mem_region_access(struct bpf_verifier_env *env, u32 regno,
 	return 0;
 }
 
+/* A safe entry may describe a resident argument as bytes. Check the
+ * whole possible write span, including writes delegated to another call.
+ */
+static int check_mem_window(struct bpf_verifier_env *env, u32 regno, int off,
+			    int size, enum bpf_access_type access, bool zero_allowed)
+{
+	struct bpf_reg_state *reg = &cur_regs(env)[regno];
+	u32 begin, end;
+	int err;
+
+	err = check_mem_region_access(env, regno, off, size, reg->mem_size, zero_allowed);
+	if (err || access != BPF_WRITE || !size || !reg->mem_btf_id)
+		return err;
+	begin = reg->smin_value + off;
+	end = reg->umax_value + off + size;
+	if (!btf_writable_scalar_region(btf_vmlinux, reg->mem_btf_id, begin, end - begin)) {
+		verbose(env, "safe policy: R%u write outside mutable scalar storage off=%u end=%u\n",
+			regno, begin, end);
+		return -EACCES;
+	}
+	return 0;
+}
+
 static int __check_ptr_off_reg(struct bpf_verifier_env *env,
 			       const struct bpf_reg_state *reg, int regno,
 			       bool fixed_off_ok)
@@ -10568,8 +10591,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			}
 			return 0;
 		}
-		err = check_mem_region_access(env, regno, off, size,
-					      reg->mem_size, false);
+		err = check_mem_window(env, regno, off, size, t, false);
 		if (!err && value_regno >= 0 && (t == BPF_READ || rdonly_mem)) {
 			bool displacement = resident_cpu_displacement(env, reg, off, size);
 
@@ -11208,9 +11230,8 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
 				return -EACCES;
 			}
 		}
-		return check_mem_region_access(env, regno, 0,
-					       access_size, reg->mem_size,
-					       zero_size_allowed);
+		return check_mem_window(env, regno, 0, access_size, access_type,
+					zero_size_allowed);
 	case PTR_TO_BUF:
 		if (type_is_rdonly_mem(reg->type)) {
 			if (access_type == BPF_WRITE) {
@@ -26666,7 +26687,12 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int m
 		}
 		return 0;
 	}
-	if (!btf_type_is_struct(record) || (reg->type & MEM_RDONLY))
+	if (!reg->mem_size)
+		reg->type |= MEM_RDONLY;
+	if (reg->type & MEM_RDONLY)
+		return 0;
+	reg->mem_btf_id = id;
+	if (!btf_type_is_struct(record))
 		return 0;
 
 	if (!*records) {
