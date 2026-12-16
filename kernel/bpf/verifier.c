@@ -9392,7 +9392,9 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		if (!member->name_off || __btf_member_bitfield_size(type, member) ||
 		    __btf_member_bit_offset(type, member) != (u64)off * BITS_PER_BYTE)
 			continue;
-		/* vmlinux BTF has no resolved_ids cache. Walk typedefs directly. */
+		/* Check writability before stripping resident qualifiers. */
+		if (!btf_plain_scalar_global(btf_vmlinux, member->type))
+			return false;
 		leaf = btf_type_skip_modifiers(btf_vmlinux, member->type, NULL);
 		if (!leaf || !btf_type_is_int(leaf) || leaf->size != size ||
 		    btf_int_offset(leaf) || btf_int_bits(leaf) != size * BITS_PER_BYTE)
