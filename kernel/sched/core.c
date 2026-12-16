@@ -10,6 +10,7 @@
 #define INSTANTIATE_EXPORTED_MIGRATE_DISABLE
 #include <linux/ebpfos_ptview.h>
 #include <linux/ebpfos.h>
+#include <linux/btf.h>
 #include <linux/btf_ids.h>
 #include <linux/sched.h>
 #include <linux/highmem.h>
@@ -8869,6 +8870,15 @@ BTF_ID_LIST_SINGLE(fair_trace_entry, func, set_next_task_fair)
 BTF_KFUNCS_START_OPTIONAL(idle_wake_trace)
 BTF_ID_FLAGS(func, __do_trace_sched_wake_idle_without_ipi)
 BTF_KFUNCS_END(idle_wake_trace)
+BTF_KFUNCS_START_OPTIONAL(resched_trace)
+BTF_ID_FLAGS(func, __do_trace_sched_set_need_resched_tp, KF_RCU)
+BTF_KFUNCS_END(resched_trace)
+
+static struct ebpfos_cpu_trace resched_event __ro_after_init = {
+	.calls = &resched_trace,
+	.event = &__tracepoint_sched_set_need_resched_tp,
+	.flag_mask = BIT(TIF_NEED_RESCHED) | BIT(TIF_NEED_RESCHED_LAZY),
+};
 
 static int __init sched_register_cpu_trace(void)
 {
@@ -8876,12 +8886,16 @@ static int __init sched_register_cpu_trace(void)
 		.calls = &idle_wake_trace,
 		.event = &__tracepoint_sched_wake_idle_without_ipi,
 	};
+	int err;
 
 	static_assert(__same_type(__do_trace_sched_wake_idle_without_ipi, void (int)));
-	if (tracepoint_is_faultable(&__tracepoint_sched_wake_idle_without_ipi))
+	static_assert(__same_type(__do_trace_sched_set_need_resched_tp,
+				  void (struct task_struct *, int, int)));
+	if (tracepoint_is_faultable(wake.event) || tracepoint_is_faultable(resched_event.event))
 		return -EINVAL;
-	wake.entry_id = fair_trace_entry[0];
-	return ebpfos_register_cpu_trace(&wake);
+	wake.entry_id = resched_event.entry_id = fair_trace_entry[0];
+	err = ebpfos_register_cpu_trace(&wake);
+	return err ?: ebpfos_register_cpu_trace(&resched_event);
 }
 late_initcall(sched_register_cpu_trace);
 #endif
@@ -8916,7 +8930,11 @@ static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 
 /* Without proxy execution curr and donor occupy the same slot. */
 static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
-	{ EBPFOS_FIELD(rq, curr), .target = "task_struct" },
+	{ EBPFOS_FIELD(rq, curr), .target = "task_struct",
+#if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
+	  .trace = &resched_event,
+#endif
+	},
 #ifdef CONFIG_SCHED_PROXY_EXEC
 	{ EBPFOS_FIELD(rq, donor), .target = "task_struct" },
 #endif

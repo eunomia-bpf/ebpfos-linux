@@ -9777,6 +9777,14 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	dst->type = PTR_TO_BTF_ID | PTR_UNTRUSTED | MEM_RDONLY | (flags & MEM_RCU);
 	dst->btf = btf_vmlinux;
 	dst->btf_id = id;
+	/* Only a direct load from the locked first entry argument can
+	 * supply this wrapper. The pointer stays read-only and untrusted.
+	 */
+	if (rule->trace && rule->trace->entry_id == env->prog->aux->attach_btf_id &&
+	    rule->trace->calls->cnt == 1 && src->resident_path == RESIDENT_ENTRY &&
+	    !src->resident_arg && src->type == (PTR_TO_BTF_ID | PTR_TRUSTED) &&
+	    resident_original_insns(env, env->insn_idx, env->insn_idx))
+		dst->resident_trace_id = rule->trace->calls->pairs[0].id;
 	if (rule->array)
 		dst->resident_path = RESIDENT_CURSOR;
 	else
@@ -20097,13 +20105,25 @@ static int check_ebpfos_warn_once(struct bpf_verifier_env *env)
 static int check_cpu_trace(struct bpf_verifier_env *env, const struct ebpfos_cpu_trace *rule)
 {
 	const struct bpf_insn *p = env->prog->insnsi;
-	const struct bpf_reg_state *cpu = &cur_regs(env)[BPF_REG_1];
-	int pc = env->insn_idx, jump = pc - 1, base, target, i;
+	const struct bpf_reg_state *regs = cur_regs(env);
+	int cpu_reg = rule->flag_mask ? BPF_REG_2 : BPF_REG_1;
+	const struct bpf_reg_state *cpu = &regs[cpu_reg];
+	int pc = env->insn_idx, jump = pc - 1, base, target, i, err;
 
 	if (!bpf_native_func_entry(env->prog) || env->cur_state->speculative || pc < 4)
 		goto invalid;
-	if (p[jump].code == (BPF_ALU | BPF_MOV | BPF_X) && p[jump].dst_reg == BPF_REG_1)
+	if (rule->flag_mask) {
+		if ((p[jump].code != (BPF_ALU | BPF_MOV | BPF_X) &&
+		     p[jump].code != (BPF_ALU | BPF_MOV | BPF_K)) || p[jump].dst_reg != BPF_REG_3 ||
+		    p[jump - 1].code != (BPF_ALU | BPF_MOV | BPF_X) ||
+		    p[jump - 1].dst_reg != BPF_REG_2 ||
+		    p[jump - 2].code != (BPF_ALU64 | BPF_MOV | BPF_X) ||
+		    p[jump - 2].dst_reg != BPF_REG_1)
+			goto invalid;
+		jump -= 3;
+	} else if (p[jump].code == (BPF_ALU | BPF_MOV | BPF_X) && p[jump].dst_reg == BPF_REG_1) {
 		jump--;
+	}
 	target = jump + 1 + p[jump].off;
 	if (jump < 3 || p[jump].code != (BPF_JMP32 | BPF_JSLT | BPF_K) ||
 	    p[jump].imm != 1 || target < 0 || target >= env->prog->len ||
@@ -20127,8 +20147,27 @@ static int check_cpu_trace(struct bpf_verifier_env *env, const struct ebpfos_cpu
 		verbose(env, "safe policy: unproven trace CPU\n");
 		return -EACCES;
 	}
+	if (rule->flag_mask) {
+		const struct bpf_reg_state *arg = &regs[BPF_REG_1], *flag = &regs[BPF_REG_3];
+
+		if (arg->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | MEM_RDONLY | MEM_RCU) ||
+		    arg->resident_path != RESIDENT_FIELD || arg->btf != btf_vmlinux ||
+		    arg->resident_trace_id != rule->calls->pairs[0].id ||
+		    !tnum_is_const(arg->var_off) || arg->var_off.value) {
+			verbose(env, "safe policy: unproven trace borrow\n");
+			return -EACCES;
+		}
+		if (flag->type != SCALAR_VALUE || flag->u32_min_value != flag->u32_max_value ||
+		    flag->u32_max_value >= 32 || !(rule->flag_mask & BIT(flag->u32_max_value))) {
+			verbose(env, "safe policy: unproven trace flag\n");
+			return -EACCES;
+		}
+		err = mark_chain_precision(env, BPF_REG_3);
+		if (err)
+			return err;
+	}
 	env->prog->aux->ebpfos_resident_target = rule->entry_id;
-	return mark_chain_precision(env, BPF_REG_1);
+	return mark_chain_precision(env, cpu_reg);
 invalid:
 	verbose(env, "safe policy: missing resident trace guard\n");
 	return -EACCES;
