@@ -25894,8 +25894,15 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 		if (!t || !btf_type_is_var(t))
 			continue;
 		var = (const struct btf_var *)(t + 1);
-		if (var->linkage != BTF_VAR_GLOBAL_EXTERN &&
-		    btf_type_skip_modifiers(btf, t->type, NULL) == record) {
+		if (var->linkage == BTF_VAR_GLOBAL_EXTERN)
+			continue;
+		/* A global array owns its elements, including nested arrays.
+		 * Follow only inline storage, never a pointer to a record.
+		 */
+		t = btf_type_skip_modifiers(btf, t->type, NULL);
+		while (t && btf_type_is_array(t) && btf_array(t)->nelems)
+			t = btf_type_skip_modifiers(btf, btf_array(t)->type, NULL);
+		if (t == record) {
 			reg->type |= MEM_RDONLY;
 			break;
 		}
