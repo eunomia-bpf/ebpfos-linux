@@ -51,14 +51,38 @@ struct ebpfos_percpu_borrow {
 	struct ebpfos_percpu_borrow *next;
 };
 
+/* A resident trace wrapper owns its callback data and read-side lock. */
+struct ebpfos_trace_contract {
+	struct btf_id_set8 *calls;
+	struct tracepoint *event;
+	u32 entry_id;
+	u32 flag_mask; /* nonzero for (borrow, cpu, flag) */
+	const u32 *owner_id; /* single embedded member of an entry argument */
+	u32 member_off;
+	u8 owner_arg;
+	struct ebpfos_trace_contract *next;
+};
+
+/* A locked owner may clear a slot equal to its embedded member. */
+struct ebpfos_percpu_clear {
+	const void __percpu *slot;
+	unsigned long entry;
+	u32 member_off;
+	const char *grant;
+};
+
 /* Built-in owners register live fields before the end of kernel init.
  * A private pointer requires the resident function's namespace at entry.
  */
 struct ebpfos_borrow {
 	const char *owner, *target;
 	u32 owner_size, offset;
-	const char *entry_prefix, *cpu_grant;
+	const char *entry_prefix, *cpu_grant, *cpu_alias;
+	/* A built-in caller can guarantee a live argument at a specific slot. */
+	bool (*live_arg)(unsigned long address, u32 index);
 	const struct ebpfos_counted_array *array;
+	const struct ebpfos_percpu_clear *clear;
+	const struct ebpfos_trace_contract *trace;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;
 };
@@ -75,6 +99,7 @@ static inline int ebpfos_preempt_delta(const struct bpf_kop *kop, u64 payload) {
 #endif
 
 #ifdef CONFIG_EBPFOS
+int ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule);
 void ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule);
 void ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule);
 void ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count);

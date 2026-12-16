@@ -10,6 +10,8 @@
 #define INSTANTIATE_EXPORTED_MIGRATE_DISABLE
 #include <linux/ebpfos_ptview.h>
 #include <linux/ebpfos.h>
+#include <linux/btf.h>
+#include <linux/btf_ids.h>
 #include <linux/sched.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer_api.h>
@@ -8863,14 +8865,108 @@ void __init sched_init_smp(void)
 }
 
 #ifdef CONFIG_EBPFOS
+#if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
+BTF_ID_LIST_SINGLE(fair_trace_entry, func, set_next_task_fair)
+BTF_KFUNCS_START_OPTIONAL(idle_wake_trace)
+BTF_ID_FLAGS(func, __do_trace_sched_wake_idle_without_ipi)
+BTF_KFUNCS_END(idle_wake_trace)
+BTF_KFUNCS_START_OPTIONAL(resched_trace)
+BTF_ID_FLAGS(func, __do_trace_sched_set_need_resched_tp, KF_RCU)
+BTF_KFUNCS_END(resched_trace)
+BTF_ID_LIST_SINGLE(entity_owner, struct, task_struct)
+BTF_KFUNCS_START_OPTIONAL(entity_trace)
+BTF_ID_FLAGS(func, __do_trace_pelt_se_tp)
+BTF_KFUNCS_END(entity_trace)
+
+static struct ebpfos_trace_contract resched_event __ro_after_init = {
+	.calls = &resched_trace,
+	.event = &__tracepoint_sched_set_need_resched_tp,
+	.flag_mask = BIT(TIF_NEED_RESCHED) | BIT(TIF_NEED_RESCHED_LAZY),
+};
+
+static int __init sched_register_trace_contract(void)
+{
+	static struct ebpfos_trace_contract wake __ro_after_init = {
+		.calls = &idle_wake_trace,
+		.event = &__tracepoint_sched_wake_idle_without_ipi,
+	};
+	static struct ebpfos_trace_contract entity __ro_after_init = {
+		.calls = &entity_trace,
+		.event = &__tracepoint_pelt_se_tp,
+		.owner_id = entity_owner,
+		.owner_arg = 1,
+		.member_off = offsetof(struct task_struct, se),
+	};
+	int err;
+
+	static_assert(__same_type(__do_trace_sched_wake_idle_without_ipi, void (int)));
+	static_assert(__same_type(__do_trace_sched_set_need_resched_tp,
+				  void (struct task_struct *, int, int)));
+	static_assert(__same_type(__do_trace_pelt_se_tp, void (struct sched_entity *)));
+	if (tracepoint_is_faultable(wake.event) || tracepoint_is_faultable(resched_event.event) ||
+	    tracepoint_is_faultable(entity.event))
+		return -EINVAL;
+	entity.entry_id = wake.entry_id = resched_event.entry_id = fair_trace_entry[0];
+	err = ebpfos_register_trace_contract(&wake);
+	if (!err)
+		err = ebpfos_register_trace_contract(&resched_event);
+	return err ?: ebpfos_register_trace_contract(&entity);
+}
+late_initcall(sched_register_trace_contract);
+#endif
+
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK)
+/* The class receives the selected task under the runqueue lock. Its CPU
+ * is assigned, but need not be the CPU executing the callback.
+ */
+static bool sched_selected_task(unsigned long address, u32 index)
+{
+	const struct sched_class *class;
+
+	if (!address || index != 1)
+		return false;
+	for_each_class(class)
+		if ((unsigned long)class->set_next_task == address)
+			return true;
+	return false;
+}
+#endif
+
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
+/* With one CFS queue per CPU, task_rq(p)->cfs is protected by the
+ * runqueue lock held across the class callback.
+ */
+static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
+	.slot = &runqueues.cfs.next,
+	.member_off = offsetof(struct task_struct, se),
+	.grant = "__percpu_layout.runqueues.cfs.next",
+};
+#endif
+
 /* Without proxy execution curr and donor occupy the same slot. */
 static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
-	{ EBPFOS_FIELD(rq, curr), .target = "task_struct" },
+	{ EBPFOS_FIELD(rq, curr), .target = "task_struct",
+#if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
+	  .trace = &resched_event,
+#endif
+	},
 #ifdef CONFIG_SCHED_PROXY_EXEC
 	{ EBPFOS_FIELD(rq, donor), .target = "task_struct" },
 #endif
 #ifdef CONFIG_SMP
-	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu" },
+	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu",
+#ifdef CONFIG_TRACEPOINTS
+	  .trace = &resched_event,
+#endif
+	},
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	{ EBPFOS_FIELD(task_struct, thread_info.cpu), .live_arg = sched_selected_task,
+	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu",
+#ifndef CONFIG_FAIR_GROUP_SCHED
+	  .clear = &next_buddy,
+#endif
+	},
+#endif
 #endif
 };
 #endif
@@ -8878,6 +8974,9 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 static int __init migration_init(void)
 {
 #ifdef CONFIG_EBPFOS
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
+	next_buddy.entry = (unsigned long)fair_sched_class.set_next_task;
+#endif
 	ebpfos_register_borrows(rq_borrows, ARRAY_SIZE(rq_borrows));
 #endif
 	sched_cpu_starting(smp_processor_id());

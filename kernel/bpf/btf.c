@@ -2262,13 +2262,19 @@ const struct btf_type *btf_type_id_size(const struct btf *btf,
  * keeps its ordinary typed access, including inside arrays and unions.
  */
 static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
-			       u32 size, u32 depth)
+			       u32 size, bool write)
 {
-	const struct btf_type *t = btf_type_skip_modifiers(btf, id, &id);
+	const struct btf_type *t = btf_type_by_id(btf, id);
 	const struct btf_array *array;
 	struct btf_struct_meta *meta;
 	u32 bytes, first, last, i;
 
+	while (t && btf_type_is_modifier(t)) {
+		if (write && btf_kind(t) == BTF_KIND_CONST)
+			return false;
+		id = t->type;
+		t = btf_type_by_id(btf, id);
+	}
 	if (!t || !size ||
 	    IS_ERR(btf_resolve_size(btf, t, &bytes)) || off > bytes || size > bytes - off)
 		return false;
@@ -2282,13 +2288,13 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 		first = off / bytes;
 		last = (off + size - 1) / bytes;
 		if (first == last)
-			return __btf_scalar_region(btf, array->type, off % bytes, size, depth + 1);
+			return __btf_scalar_region(btf, array->type, off % bytes, size, write);
 		return __btf_scalar_region(btf, array->type, off % bytes,
-					   bytes - off % bytes, depth + 1) &&
+					   bytes - off % bytes, write) &&
 		       __btf_scalar_region(btf, array->type, 0,
-					   (off + size - 1) % bytes + 1, depth + 1) &&
+					   (off + size - 1) % bytes + 1, write) &&
 		       (last == first + 1 ||
-			__btf_scalar_region(btf, array->type, 0, bytes, depth + 1));
+			__btf_scalar_region(btf, array->type, 0, bytes, write));
 	}
 	if (!btf_type_is_struct(t))
 		return false;
@@ -2308,6 +2314,11 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 		if (!member || IS_ERR(btf_resolve_size(btf, member, &bytes)))
 			return false;
 		if (__btf_member_bitfield_size(t, m)) {
+			u32 bit = __btf_member_bit_offset(t, m);
+
+			if (write && begin < off + size &&
+			    (u64)bit + __btf_member_bitfield_size(t, m) > (u64)off * 8)
+				return false;
 			member = btf_type_skip_modifiers(btf, m->type, NULL);
 			if (!member || (!btf_type_is_int(member) && !btf_is_any_enum(member)))
 				return false;
@@ -2317,7 +2328,7 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 		if (begin >= off + size || (u64)begin + bytes <= off)
 			continue;
 		if (!__btf_scalar_region(btf, m->type, max(off, begin) - begin,
-					end - max(off, begin), depth + 1))
+					end - max(off, begin), write))
 			return false;
 	}
 	return true;
@@ -2326,8 +2337,15 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 bool btf_type_is_scalar_region(const struct btf *btf, u32 type_id,
 			      u32 off, u32 size)
 {
-	return __btf_scalar_region(btf, type_id, off, size, 0);
+	return __btf_scalar_region(btf, type_id, off, size, false);
 }
+
+bool btf_writable_scalar_region(const struct btf *btf, u32 type_id,
+				u32 off, u32 size)
+{
+	return __btf_scalar_region(btf, type_id, off, size, true);
+}
+
 /* True when reading `size` bytes at `off` is exactly one integer member of
  * this type, so the word read is that field's own value rather than a byte
  * range spanning several fields. Descends nested structs and arrays with the

@@ -47,6 +47,7 @@ enum resident_path {
 	RESIDENT_CPU_WORD,
 	RESIDENT_TEMPLATE,
 	RESIDENT_INSTANCE,
+	RESIDENT_OWNER_CPU,
 	RESIDENT_PINNED,
 	RESIDENT_CALLBACK,
 	RESIDENT_CALLBACK_FIELD,
@@ -81,11 +82,13 @@ struct bpf_reg_state {
 		struct {
 			struct btf *btf;
 			u32 btf_id;
+			u32 resident_trace_id; /* only this wrapper can observe the borrow */
 		};
 
 		struct { /* for PTR_TO_MEM | PTR_TO_MEM_OR_NULL */
 			u32 mem_size;
 			u32 dynptr_id; /* for dynptr slices */
+			u32 mem_btf_id; /* resident pointee of a safe entry window */
 		};
 
 		/* For dynptr stack slots */
@@ -148,7 +151,7 @@ struct bpf_reg_state {
 	 */
 	bool address_word;
 	/* Part of the compared register prefix, cleared on reinitialization. */
-	u8 resident_path;
+	u8 resident_path, resident_arg;
 	struct tnum var_off;
 	/* Used to determine if any memory access using this register will
 	 * result in a bad access.
