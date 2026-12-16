@@ -26342,6 +26342,35 @@ static int initialize_callback_counts(struct bpf_verifier_env *env,
 	return 0;
 }
 
+static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux)
+{
+	const struct btf *btf = aux->attach_btf;
+	const struct btf_type *proto;
+
+	if (!btf || !btf_is_kernel(btf) || !aux->attach_btf_id)
+		return NULL;
+	proto = btf_type_by_id(btf, aux->attach_btf_id);
+	if (proto && btf_type_is_func(proto))
+		proto = btf_type_by_id(btf, proto->type);
+	return proto && btf_type_is_func_proto(proto) ? proto : NULL;
+}
+
+/* A native caller supplies the promoted word. A component's subword
+ * declaration alone cannot narrow that word to a signed or unsigned range.
+ */
+static bool ebpfos_entry_scalar_matches(const struct bpf_prog_aux *aux, u32 index,
+					 u32 bits, bool sign)
+{
+	const struct btf_type *proto = ebpfos_entry_proto(aux);
+	const struct btf_type *type;
+	bool resident_sign;
+
+	if (!bits || !proto || index >= btf_type_vlen(proto))
+		return false;
+	type = btf_type_skip_modifiers(aux->attach_btf, btf_params(proto)[index].type, NULL);
+	return native_scalar_bits(type, &resident_sign) == bits && resident_sign == sign;
+}
+
 /* Check the direct entry before interpreting any instruction. Read-only
  * access still needs the right record. A byte window can narrow that
  * record but cannot enlarge it or authorize writes to a resident variable.
@@ -26359,12 +26388,8 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 	if (!aux->ebpfos_component || aux->safety_policy != BPF_POLICY_SAFE ||
 	    !bpf_native_func_entry(env->prog))
 		return 0;
-	if (!btf || btf != btf_vmlinux || !aux->attach_btf_id)
-		goto unbound;
-	proto = btf_type_by_id(btf, aux->attach_btf_id);
-	if (proto && btf_type_is_func(proto))
-		proto = btf_type_by_id(btf, proto->type);
-	if (!proto || !btf_type_is_func_proto(proto))
+	proto = ebpfos_entry_proto(aux);
+	if (!proto || btf != btf_vmlinux)
 		goto unbound;
 	/* A memory argument needs an actual pointer in the resident slot.
 	 * A read-only view cannot supply missing pointer provenance.
@@ -26638,6 +26663,13 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 				u32 bits = native_scalar_bits(btf_type_skip_modifiers(env->prog->aux->btf,
 					location->type_id, NULL), &sign);
 
+				if (bits < 32 && !subprog && aux->safety_policy == BPF_POLICY_SAFE &&
+				    bpf_native_func_entry(env->prog) &&
+				    !ebpfos_entry_scalar_matches(aux, ai, bits, sign)) {
+					verbose(env, "safe policy: arg#%d does not match resident scalar range\n", ai);
+					ret = -EACCES;
+					goto out;
+				}
 				coerce_reg_to_size(reg, 4);
 				/* A checked maximum bounds the promoted word. Replacing it
 				 * with the source type's range can lose that proof.
