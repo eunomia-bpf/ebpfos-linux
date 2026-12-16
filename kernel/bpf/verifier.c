@@ -9281,13 +9281,20 @@ void __init ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule)
 }
 #endif
 
-static bool resident_percpu_atomic(int off)
+static bool resident_percpu_atomic(struct bpf_prog *prog, int off)
 {
+	struct bpf_prog_aux *aux = prog->aux;
 	const struct ebpfos_percpu_atomic *rule;
 
+	if (!bpf_native_func_entry(prog) || aux->attach_btf != btf_vmlinux ||
+	    !aux->attach_btf_id || aux->dst_prog || aux->trusted_kernel)
+		return false;
 	for (rule = percpu_atomics; rule; rule = rule->next)
-		if ((unsigned long)rule->field - (unsigned long)__per_cpu_start == off)
+		if (rule->entry_id == aux->attach_btf_id &&
+		    (unsigned long)rule->field - (unsigned long)__per_cpu_start == off) {
+			aux->ebpfos_resident_target = aux->attach_btf_id;
 			return true;
+		}
 	return false;
 }
 
@@ -9342,7 +9349,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	 */
 	if (cpu) {
 		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1 ||
-			       !resident_percpu_atomic(off)))
+			       !resident_percpu_atomic(env->prog, off)))
 			return false;
 	} else if (!is_trusted_reg(reg) && !local_counter) {
 		return false;

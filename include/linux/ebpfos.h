@@ -36,9 +36,10 @@ struct ebpfos_counted_array {
 	const char *count_grant;
 };
 
-/* A subsystem owns the exact per-CPU word eligible for compare-exchange. */
+/* The resident entry and per-CPU word jointly authorize compare-exchange. */
 struct ebpfos_percpu_atomic {
 	const u64 __percpu *field;
+	u32 entry_id;
 	struct ebpfos_percpu_atomic *next;
 };
 
