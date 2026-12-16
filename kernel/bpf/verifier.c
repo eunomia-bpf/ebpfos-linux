@@ -18119,37 +18119,6 @@ static int kfunc_arg_size_index(const struct bpf_kfunc_call_arg_meta *meta,
 	return index;
 }
 
-static enum bpf_type_flag kfunc_pointer_flags(const struct btf *btf,
-					    const struct btf_type *ptr)
-{
-	const struct btf_type *t = btf_type_by_id(btf, ptr->type);
-	enum bpf_type_flag flags = 0;
-	const char *tag;
-
-	for (; t; t = btf_type_by_id(btf, t->type)) {
-		switch (BTF_INFO_KIND(t->info)) {
-		case BTF_KIND_TYPEDEF:
-		case BTF_KIND_VOLATILE:
-		case BTF_KIND_CONST:
-		case BTF_KIND_RESTRICT:
-		case BTF_KIND_TYPE_TAG:
-			break;
-		default:
-			return flags;
-		}
-		if (!btf_type_is_type_tag(t) || btf_type_kflag(t))
-			continue;
-		tag = btf_name_by_offset(btf, t->name_off);
-		if (!strcmp(tag, "user"))
-			flags |= MEM_USER;
-		if (!strcmp(tag, "percpu"))
-			flags |= MEM_PERCPU;
-		if (!strcmp(tag, "rcu"))
-			flags |= MEM_RCU;
-	}
-	return flags;
-}
-
 /* Use the existing callx pointer result contract for record fields as well.
  * A field prototype supplies a type, not ownership, nonnull or lifetime.
  */
@@ -18174,7 +18143,7 @@ static int native_prototype_pointer_result(struct bpf_verifier_env *env,
 			regs[regno].address_word = true;
 		return 0;
 	}
-	flags |= kfunc_pointer_flags(btf, type);
+	btf_pointer_flags(btf, type->type, &flags, NULL);
 	if (btf_type_is_struct(pointee)) {
 		err = mark_btf_ld_reg(env, regs, regno, PTR_TO_BTF_ID, btf, id, flags);
 	} else {
@@ -26383,6 +26352,7 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 	const struct bpf_prog_aux *aux = env->prog->aux;
 	const struct btf *btf = aux->attach_btf;
 	const struct btf_type *proto, *ptr, *record, *qual;
+	enum bpf_type_flag flags = 0;
 	bool nominal = base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID;
 	u32 id, n;
 
@@ -26399,6 +26369,13 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 		btf_type_skip_modifiers(btf, btf_params(proto)[index].type, NULL) : NULL;
 	if (!ptr || !btf_type_is_ptr(ptr)) {
 		verbose(env, "safe policy: arg#%u requires a resident pointer parameter\n", index);
+		return -EACCES;
+	}
+	/* Record identity and byte bounds do not establish address space. */
+	btf_pointer_flags(btf, ptr->type, &flags, NULL);
+	if ((flags ^ reg->type) & (MEM_USER | MEM_PERCPU)) {
+		verbose(env, "safe policy: arg#%u address space differs from resident pointer\n",
+			index);
 		return -EACCES;
 	}
 	record = btf_type_skip_modifiers(btf, ptr->type, &id);
