@@ -26355,8 +26355,8 @@ static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux)
 	return proto && btf_type_is_func_proto(proto) ? proto : NULL;
 }
 
-/* A native caller supplies the promoted word. A component's subword
- * declaration alone cannot narrow that word to a signed or unsigned range.
+/* The native caller defines the promoted low word. A subword range
+ * needs matching signedness, and a full register needs a full-width input.
  */
 static bool ebpfos_entry_scalar_matches(const struct bpf_prog_aux *aux, u32 index,
 					 u32 bits, bool sign)
@@ -26368,7 +26368,8 @@ static bool ebpfos_entry_scalar_matches(const struct bpf_prog_aux *aux, u32 inde
 	if (!bits || !proto || index >= btf_type_vlen(proto))
 		return false;
 	type = btf_type_skip_modifiers(aux->attach_btf, btf_params(proto)[index].type, NULL);
-	return native_scalar_bits(type, &resident_sign) == bits && resident_sign == sign;
+	return native_scalar_bits(type, &resident_sign) == bits &&
+	       (bits == 64 || resident_sign == sign);
 }
 
 /* Check the direct entry before interpreting any instruction. Read-only
@@ -26576,10 +26577,23 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 				(aux->safety_policy != BPF_POLICY_SAFE ||
 				 (subprog && !sub->is_cb && !subprog_is_exc_cb(env, subprog)));
 
-			if (stacked && sub->args[ai].arg_type == ARG_ANYTHING &&
-			    !bounded &&
-			    native_named_input_bytes(env->prog->aux->btf, location) != 4)
-				continue;
+			bool sign = false;
+			u32 bits = 0;
+
+			if (location && sub->args[ai].arg_type == ARG_ANYTHING) {
+				bits = native_scalar_bits(btf_type_skip_modifiers(aux->btf,
+						location->type_id, NULL), &sign);
+				if ((bits == 64 || (bits && bits < 32)) && !subprog &&
+				    aux->safety_policy == BPF_POLICY_SAFE &&
+				    bpf_native_func_entry(env->prog) &&
+				    !ebpfos_entry_scalar_matches(aux, ai, bits, sign)) {
+					verbose(env, "safe policy: arg#%d does not match resident scalar range\n", ai);
+					ret = -EACCES;
+					goto out;
+				}
+				if (stacked && !bounded && native_named_input_bytes(aux->btf, location) != 4)
+					continue;
+			}
 
 			i = stacked ? 13 : bpf_arg_regno(location ? location->reg : ai);
 			if (location && location->words == 2) {
@@ -26659,17 +26673,6 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 				/* Bounds describe the defined low-word value. The permission
 				 * still rejects a physical full-register read before normalization.
 				 */
-				bool sign;
-				u32 bits = native_scalar_bits(btf_type_skip_modifiers(env->prog->aux->btf,
-					location->type_id, NULL), &sign);
-
-				if (bits < 32 && !subprog && aux->safety_policy == BPF_POLICY_SAFE &&
-				    bpf_native_func_entry(env->prog) &&
-				    !ebpfos_entry_scalar_matches(aux, ai, bits, sign)) {
-					verbose(env, "safe policy: arg#%d does not match resident scalar range\n", ai);
-					ret = -EACCES;
-					goto out;
-				}
 				coerce_reg_to_size(reg, 4);
 				/* A checked maximum bounds the promoted word. Replacing it
 				 * with the source type's range can lose that proof.
