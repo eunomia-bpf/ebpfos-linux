@@ -1149,6 +1149,7 @@ struct bpf_insn_access_aux {
 	};
 	struct bpf_verifier_log *log; /* for verbose logs */
 	bool is_retval; /* is accessing function return value ? */
+	bool resident_borrow; /* Subsystem-checked callback argument. */
 };
 
 static inline void
@@ -1848,6 +1849,8 @@ struct bpf_prog_aux {
 	u32 ebpfos_field_access_cnt;
 	/* A warning grant for an entry must match the eventual native target. */
 	u32 ebpfos_warn_target;
+	/* A borrowed field is valid only at its original native entry. */
+	u32 ebpfos_resident_target;
 	void *native_seqs;
 	u32 native_seqs_size;
 	struct bpf_native_image *native_image;
@@ -3664,6 +3667,12 @@ void bpf_offload_dev_netdev_unregister(struct bpf_offload_dev *offdev,
 bool bpf_offload_dev_match(struct bpf_prog *prog, struct net_device *netdev);
 
 void unpriv_ebpf_notify(int new_state);
+
+#ifdef CONFIG_NET
+bool bpf_dev_bound_kfunc_id(u32 btf_id);
+#else
+static inline bool bpf_dev_bound_kfunc_id(u32 btf_id) { return false; }
+#endif
 
 #if defined(CONFIG_NET) && defined(CONFIG_BPF_SYSCALL)
 int bpf_dev_bound_kfunc_check(struct bpf_verifier_log *log,

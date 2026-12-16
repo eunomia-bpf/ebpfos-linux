@@ -1509,6 +1509,8 @@ struct ext4_orphan_block {
 /*
  * Info about orphan file.
  */
+#define EXT4_MAX_ORPHAN_FILE_BLOCKS 512
+
 struct ext4_orphan_info {
 	int of_blocks;			/* Number of orphan blocks in a file */
 	__u32 of_csum_seed;		/* Checksum seed for orphan file */

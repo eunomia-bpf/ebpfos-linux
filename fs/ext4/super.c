@@ -50,6 +50,7 @@
 #include <linux/fs_parser.h>
 #include <linux/fserror.h>
 
+#include <linux/ebpfos.h>
 #include "ext4.h"
 #include "ext4_extents.h"	/* Needed for trace points definition */
 #include "ext4_jbd2.h"
@@ -7506,6 +7507,30 @@ static struct file_system_type ext4_fs_type = {
 };
 MODULE_ALIAS_FS("ext4");
 
+#if defined(CONFIG_EBPFOS) && !defined(MODULE)
+/* Mount initializes the array before publishing its count. Teardown
+ * withdraws the count before releasing any block.
+ */
+static const struct ebpfos_counted_array orphan_blocks = {
+	.count_off = offsetof(struct ext4_sb_info, s_orphan_info.of_blocks),
+	.count_grant = "ext4_orphan_info.of_blocks",
+	.limit = EXT4_MAX_ORPHAN_FILE_BLOCKS,
+	.stride = sizeof(struct ext4_orphan_block),
+	.word_off = offsetof(struct ext4_orphan_block, ob_free_entries),
+};
+
+/* The embedded inode belongs to ext4. A generic superblock argument
+ * needs an ext4 entry before its private pointer has this layout.
+ */
+static struct ebpfos_borrow ext4_borrows[] __ro_after_init = {
+	{ EBPFOS_FIELD(ext4_inode_info, vfs_inode.i_sb), .target = "super_block" },
+	{ EBPFOS_FIELD(super_block, s_fs_info), .target = "ext4_sb_info", .entry_prefix = "ext4_" },
+	{ EBPFOS_FIELD(ext4_sb_info, s_orphan_info.of_binfo),
+	  .target = "ext4_orphan_block", .array = &orphan_blocks },
+	{ EBPFOS_FIELD(ext4_sb_info, s_es), .target = "ext4_super_block" },
+};
+#endif
+
 static int __init ext4_init_fs(void)
 {
 	int err;
@@ -7556,6 +7581,9 @@ static int __init ext4_init_fs(void)
 	err = register_filesystem(&ext4_fs_type);
 	if (err)
 		goto out;
+#if defined(CONFIG_EBPFOS) && !defined(MODULE)
+	ebpfos_register_borrows(ext4_borrows, ARRAY_SIZE(ext4_borrows));
+#endif
 
 	return 0;
 out:

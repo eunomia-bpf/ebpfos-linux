@@ -9,6 +9,7 @@
  */
 #define INSTANTIATE_EXPORTED_MIGRATE_DISABLE
 #include <linux/ebpfos_ptview.h>
+#include <linux/ebpfos.h>
 #include <linux/sched.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer_api.h>
@@ -8861,8 +8862,24 @@ void __init sched_init_smp(void)
 	sched_smp_initialized = true;
 }
 
+#ifdef CONFIG_EBPFOS
+/* Without proxy execution curr and donor occupy the same slot. */
+static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
+	{ EBPFOS_FIELD(rq, curr), .target = "task_struct" },
+#ifdef CONFIG_SCHED_PROXY_EXEC
+	{ EBPFOS_FIELD(rq, donor), .target = "task_struct" },
+#endif
+#ifdef CONFIG_SMP
+	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu" },
+#endif
+};
+#endif
+
 static int __init migration_init(void)
 {
+#ifdef CONFIG_EBPFOS
+	ebpfos_register_borrows(rq_borrows, ARRAY_SIZE(rq_borrows));
+#endif
 	sched_cpu_starting(smp_processor_id());
 	return 0;
 }

@@ -162,6 +162,9 @@ int bpf_method_program_address(struct btf *btf, u32 prototype, const char *name,
  const struct btf_type *function = NULL;
  int id = name ? btf_find_by_name_kind(btf, name, BTF_KIND_FUNC) : 0;
  bool source_name = !name;
+
+ if (program->aux->ebpfos_resident_target)
+  return -EACCES;
  if (id > 0)
   function = btf_type_by_id(btf, id);
  if (!name && program->type != BPF_PROG_TYPE_NATIVE) {

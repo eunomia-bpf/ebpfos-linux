@@ -8538,6 +8538,46 @@ int btf_argument_result(const struct btf *btf, const struct btf_type *fn,
 	return 0;
 }
 
+/* A field request can identify the record a native callee needs, but
+ * cannot establish that the caller has one. Keep the resident type for
+ * individual store checks instead of passing a writable byte window.
+ */
+static bool btf_field_writer_arg(struct bpf_prog *prog, int subprog,
+				 const struct btf_type *record,
+				 struct bpf_subprog_arg_info *arg)
+{
+	struct bpf_prog_aux *aux = prog->aux;
+	struct btf *btf = aux->attach_btf;
+	u32 i;
+
+	if (!subprog || !bpf_native_func_entry(prog) || aux->safety_policy != BPF_POLICY_SAFE ||
+	    aux->trusted_kernel || aux->dst_prog || !btf || btf != bpf_get_btf_vmlinux() ||
+	    !aux->attach_btf_id || !btf_type_is_func(btf_type_by_id(btf, aux->attach_btf_id)) ||
+	    !__btf_type_is_struct(record) || !record->name_off || !record->size)
+		return false;
+
+	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
+		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
+		const struct btf_type *type;
+
+		if (row->func_info_idx != subprog)
+			continue;
+		type = btf_type_by_id(btf, row->btf_id);
+		if (!type || !__btf_type_is_struct(type) || type->size != record->size ||
+		    strcmp(btf_name_by_offset(btf, type->name_off),
+			   btf_name_by_offset(aux->btf, record->name_off)))
+			continue;
+
+		arg->arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED;
+		arg->btf = btf;
+		arg->btf_id = row->btf_id;
+		arg->field_writer = true;
+		aux->ebpfos_resident_target = aux->attach_btf_id;
+		return true;
+	}
+	return false;
+}
+
 static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				     struct bpf_subprog_info *sub,
 				     struct bpf_verifier_log *log,
@@ -8971,6 +9011,12 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				return -EINVAL;
 			}
 
+			if (tags == ARG_TAG_NONNULL && !read_only && !has_btf_offset &&
+			    !pointer_flags && !sub->args[i].callback_count_mask &&
+			    sub->native_frame && !sub->is_cb && !sub->is_exception_cb &&
+			    btf_field_writer_arg(prog, subprog, btf_type_by_id(btf, t->type),
+						 &sub->args[i]))
+				continue;
 			t = btf_type_skip_modifiers(btf, t->type, &pointee);
 			/* A callable has a prototype, not a data extent. The existing
 			 * BTF argument descriptor retains its namespace; initialization

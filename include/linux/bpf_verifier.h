@@ -38,6 +38,17 @@ enum bpf_iter_state {
 
 enum bpf_mem_stability { BPF_MEM_UNSTABLE, BPF_MEM_PROGRAM_STABLE, BPF_MEM_KERNEL_STABLE };
 
+enum resident_path {
+	RESIDENT_NONE,
+	RESIDENT_ENTRY,
+	RESIDENT_FIELD,
+	RESIDENT_CURSOR,
+	RESIDENT_CALLBACK,
+	RESIDENT_CALLBACK_FIELD,
+	RESIDENT_PERCPU,
+	RESIDENT_LOCAL,
+};
+
 struct bpf_reg_state {
 	/* Ordering of fields matters.  See states_equal() */
 	enum bpf_reg_type type;
@@ -131,6 +142,8 @@ struct bpf_reg_state {
 	 * a program value and every untouched scalar stay out.
 	 */
 	bool address_word;
+	/* Part of the compared register prefix, cleared on reinitialization. */
+	u8 resident_path;
 	struct tnum var_off;
 	/* Used to determine if any memory access using this register will
 	 * result in a bad access.
@@ -797,6 +810,8 @@ struct bpf_subprog_arg_info {
 	/* A callback is non-NULL whenever any selected unsigned count is nonzero. */
 	u64 callback_count_mask;
 	u64 callback_count32_mask;
+	/* Every caller must supply the exact writable resident record. */
+	bool field_writer : 1;
 	/* Fixed interior address within the independently checked BTF object. */
 	bool has_btf_offset : 1;
 	bool has_scalar_max : 1;

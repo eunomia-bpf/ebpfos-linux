@@ -16,6 +16,10 @@ static struct bpf_prog *entry_epoch_program(struct entry_set *set, u32 fd,
  struct btf *btf;
  int error;
  if (IS_ERR(program)) return program;
+ if (program->aux->ebpfos_resident_target) {
+  bpf_prog_put(program);
+  return ERR_PTR(-EACCES);
+ }
  btf = program->aux->attach_btf;
  error = bpf_entry_program_address(btf, program->aux->attach_btf_id,
   program, false, address);

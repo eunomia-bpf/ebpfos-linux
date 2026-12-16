@@ -4,11 +4,13 @@
 #include <linux/init.h>
 #include <linux/types.h>
 #include <linux/bpf_verifier.h>
+#include <linux/ebpfos.h>
 #include <linux/bpf.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
 #include <linux/filter.h>
 #include <net/tcp.h>
+#include <net/snmp.h>
 #include <net/bpf_sk_storage.h>
 
 /* "extern" is to avoid sparse warning.  It is only used in bpf_struct_ops.c. */
@@ -41,6 +43,8 @@ static int bpf_tcp_ca_init(struct btf *btf)
 	return 0;
 }
 
+static u32 prog_ops_moff(const struct bpf_prog *prog);
+
 static bool bpf_tcp_ca_is_valid_access(int off, int size,
 				       enum bpf_access_type type,
 				       const struct bpf_prog *prog,
@@ -51,9 +55,11 @@ static bool bpf_tcp_ca_is_valid_access(int off, int size,
 
 	if (base_type(info->reg_type) == PTR_TO_BTF_ID &&
 	    !bpf_type_has_unsafe_modifiers(info->reg_type) &&
-	    info->btf_id == sock_id)
-		/* promote it to tcp_sock */
+	    info->btf_id == sock_id) {
 		info->btf_id = tcp_sock_id;
+		info->resident_borrow = !off && size == sizeof(void *) &&
+			prog_ops_moff(prog) == offsetof(struct tcp_congestion_ops, pkts_acked);
+	}
 
 	return true;
 }
@@ -67,6 +73,20 @@ static int bpf_tcp_ca_btf_struct_access(const struct bpf_prog *prog __maybe_unus
 	size_t end;
 
 	t = btf_type_by_id(reg->btf, reg->btf_id);
+	/* Only the ACK callback's local HyStart counters qualify.
+	 * Field requests and the operator grant are checked separately.
+	 */
+	if (reg->resident_path == RESIDENT_LOCAL &&
+	    prog_ops_moff(prog) == offsetof(struct tcp_congestion_ops, pkts_acked) &&
+	    size == sizeof(unsigned long)) {
+		switch (off) {
+		case offsetof(struct linux_mib, mibs[LINUX_MIB_TCPHYSTARTTRAINDETECT]):
+		case offsetof(struct linux_mib, mibs[LINUX_MIB_TCPHYSTARTTRAINCWND]):
+		case offsetof(struct linux_mib, mibs[LINUX_MIB_TCPHYSTARTDELAYDETECT]):
+		case offsetof(struct linux_mib, mibs[LINUX_MIB_TCPHYSTARTDELAYCWND]):
+			return 0;
+		}
+	}
 	if (t != tcp_sock_type) {
 		bpf_log(log, "only read is supported\n");
 		return -EACCES;
@@ -343,12 +363,24 @@ static struct bpf_struct_ops bpf_tcp_congestion_ops = {
 	.owner = THIS_MODULE,
 };
 
+#if defined(CONFIG_EBPFOS) && defined(CONFIG_NET_NS)
+/* The full socket pins its namespace and the per-CPU MIB allocation. */
+static struct ebpfos_borrow ack_borrows[] __ro_after_init = {
+	{ EBPFOS_FIELD(tcp_sock, inet_conn.icsk_inet.sk.sk_net), .target = "net", .callback = true },
+	{ EBPFOS_FIELD(net, mib.net_statistics), .target = "linux_mib", .callback = true, .percpu = true },
+};
+#endif
+
 static int __init bpf_tcp_ca_kfunc_init(void)
 {
 	int ret;
 
 	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &bpf_tcp_ca_kfunc_set);
 	ret = ret ?: register_bpf_struct_ops(&bpf_tcp_congestion_ops, tcp_congestion_ops);
+#if defined(CONFIG_EBPFOS) && defined(CONFIG_NET_NS)
+	if (!ret)
+		ebpfos_register_borrows(ack_borrows, ARRAY_SIZE(ack_borrows));
+#endif
 
 	return ret;
 }
