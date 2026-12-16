@@ -9314,6 +9314,14 @@ static bool check_native_preempt_pair(struct bpf_verifier_env *env)
 	}
 	if (delta == -1 && state->native_preempt_frame == owner &&
 	    state->active_preempt_locks == 1) {
+		struct bpf_func_state *frame;
+		struct bpf_reg_state *reg;
+
+		/* A later disable cannot renew an earlier CPU selection. */
+		bpf_for_each_reg_in_vstate(state, frame, reg, ({
+			if (reg->resident_path == RESIDENT_PINNED)
+				reg->resident_path = RESIDENT_INSTANCE;
+		}));
 		state->native_preempt_frame = 0;
 		state->active_preempt_locks--;
 		return true;
@@ -9331,9 +9339,10 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	u32 owner = cur_func(env)->subprogno;
 	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
 	const struct bpf_verifier_state *state = env->cur_state;
-	bool cpu = reg->resident_path == RESIDENT_INSTANCE && reg->type == PTR_TO_BTF_ID;
+	bool pinned = reg->resident_path == RESIDENT_PINNED;
+	bool cpu = (pinned || reg->resident_path == RESIDENT_INSTANCE) && reg->type == PTR_TO_BTF_ID;
 	bool count = cpu && size == sizeof(int) && insn->code == (BPF_STX | BPF_MEM | BPF_W);
-	bool cpu_atomic = cpu && insn->code == (BPF_STX | BPF_ATOMIC | BPF_DW) &&
+	bool cpu_atomic = cpu && pinned && insn->code == (BPF_STX | BPF_ATOMIC | BPF_DW) &&
 			  insn->imm == BPF_CMPXCHG && !(off & 7);
 	bool local_counter = reg->resident_path == RESIDENT_LOCAL &&
 			     reg->type == PTR_TO_BTF_ID &&
@@ -16656,8 +16665,11 @@ ordinary_helper:
 			if (local_stats)
 				regs[BPF_REG_0].resident_path = RESIDENT_LOCAL;
 			if (cpu_instance) {
+				const struct bpf_verifier_state *state = env->cur_state;
+
 				regs[BPF_REG_0].type &= ~PTR_MAYBE_NULL;
-				regs[BPF_REG_0].resident_path = RESIDENT_INSTANCE;
+				regs[BPF_REG_0].resident_path = state->native_preempt_frame == state->curframe + 1 ?
+					RESIDENT_PINNED : RESIDENT_INSTANCE;
 			}
 			regs[BPF_REG_0].btf = meta.ret_btf;
 			regs[BPF_REG_0].btf_id = meta.ret_btf_id;
