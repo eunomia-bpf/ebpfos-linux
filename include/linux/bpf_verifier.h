@@ -38,6 +38,19 @@ enum bpf_iter_state {
 
 enum bpf_mem_stability { BPF_MEM_UNSTABLE, BPF_MEM_PROGRAM_STABLE, BPF_MEM_KERNEL_STABLE };
 
+enum resident_path {
+	RESIDENT_NONE,
+	EXT4_INODE,
+	EXT4_DESCRIPTOR,
+	EXT4_GEOMETRY,
+	EXT4_DISK,
+	LOCKED_RQ,
+	TCP_ACK,
+	TCP_ACK_NET,
+	TCP_ACK_STATS,
+	TCP_ACK_LOCAL,
+};
+
 struct bpf_reg_state {
 	/* Ordering of fields matters.  See states_equal() */
 	enum bpf_reg_type type;

@@ -9,6 +9,7 @@
 #include <linux/btf_ids.h>
 #include <linux/filter.h>
 #include <net/tcp.h>
+#include <net/snmp.h>
 #include <net/bpf_sk_storage.h>
 
 /* "extern" is to avoid sparse warning.  It is only used in bpf_struct_ops.c. */
@@ -71,6 +72,20 @@ static int bpf_tcp_ca_btf_struct_access(const struct bpf_prog *prog __maybe_unus
 	size_t end;
 
 	t = btf_type_by_id(reg->btf, reg->btf_id);
+	/* Only the ACK callback's local HyStart counters qualify.
+	 * Field requests and the operator grant are checked separately.
+	 */
+	if (reg->resident_path == TCP_ACK_LOCAL &&
+	    prog_ops_moff(prog) == offsetof(struct tcp_congestion_ops, pkts_acked) &&
+	    size == sizeof(unsigned long)) {
+		switch (off) {
+		case offsetof(struct linux_mib, mibs[LINUX_MIB_TCPHYSTARTTRAINDETECT]):
+		case offsetof(struct linux_mib, mibs[LINUX_MIB_TCPHYSTARTTRAINCWND]):
+		case offsetof(struct linux_mib, mibs[LINUX_MIB_TCPHYSTARTDELAYDETECT]):
+		case offsetof(struct linux_mib, mibs[LINUX_MIB_TCPHYSTARTDELAYCWND]):
+			return 0;
+		}
+	}
 	if (t != tcp_sock_type) {
 		bpf_log(log, "only read is supported\n");
 		return -EACCES;

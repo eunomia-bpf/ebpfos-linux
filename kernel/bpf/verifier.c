@@ -9271,10 +9271,13 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	const struct btf_type *type;
 	const struct btf_member *member;
 	u32 owner = cur_func(env)->subprogno;
+	bool local_counter = reg->resident_path == TCP_ACK_LOCAL &&
+			     reg->type == PTR_TO_BTF_ID &&
+			     env->prog->type == BPF_PROG_TYPE_STRUCT_OPS;
 	u32 i;
 
 	if (!ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
-	    owner >= aux->func_info_cnt || !is_trusted_reg(reg) ||
+	    owner >= aux->func_info_cnt || (!is_trusted_reg(reg) && !local_counter) ||
 	    reg->type & (MEM_RDONLY | NON_OWN_REF))
 		return false;
 
@@ -9325,16 +9328,6 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
  * The ext4 inode is already attached to the mounted superblock at iget.
  * Only geometry readers require the loaded on-disk superblock.
  */
-enum resident_path {
-	RESIDENT_NONE,
-	EXT4_INODE,
-	EXT4_DESCRIPTOR,
-	EXT4_GEOMETRY,
-	EXT4_DISK,
-	LOCKED_RQ,
-	TCP_ACK,
-};
-
 static u8 resident_entry_path(const struct bpf_prog_aux *aux, u32 index,
 			      const struct btf_type *record)
 {
@@ -9464,6 +9457,7 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 		if (!IS_ENABLED(CONFIG_NET_NS) || !target || strcmp(target, "net") ||
 		    off != offsetof(struct sock, sk_net))
 			return false;
+		next = TCP_ACK_NET;
 		break;
 	default:
 		return false;
@@ -9884,6 +9878,17 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		ret = mark_btf_ld_reg(env, regs, value_regno, ret, reg->btf, btf_id, flag);
 		if (ret < 0)
 			return ret;
+		/* The full socket pins its net and the per-CPU allocation made
+		 * during inet initialization. Keep normal flags until CPU selection.
+		 */
+		if (source.resident_path == TCP_ACK_NET && !array_access &&
+		    base_type(regs[value_regno].type) == PTR_TO_BTF_ID &&
+		    (flag & MEM_PERCPU) && !(flag & MEM_USER) &&
+		    size == sizeof(void *) && off == offsetof(struct net, mib.net_statistics) &&
+		    !cur_func(env)->subprogno && tnum_is_const(source.var_off) &&
+		    !source.var_off.value && field_name && !strcmp(field_name, "net_statistics") &&
+		    !strcmp(btf_type_name(btf_vmlinux, btf_id), "linux_mib"))
+			regs[value_regno].resident_path = TCP_ACK_STATS;
 		if (regs[value_regno].type == SCALAR_VALUE) {
 			check_btf_field_ranges(env, &source, access_off, size,
 					       &regs[value_regno], stored_max);
@@ -15360,7 +15365,7 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 			     int *insn_idx_p)
 {
 	enum bpf_prog_type prog_type = resolve_prog_type(env->prog);
-	bool returns_cpu_specific_alloc_ptr = false;
+	bool returns_cpu_specific_alloc_ptr = false, local_stats = false;
 	const struct bpf_func_proto *fn = NULL;
 	enum bpf_return_type ret_type;
 	enum bpf_type_flag ret_flag;
@@ -16297,6 +16302,18 @@ ordinary_helper:
 		struct bpf_reg_state *reg = &regs[BPF_REG_1];
 		const struct btf_type *type;
 
+		if (env->prog->aux->ebpfos_component &&
+		    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+			local_stats = func_id == BPF_FUNC_this_cpu_ptr &&
+				env->insn_aux_data[insn_idx].kop_helper_preserve_mask &&
+				reg->resident_path == TCP_ACK_STATS && !cur_func(env)->subprogno &&
+				reg->btf == btf_vmlinux && tnum_is_const(reg->var_off) &&
+				!reg->var_off.value && !(reg->type & (MEM_USER | MEM_ALLOC | MEM_RCU));
+			if (!local_stats && type_may_be_null(reg->type)) {
+				verbose(env, "safe policy: nullable per-CPU base requires a null check\n");
+				return -EACCES;
+			}
+		}
 		if (reg->type & MEM_RCU) {
 			type = btf_type_by_id(reg->btf, reg->btf_id);
 			if (!type || !btf_type_is_struct(type)) {
@@ -16434,6 +16451,8 @@ ordinary_helper:
 				regs[BPF_REG_0].type = PTR_TO_BTF_ID | ret_flag;
 			}
 
+			if (local_stats)
+				regs[BPF_REG_0].resident_path = TCP_ACK_LOCAL;
 			regs[BPF_REG_0].btf = meta.ret_btf;
 			regs[BPF_REG_0].btf_id = meta.ret_btf_id;
 		}
