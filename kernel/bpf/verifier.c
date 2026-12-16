@@ -14109,6 +14109,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 {
 	struct bpf_subprog_info *sub = subprog_info(env, subprog);
 	struct bpf_verifier_log *log = &env->log;
+	bool safe_global = env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			   bpf_subprog_is_global(env, subprog);
 	u32 i;
 	int ret;
 
@@ -14121,6 +14123,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 	 */
 	for (i = 0; i < sub->arg_cnt; i++) {
 		u32 regno = bpf_arg_regno(i);
+		u32 bytes = 8, bits = 0;
+		bool sign = false;
 		struct bpf_reg_state *reg;
 		struct bpf_subprog_arg_info *arg = &sub->args[i];
 		const struct bpf_native_arg *location = sub->native_frame ? &sub->native_abi.args[i + sub->native_abi.result_buffer] : NULL;
@@ -14141,18 +14145,27 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 		}
 
 		if (location) {
-			if (btf_type_is_struct(btf_type_skip_modifiers(env->prog->aux->btf, location->type_id, NULL))) {
+			const struct btf_type *type;
+
+			type = btf_type_skip_modifiers(btf, location->type_id, NULL);
+			if (btf_type_is_struct(type)) {
 				ret = btf_native_scalar_storage(env->prog->aux->btf, location->type_id, 0) ?
 					native_scalar_record_arg(env, env->prog->aux->btf, location, true) :
 					native_record_arg(env, env->prog->aux->btf, location, true, true);
 				if (ret) return ret;
 				continue;
 			}
+			bytes = native_named_input_bytes(btf, location);
+			if (safe_global && bytes == 4 && arg->arg_type == ARG_ANYTHING &&
+			    !arg->has_scalar_max) {
+				bits = native_scalar_bits(type, &sign);
+				if (bits == 32)
+					bits = 0;
+			}
 			if (location->reg < 0) {
-				u32 bytes = native_named_input_bytes(btf, location);
-
 				if (arg->arg_type == ARG_ANYTHING) {
-					if (!arg->has_scalar_max || env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+					if (env->prog->aux->safety_policy != BPF_POLICY_SAFE ||
+					    (!arg->has_scalar_max && !bits))
 						continue;
 					if ((u64)location->stack_offset + bytes > sub->native_arg_in)
 						return -EACCES;
@@ -14170,10 +14183,20 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 		/* The declared scalar width is shared by the caller and independent
 		 * entry, including arguments with explicit value bounds.
 		 */
-		ret = __check_reg_arg(env, regs, regno, SRC_OP,
-			location ? native_named_input_bytes(btf, location) : 8);
-		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
-		    bpf_subprog_is_global(env, subprog)) {
+		ret = __check_reg_arg(env, regs, regno, SRC_OP, bytes);
+		if (safe_global) {
+			/* Independent verification narrows a promoted argument to
+			 * its C range. Prove that range on the actual low word.
+			 */
+			if (!ret && bits) {
+				if (reg->type != SCALAR_VALUE ||
+				    (sign && (reg->s32_min_value < -(1 << (bits - 1)) ||
+					      reg->s32_max_value > (1 << (bits - 1)) - 1)) ||
+				    (!sign && reg->u32_max_value > (1U << bits) - 1))
+					ret = -EACCES;
+				else
+					ret = mark_chain_precision(env, regno);
+			}
 			if (!ret)
 				ret = check_safe_global_arg(env, sub, i, regno);
 			if (ret) {
