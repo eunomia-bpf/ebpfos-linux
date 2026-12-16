@@ -26389,20 +26389,65 @@ static bool ebpfos_entry_scalar_matches(const struct bpf_prog_aux *aux, u32 inde
 	       (bits == 64 || resident_sign == sign);
 }
 
+/* Only inline storage belongs to the enclosing variable. A pointer in
+ * that storage does not make its pointee part of the variable.
+ */
+static bool ebpfos_mark_record(const struct btf *btf, u32 id, unsigned long *records)
+{
+	const struct btf_type *t = btf_type_skip_modifiers(btf, id, &id);
+
+	while (t && btf_type_is_array(t) && btf_array(t)->nelems)
+		t = btf_type_skip_modifiers(btf, btf_array(t)->type, &id);
+	return t && btf_type_is_struct(t) && !__test_and_set_bit(id, records);
+}
+
+static unsigned long *ebpfos_resident_records(const struct btf *btf)
+{
+	u32 id, n = btf_nr_types(btf);
+	unsigned long *records = bitmap_zalloc(n, GFP_KERNEL_ACCOUNT);
+	bool changed;
+
+	if (!records)
+		return NULL;
+	for (id = btf_named_start_id(btf, false); id < n; id++) {
+		const struct btf_type *t = btf_type_by_id(btf, id);
+
+		if (!t || !btf_type_is_var(t))
+			continue;
+		if (((const struct btf_var *)(t + 1))->linkage != BTF_VAR_GLOBAL_EXTERN)
+			ebpfos_mark_record(btf, t->type, records);
+	}
+	/* Member IDs can precede their parent. Reach the fixed point once
+	 * for all byte views at this entry, without recursive descent.
+	 */
+	do {
+		changed = false;
+		for_each_set_bit(id, records, n) {
+			const struct btf_type *t = btf_type_by_id(btf, id);
+			const struct btf_member *m;
+			u32 i;
+
+			for_each_member(i, t, m)
+				changed |= ebpfos_mark_record(btf, m->type, records);
+		}
+	} while (changed);
+	return records;
+}
+
 /* Check the direct entry before interpreting any instruction. Read-only
  * access still needs the right record. A byte window can narrow that
  * record but cannot enlarge it or authorize writes to a resident variable.
  */
 static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 				   const struct bpf_subprog_arg_info *arg,
-				   struct bpf_reg_state *reg)
+				   struct bpf_reg_state *reg, unsigned long **records)
 {
 	const struct bpf_prog_aux *aux = env->prog->aux;
 	const struct btf *btf = aux->attach_btf;
 	const struct btf_type *proto, *ptr, *record, *qual;
 	enum bpf_type_flag flags = 0;
 	bool nominal = base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID;
-	u32 id, n;
+	u32 id;
 
 	if (!aux->ebpfos_component || aux->safety_policy != BPF_POLICY_SAFE ||
 	    !bpf_native_func_entry(env->prog))
@@ -26460,27 +26505,13 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 	if (!btf_type_is_struct(record) || (reg->type & MEM_RDONLY))
 		return 0;
 
-	n = btf_nr_types(btf);
-	for (id = btf_named_start_id(btf, false); id < n; id++) {
-		const struct btf_type *t = btf_type_by_id(btf, id);
-		const struct btf_var *var;
-
-		if (!t || !btf_type_is_var(t))
-			continue;
-		var = (const struct btf_var *)(t + 1);
-		if (var->linkage == BTF_VAR_GLOBAL_EXTERN)
-			continue;
-		/* A global array owns its elements, including nested arrays.
-		 * Follow only inline storage, never a pointer to a record.
-		 */
-		t = btf_type_skip_modifiers(btf, t->type, NULL);
-		while (t && btf_type_is_array(t) && btf_array(t)->nelems)
-			t = btf_type_skip_modifiers(btf, btf_array(t)->type, NULL);
-		if (t == record) {
-			reg->type |= MEM_RDONLY;
-			break;
-		}
+	if (!*records) {
+		*records = ebpfos_resident_records(btf);
+		if (!*records)
+			return -ENOMEM;
 	}
+	if (test_bit(id, *records))
+		reg->type |= MEM_RDONLY;
 	return 0;
 unbound:
 	if (nominal)
@@ -26490,6 +26521,7 @@ unbound:
 
 static int do_check_common(struct bpf_verifier_env *env, int subprog)
 {
+	unsigned long *records __free(bitmap) = NULL;
 	bool pop_log = !(env->log.level & BPF_LOG_LEVEL2);
 	struct bpf_subprog_info *sub = subprog_info(env, subprog);
 	struct bpf_prog_aux *aux = env->prog->aux;
@@ -26689,7 +26721,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			}
 			if (!subprog && (base_type(arg->arg_type) == ARG_PTR_TO_MEM ||
 					 base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID)) {
-				ret = ebpfos_check_entry_arg(env, ai, arg, reg);
+				ret = ebpfos_check_entry_arg(env, ai, arg, reg, &records);
 				if (ret)
 					goto out;
 			}
