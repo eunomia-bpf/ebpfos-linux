@@ -1458,9 +1458,11 @@ static void notrace __bpf_prog_exit_body(struct bpf_prog *prog, u64 start,
 {
 	bpf_reset_run_ctx(run_ctx->saved_run_ctx);
 	/* Only the per-CPU statistics update needs a CPU pin. */
-	preempt_disable_notrace();
-	update_prog_stats(prog, start);
-	preempt_enable_notrace();
+	if (static_branch_unlikely(&bpf_stats_enabled_key)) {
+		preempt_disable_notrace();
+		__update_prog_stats(prog, start);
+		preempt_enable_notrace();
+	}
 }
 
 bpf_trampoline_enter_t bpf_trampoline_enter(const struct bpf_prog *prog)

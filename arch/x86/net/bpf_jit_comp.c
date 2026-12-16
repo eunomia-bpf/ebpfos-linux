@@ -11,6 +11,7 @@
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/bpf.h>
+#include <linux/bpf_verifier.h>
 #include <linux/memory.h>
 #include <linux/module.h>
 #include <linux/sort.h>
@@ -3835,7 +3836,11 @@ static int invoke_bpf_prog(const struct btf_func_model *m, u8 **pprog,
 	int ctx_cookie_off = offsetof(struct bpf_tramp_run_ctx, bpf_cookie);
 	struct bpf_prog *p = l->link.prog;
 	u64 cookie = l->cookie;
-	bool check_return = p->expected_attach_type != BPF_TRACE_REPLACE;
+	/* Only the recursive enter hooks can return zero. Keep the same
+	 * predicate as bpf_trampoline_enter(), including private stacks.
+	 */
+	bool check_return = p->expected_attach_type != BPF_TRACE_REPLACE &&
+			    bpf_prog_check_recur(p);
 
 	/* mov rdi, cookie */
 	emit_mov_imm64(&prog, BPF_REG_1, (long) cookie >> 32, (u32) (long) cookie);
