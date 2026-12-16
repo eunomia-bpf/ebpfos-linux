@@ -9271,6 +9271,26 @@ static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off
 	       parse_option_str(ebpfos_safe_writes, path);
 }
 
+static struct ebpfos_percpu_atomic *percpu_atomics __ro_after_init;
+
+#ifdef CONFIG_EBPFOS
+void __init ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule)
+{
+	rule->next = percpu_atomics;
+	percpu_atomics = rule;
+}
+#endif
+
+static bool resident_percpu_atomic(int off)
+{
+	const struct ebpfos_percpu_atomic *rule;
+
+	for (rule = percpu_atomics; rule; rule = rule->next)
+		if ((unsigned long)rule->field - (unsigned long)__per_cpu_start == off)
+			return true;
+	return false;
+}
+
 /* Only a resident single-instruction update may change preemption depth.
  * Keep its owner distinct from ordinary preemption kfuncs across calls.
  */
@@ -9321,7 +9341,8 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	 * A field grant cannot borrow the caller's preemption protection.
 	 */
 	if (cpu) {
-		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1))
+		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1 ||
+			       !resident_percpu_atomic(off)))
 			return false;
 	} else if (!is_trusted_reg(reg) && !local_counter) {
 		return false;

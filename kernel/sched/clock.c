@@ -54,6 +54,7 @@
  *
  */
 
+#include <linux/ebpfos.h>
 #include <linux/sched/clock.h>
 #include "sched.h"
 
@@ -208,6 +209,13 @@ notrace static void __sched_clock_gtod_offset(void)
 
 void __init sched_clock_init(void)
 {
+#ifdef CONFIG_EBPFOS
+	static struct ebpfos_percpu_atomic clock_word __ro_after_init = {
+		.field = &sched_clock_data.clock,
+	};
+
+	ebpfos_register_percpu_atomic(&clock_word);
+#endif
 	/*
 	 * Set __gtod_offset such that once we mark sched_clock_running,
 	 * sched_clock_tick() continues where sched_clock() left off.

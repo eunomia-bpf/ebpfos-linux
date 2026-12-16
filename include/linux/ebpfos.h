@@ -4,6 +4,7 @@
 
 #include <linux/bits.h>
 #include <linux/types.h>
+#include <asm/percpu.h>
 
 #define EBPFOS_COMPONENT_CALL_ABI_ID 0x454243414c4c0001ULL
 #define EBPFOS_COMPONENT_CALL_ABI_VERSION 1U
@@ -33,6 +34,12 @@ struct ebpfos_component_call_frame {
 struct ebpfos_counted_array {
 	u32 count_off, limit, stride, word_off;
 	const char *count_grant;
+};
+
+/* A subsystem owns the exact per-CPU word eligible for compare-exchange. */
+struct ebpfos_percpu_atomic {
+	const u64 __percpu *field;
+	struct ebpfos_percpu_atomic *next;
 };
 
 /* A positive key pins the first word of each possible CPU's record. */
@@ -67,6 +74,7 @@ static inline int ebpfos_preempt_delta(const struct bpf_kop *kop, u64 payload) {
 #endif
 
 #ifdef CONFIG_EBPFOS
+void ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule);
 void ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule);
 void ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count);
 bool ebpfos_native_kfunc(u32 id);
