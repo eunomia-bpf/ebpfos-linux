@@ -9417,7 +9417,9 @@ static void resident_count_load(struct bpf_verifier_env *env, const struct bpf_r
 	if (!array || src->resident_path != EXT4_ORPHAN_INFO || frame->subprogno ||
 	    src->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | MEM_RDONLY) ||
 	    src->btf != btf_vmlinux || !tnum_equals_const(src->var_off, 0) ||
-	    off != array->count_off || size != sizeof(u32) || ebpfos_safe_writes ||
+	    off != array->count_off || size != sizeof(u32) ||
+	    (ebpfos_safe_writes &&
+	     parse_option_str(ebpfos_safe_writes, "ext4_orphan_info.of_blocks")) ||
 	    env->prog->insnsi[env->insn_idx].code != (BPF_LDX | BPF_MEM | BPF_W))
 		return;
 
