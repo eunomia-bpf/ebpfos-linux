@@ -203,6 +203,43 @@ static inline unsigned long *bt_stack_mask(struct backtrack_state *bt)
 	return bt->stack_masks[bt->frame];
 }
 
+/* A separately verified native callee starts with its named arguments
+ * already in the incoming frame. Only their scalar spills can terminate
+ * a stack dependency here. Locals and outgoing arguments still need stores.
+ */
+static bool bt_mark_native_inputs(struct bpf_verifier_env *env, struct bpf_func_state *frame,
+				  struct backtrack_state *bt, bool *changed)
+{
+	const struct bpf_subprog_info *sub = &env->subprog_info[frame->subprogno];
+	const struct bpf_native_abi *abi = &sub->native_abi;
+	u32 end, i;
+
+	if (bitmap_empty(bt_stack_mask(bt), BPF_STACK_REG_SLOTS))
+		return true;
+	if (!sub->native_frame || !sub->native_arg_in || bt->frame)
+		return false;
+	end = sub->native_local_stack + round_up(sub->native_arg_out, 8) +
+	      round_up(sub->native_arg_in, 8);
+	for (i = 0; i < sub->arg_cnt; i++) {
+		const struct bpf_native_arg *arg = &abi->args[i + abi->result_buffer];
+		u32 spi;
+
+		if (arg->reg >= 0 || sub->args[i].arg_type != ARG_ANYTHING ||
+		    !IS_ALIGNED(arg->stack_offset, BPF_REG_SIZE) ||
+		    arg->stack_offset >= sub->native_arg_in)
+			continue;
+		spi = bpf_get_spi((s32)arg->stack_offset - (s32)end);
+		if (spi >= frame->allocated_stack / BPF_REG_SIZE ||
+		    !test_bit(spi, bt_stack_mask(bt)) ||
+		    !bpf_is_spilled_scalar_reg(&frame->stack[spi]))
+			continue;
+		frame->stack[spi].spilled_ptr.precise = true;
+		bt_clear_frame_slot(bt, 0, spi);
+		*changed = true;
+	}
+	return bitmap_empty(bt_stack_mask(bt), BPF_STACK_REG_SLOTS);
+}
+
 static inline bool bt_is_reg_set(struct backtrack_state *bt, u32 reg)
 {
 	return bt->reg_masks[bt->frame] & (1 << reg);
@@ -821,16 +858,14 @@ int bpf_mark_chain_precision(struct bpf_verifier_env *env,
 		}
 
 		if (last_idx < 0) {
-			/* we are at the entry into subprog, which
-			 * is expected for global funcs, but only if
-			 * requested precise registers are R1-R5
-			 * (which are global func's input arguments)
+			/* At independent function entry only input arguments
+			 * can remain in the precision chain.
 			 */
 			if (st->curframe == 0 &&
 			    st->frame[0]->subprogno > 0 &&
 			    st->frame[0]->callsite == BPF_MAIN_FUNC &&
-			    bitmap_empty(bt_stack_mask(bt), BPF_STACK_REG_SLOTS) &&
-			    (bt_reg_mask(bt) & ~BPF_REGMASK_ARGS) == 0) {
+			    (bt_reg_mask(bt) & ~BPF_REGMASK_ARGS) == 0 &&
+			    bt_mark_native_inputs(env, st->frame[0], bt, changed)) {
 				bitmap_from_u64(mask, bt_reg_mask(bt));
 				for_each_set_bit(i, mask, 32) {
 					reg = &st->frame[0]->regs[i];

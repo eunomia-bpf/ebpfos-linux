@@ -9165,14 +9165,13 @@ static bool has_owned_scalar_contract(struct bpf_verifier_env *env,
 static int check_owned_scalar_access(struct bpf_verifier_env *env,
 				     struct bpf_reg_state *regs, int regno,
 				     int off, int size, enum bpf_access_type atype,
-				     int value_regno, bool *handled)
+				     int value_regno, u64 stored_max, bool *handled)
 {
 	struct bpf_reg_state *reg = regs + regno;
 	struct bpf_reg_state source = *reg;
 	u32 id = reg->btf_id, bytes, begin, end;
 	const struct btf_type *t;
 	bool owned;
-	int err;
 
 	if (!is_trusted_reg(reg) || size <= 0 ||
 	    reg->type & (PTR_UNTRUSTED | PTR_MAYBE_NULL | MEM_USER | MEM_PERCPU) ||
@@ -9204,9 +9203,7 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 		return 0;
 	if (atype == BPF_READ && value_regno >= 0) {
 		mark_reg_unknown(env, regs, value_regno);
-		err = check_btf_field_ranges(env, regs, regno, off, size, atype, value_regno, &source);
-		if (err)
-			return err;
+		check_btf_field_ranges(env, &source, off, size, &regs[value_regno], stored_max);
 	}
 	*handled = true;
 	return 0;
@@ -9337,6 +9334,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	u32 btf_id = 0;
 	bool owned_scalar = false;
 	struct bpf_reg_state source = *reg;
+	u64 stored_max = U64_MAX;
 	int access_off = off;
 	bool array_access = false;
 	/* True when option A admitted this load because no BTF field view
@@ -9396,13 +9394,13 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		return check_btf_global_access(env, regs, regno, off, size, atype, value_regno);
 	}
 
-	if (atype == BPF_WRITE) {
-		ret = check_btf_field_ranges(env, regs, regno, off, size, atype, value_regno, NULL);
+	if (atype == BPF_READ && value_regno >= 0) {
+		ret = btf_private_store_bound(env, reg, &stored_max);
 		if (ret)
 			return ret;
 	}
 	ret = check_owned_scalar_access(env, regs, regno, off, size, atype,
-					value_regno, &owned_scalar);
+					value_regno, stored_max, &owned_scalar);
 	if (ret || owned_scalar)
 		return ret;
 
@@ -9517,11 +9515,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		if (ret < 0)
 			return ret;
 		if (regs[value_regno].type == SCALAR_VALUE) {
-			ret = check_btf_field_ranges(env, regs, regno, access_off,
-						     size, atype, value_regno,
-						     &source);
-			if (ret)
-				return ret;
+			check_btf_field_ranges(env, &source, access_off, size,
+					       &regs[value_regno], stored_max);
 			/* The same rule the positive path applies below: a full
 			 * word read from kernel memory outside every field view
 			 * is an address the kernel supplies, so a compiled
@@ -9722,10 +9717,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		if (ret < 0)
 			return ret;
 		if (regs[value_regno].type == SCALAR_VALUE) {
-			ret = check_btf_field_ranges(env, regs, regno,
-					access_off, size, atype, value_regno, &source);
-			if (ret)
-				return ret;
+			check_btf_field_ranges(env, &source, access_off, size,
+					       &regs[value_regno], stored_max);
 			/* A full-word read of kernel memory is an address the
 			 * kernel supplies; a compiled definition may dereference
 			 * it, as the native function did.
@@ -13313,9 +13306,25 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	struct bpf_stack_state *slot;
 	s64 off;
 	int err;
+	bool safe = env->prog->aux->safety_policy == BPF_POLICY_SAFE;
 	bool zero = true;
 
+	/* The saved scalar describes a particular outgoing slot. It cannot
+	 * justify a range for adjacent storage or missing high bytes.
+	 */
+	if (safe && (!sub->native_frame || sp->type != PTR_TO_STACK ||
+		     sp->frameno != frame->frameno || sp->native_stack_region != 1 ||
+		     !tnum_is_const(sp->var_off) ||
+		     sp->var_off.value != -(s64)(sub->native_local_stack +
+						 round_up(sub->native_arg_out, 8)) ||
+		     !IS_ALIGNED(sp->var_off.value + arg->stack_offset, BPF_REG_SIZE) ||
+		     input_bytes > BPF_REG_SIZE ||
+		     (u64)arg->stack_offset + input_bytes > sub->native_arg_out))
+		return -EACCES;
+
 	err = check_stack_access_within_bounds(env, BPF_REG_ARG_SP, arg->stack_offset, input_bytes, BPF_READ);
+	if (err && safe)
+		return err;
 	off = (s64)sp->var_off.value + arg->stack_offset;
 	/* A slot the frame never grew to has no recorded value. */
 	if (off >= 0 || -off > frame->allocated_stack) {
@@ -13328,6 +13337,8 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	for (u32 byte = 0; byte < input_bytes; byte++) {
 		u8 type = slot->slot_type[7 - byte];
 
+		if (safe && bpf_is_spilled_reg(slot) && type != STACK_SPILL)
+			return -EACCES;
 		if (type != STACK_ZERO) zero = false;
 	}
 	native_value_scope(env, scope, regno);
@@ -13746,14 +13757,19 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				continue;
 			}
 			if (location->reg < 0) {
-				if (arg->arg_type != ARG_ANYTHING) {
-					ret = native_stack_arg_at(env, location, &temporary, 13,
-						native_named_input_bytes(btf, location));
-					if (ret) return ret;
-					regno = 13;
-					goto native_argument;
+				u32 bytes = native_named_input_bytes(btf, location);
+
+				if (arg->arg_type == ARG_ANYTHING) {
+					if (!arg->has_scalar_max || env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+						continue;
+					if ((u64)location->stack_offset + bytes > sub->native_arg_in)
+						return -EACCES;
 				}
-				continue;
+				ret = native_stack_arg_at(env, location, &temporary, 13, bytes);
+				if (ret)
+					return ret;
+				regno = 13;
+				goto native_argument;
 			}
 			regno = bpf_arg_regno(location->reg);
 		}
@@ -25935,21 +25951,6 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 		ret = btf_prepare_func_args(env, subprog);
 		if (ret)
 			goto out;
-		/* Callback entry registers are supplied by helper-specific ABIs,
-		 * which do not establish this ordinary global-call precondition.
-		 */
-		if (sub->is_cb || subprog_is_exc_cb(env, subprog)) {
-
-
-
-			for (i = 0; i < sub->arg_cnt; i++) {
-
-
-
-
-			}
-		}
-
 		if (subprog_is_exc_cb(env, subprog)) {
 			state->frame[0]->in_exception_callback_fn = true;
 
@@ -26013,9 +26014,15 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			}
 			bool stacked = location && location->reg < 0;
 			struct bpf_reg_state saved_temp = regs[13];
+			/* Only ordinary subprogram calls check arg:max at each caller.
+			 * A native entry or callback must prove its own input range.
+			 */
+			bool bounded = sub->args[ai].has_scalar_max &&
+				(aux->safety_policy != BPF_POLICY_SAFE ||
+				 (subprog && !sub->is_cb && !subprog_is_exc_cb(env, subprog)));
 
 			if (stacked && sub->args[ai].arg_type == ARG_ANYTHING &&
-			    !sub->args[ai].has_scalar_max &&
+			    !bounded &&
 			    native_named_input_bytes(env->prog->aux->btf, location) != 4)
 				continue;
 
@@ -26033,7 +26040,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			} else if (arg->arg_type == ARG_ANYTHING) {
 				reg->type = SCALAR_VALUE;
 				mark_reg_unknown(env, regs, i);
-				if (arg->has_scalar_max) {
+				if (bounded) {
 					/* Every ordinary caller checked this C value range.
 					 * Keep its identity for byte-count pairings; the input
 					 * width below independently restricts physical reads.
@@ -26102,7 +26109,10 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 					location->type_id, NULL), &sign);
 
 				coerce_reg_to_size(reg, 4);
-				if (bits < 32) {
+				/* A checked maximum bounds the promoted word. Replacing it
+				 * with the source type's range can lose that proof.
+				 */
+				if (bits < 32 && !(bounded && aux->safety_policy == BPF_POLICY_SAFE)) {
 					if (sign) {
 						reg->s32_min_value = -(1 << (bits - 1));
 						reg->s32_max_value = (1 << (bits - 1)) - 1;
