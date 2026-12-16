@@ -26400,6 +26400,12 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 		verbose(env, "safe policy: arg#%u requires a resident pointer parameter\n", index);
 		return -EACCES;
 	}
+	/* Record identity and byte bounds do not establish address space. */
+	if ((kfunc_pointer_flags(btf, ptr) ^ reg->type) & (MEM_USER | MEM_PERCPU)) {
+		verbose(env, "safe policy: arg#%u address space differs from resident pointer\n",
+			index);
+		return -EACCES;
+	}
 	record = btf_type_skip_modifiers(btf, ptr->type, &id);
 	if (btf_type_is_struct(record)) {
 		if (nominal && (arg->btf != btf || arg->btf_id != id ||
