@@ -44,6 +44,9 @@ enum resident_path {
 	EXT4_DESCRIPTOR,
 	EXT4_GEOMETRY,
 	EXT4_DISK,
+	EXT4_ORPHAN_SB,
+	EXT4_ORPHAN_INFO,
+	EXT4_ORPHAN_ARRAY,
 	LOCKED_RQ,
 	TCP_ACK,
 	TCP_ACK_NET,
@@ -432,6 +435,12 @@ struct bpf_func_state {
 	/* Exact caller stack address required at exit. Zero offset disables it. */
 	u32 result_stack_frame;
 	s32 result_stack_off;
+
+	/* regs[remaining_reg - 1] + consumed is the resident array count.
+	 * Zero remaining_reg means no relation is known.
+	 */
+	u8 remaining_reg;
+	u32 consumed;
 
 	/* The following fields should be last. See copy_func_state() */
 	/* The state of the stack. Each element of the array describes BPF_REG_SIZE

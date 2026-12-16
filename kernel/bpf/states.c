@@ -938,6 +938,15 @@ static bool func_states_equal(struct bpf_verifier_env *env, struct bpf_func_stat
 	u16 live_regs = env->insn_aux_data[insn_idx].live_regs_before;
 	u16 i;
 
+	/* The count is an implicit input to each array read, even if the
+	 * instruction itself names only the cursor.
+	 */
+	if (old->remaining_reg != cur->remaining_reg || old->consumed != cur->consumed)
+		return false;
+	if (old->remaining_reg &&
+	    !regs_exact(&old->regs[old->remaining_reg - 1],
+			&cur->regs[cur->remaining_reg - 1], &env->idmap_scratch))
+		return false;
 	if (old->callback_depth > cur->callback_depth)
 		return false;
 	if (old->inherited_rcu_locks != cur->inherited_rcu_locks)

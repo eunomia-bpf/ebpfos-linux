@@ -1,6 +1,7 @@
 /*
  * Ext4 orphan inode handling
  */
+#include <linux/bpf_resident.h>
 #include <linux/fs.h>
 #include <linux/quotaops.h>
 #include <linux/buffer_head.h>
@@ -9,6 +10,18 @@
 #include "ext4_jbd2.h"
 
 #define EXT4_MAX_ORPHAN_FILE_BLOCKS 512
+
+/* ext4_init_orphan_info allocates exactly of_blocks records before the
+ * mounted filesystem can be queried. Neither member changes until teardown.
+ */
+#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_EXT4_FS)
+const struct bpf_resident_array ext4_orphan_blocks = {
+	.count_off = offsetof(struct ext4_sb_info, s_orphan_info.of_blocks),
+	.pointer_off = offsetof(struct ext4_sb_info, s_orphan_info.of_binfo),
+	.stride = sizeof(struct ext4_orphan_block),
+	.max_count = EXT4_MAX_ORPHAN_FILE_BLOCKS,
+};
+#endif
 
 static int ext4_orphan_file_add(handle_t *handle, struct inode *inode)
 {
