@@ -35,6 +35,14 @@ struct ebpfos_counted_array {
 	const char *count_grant;
 };
 
+/* A positive key pins the first word of each possible CPU's record. */
+struct ebpfos_percpu_borrow {
+	const void *enabled, *slot, *offsets;
+	const char *target;
+	u32 size;
+	struct ebpfos_percpu_borrow *next;
+};
+
 /* Built-in owners register live fields before the end of kernel init.
  * A private pointer requires the resident function's namespace at entry.
  */
@@ -52,6 +60,7 @@ struct ebpfos_borrow {
 	.offset = offsetof(struct type, member)
 
 #ifdef CONFIG_EBPFOS
+void ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule);
 void ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count);
 bool ebpfos_native_kfunc(u32 id);
 #else

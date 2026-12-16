@@ -8,6 +8,7 @@
  */
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
+#include <linux/ebpfos.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/percpu.h>
@@ -363,6 +364,19 @@ struct arch_hybrid_cpu_scale {
 
 static struct arch_hybrid_cpu_scale __percpu *arch_cpu_scale;
 
+#ifdef CONFIG_EBPFOS
+/* The allocation is permanent once the key is enabled. */
+static struct ebpfos_percpu_borrow capacity_borrow __ro_after_init = {
+	.enabled = &arch_hybrid_cap_scale_key.key.enabled,
+	.slot = &arch_cpu_scale,
+	.offsets = __per_cpu_offset,
+	.target = "arch_hybrid_cpu_scale",
+	.size = sizeof(struct arch_hybrid_cpu_scale),
+};
+static_assert(offsetof(struct arch_hybrid_cpu_scale, capacity) == 0);
+static_assert(sizeof_field(struct arch_hybrid_cpu_scale, capacity) == sizeof(u64));
+#endif
+
 /**
  * arch_enable_hybrid_capacity_scale() - Enable hybrid CPU capacity scaling
  *
@@ -536,6 +550,9 @@ fallback:
 
 static int __init bp_init_aperfmperf(void)
 {
+#if defined(CONFIG_EBPFOS) && defined(CONFIG_X86_64) && defined(CONFIG_SMP)
+	ebpfos_register_percpu_borrow(&capacity_borrow);
+#endif
 	if (!cpu_feature_enabled(X86_FEATURE_APERFMPERF))
 		return 0;
 

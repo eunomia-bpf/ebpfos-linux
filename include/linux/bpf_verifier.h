@@ -43,6 +43,8 @@ enum resident_path {
 	RESIDENT_ENTRY,
 	RESIDENT_FIELD,
 	RESIDENT_CURSOR,
+	RESIDENT_DISPLACEMENT,
+	RESIDENT_CPU_WORD,
 	RESIDENT_CALLBACK,
 	RESIDENT_CALLBACK_FIELD,
 	RESIDENT_PERCPU,
@@ -669,6 +671,7 @@ struct bpf_insn_aux_data {
 				u32 mem_size;	/* mem_size for non-struct typed var */
 			};
 			u8 mem_stable;
+			bool resident_var;
 		} btf_var;
 		/* if instruction is a call to bpf_loop this field tracks
 		 * the state of the relevant registers to make decision about inlining
