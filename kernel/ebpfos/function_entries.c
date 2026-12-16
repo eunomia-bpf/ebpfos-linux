@@ -111,18 +111,17 @@ static int entry_program_address(struct btf *btf, u32 prototype,
  bool task, unsigned long *target)
 {
  const struct bpf_prog_aux *aux = program->aux;
- bool writer = bpf_native_func_entry(program) && aux->safety_policy == BPF_POLICY_SAFE &&
-               aux->ebpfos_field_access_cnt;
+ bool safe_entry = bpf_native_func_entry(program) && aux->safety_policy == BPF_POLICY_SAFE;
 
  if (aux->ebpfos_warn_target &&
      (btf != bpf_get_btf_vmlinux() || source_name || !function ||
       function != btf_type_by_id(btf, aux->ebpfos_warn_target)))
   return -EACCES;
- /* A field request belongs to the root checked at load. Direct entries
-  * retain their resident function. A table checked against a prototype
-  * must retain that exact slot prototype, even for a named method.
+ /* Both read bounds and field writes depend on the root checked at load.
+  * Keep its resident function, or its exact slot prototype for a table
+  * checked without a function, even when the method has a name.
   */
- if (writer) {
+ if (safe_entry) {
   const struct btf_type *bound;
 
   if (!btf || btf != aux->attach_btf || !aux->attach_btf_id)
@@ -139,7 +138,7 @@ static int entry_program_address(struct btf *btf, u32 prototype,
  }
  *target = (unsigned long)program->bpf_func;
  entry_export(btf, prototype, function, name, source_name, program, target);
- if (writer && *target != (unsigned long)program->bpf_func)
+ if (safe_entry && *target != (unsigned long)program->bpf_func)
   return -EACCES;
  return 0;
 }
