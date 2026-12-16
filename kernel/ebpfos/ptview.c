@@ -106,15 +106,17 @@ static void refresh_text_view(struct ebpfos_ptview *view)
  } while (sequence != READ_ONCE(text_stop_sequence));
  raw_spin_unlock_irqrestore(&text_views_lock, flags);
 }
-struct ptview_table { struct list_head node; void *page; };
+struct ptview_slot {
+ pgd_t original, selected;
+ unsigned int index;
+};
 struct ptview_mm {
  struct ebpfos_ptview *view;
  struct list_head tables;
- pgd_t *root;
- DECLARE_BITMAP(changed, PTRS_PER_PGD);
- pgd_t original[PTRS_PER_PGD];
  void (*release)(void *);
  void *lease;
+ unsigned int count;
+ struct ptview_slot slots[];
 };
 
 unsigned long ebpfos_ptview_symbol(const char *name) { return kallsyms_lookup_name(name); }
@@ -245,13 +247,13 @@ struct ebpfos_ptview *ebpfos_ptview_compose(struct ebpfos_ptview **views, unsign
 }
 static void free_mapping(struct ptview_mm *binding)
 {
- struct ptview_table *table, *next;
+ struct page *table, *next;
  struct module *owner;
  if (!binding) return;
- list_for_each_entry_safe(table, next, &binding->tables, node) {
-  free_page((unsigned long)table->page);kfree(table);
+ list_for_each_entry_safe(table, next, &binding->tables, lru) {
+  list_del(&table->lru);
+  __free_page(table);
  }
- free_page((unsigned long)binding->root);
  owner = binding->view->owner;
  ebpfos_ptview_put(binding->view);
  if (binding->release) binding->release(binding->lease);
@@ -260,29 +262,49 @@ static void free_mapping(struct ptview_mm *binding)
 
 static void *copy_table(struct ptview_mm *binding, void *source)
 {
- struct ptview_table *table;
- /* Reuse a previously copied path when changes share a page-table page. */
- list_for_each_entry(table, &binding->tables, node) if (table->page == source) return source;
- table = kmalloc(sizeof(*table), GFP_KERNEL);
+ struct page *table;
+ /* Private copies are ordinary, non-LRU pages owned by this binding. */
+ list_for_each_entry(table, &binding->tables, lru)
+  if (page_address(table) == source) return source;
+ table = alloc_page(GFP_KERNEL);
  if (!table) return NULL;
- table->page = (void *)__get_free_page(GFP_KERNEL);
- if (!table->page) {kfree(table);return NULL;}
- memcpy(table->page, source, PAGE_SIZE);list_add(&table->node, &binding->tables);
- return table->page;
+ copy_page(page_address(table), source);
+ list_add(&table->lru, &binding->tables);
+ return page_address(table);
 }
 
-static int map_page(struct ptview_mm *binding, const struct ptview_page *page)
+static struct ptview_slot *find_slot(struct ptview_mm *binding, unsigned int index)
+{
+ unsigned int i;
+ if (binding)
+  for (i = 0; i < binding->count; ++i)
+   if (binding->slots[i].index == index) return &binding->slots[i];
+ return NULL;
+}
+
+static int map_page(struct ptview_mm *binding, struct mm_struct *mm,
+ const struct ptview_page *page)
 {
  unsigned long address = page->address;
- pgd_t *pgd = binding->root + pgd_index(address);
+ unsigned int index = pgd_index(address);
+ struct ptview_slot *slot = find_slot(binding, index);
  pud_t *pud;
  pmd_t *pmd;
  pte_t *pte;
  void *copy;
  /* Four levels, folded p4d. Upper permission bits stay exactly as before. */
- copy = copy_table(binding, (void *)pgd_page_vaddr(*pgd));
- if (!copy) return -ENOMEM;
- set_pgd(pgd, __pgd(__pa(copy) | (pgd_val(*pgd) & ~PTE_PFN_MASK)));
+ if (!slot) {
+  struct ptview_slot *old = find_slot(mm->context.ptview, index);
+  /* Never derive the next mapping from a previous private path. */
+  slot = &binding->slots[binding->count++];
+  slot->index = index;
+  slot->original = old ? old->original : mm->pgd[index];
+  copy = copy_table(binding, (void *)pgd_page_vaddr(slot->original));
+  if (!copy) return -ENOMEM;
+  slot->selected = __pgd(__pa(copy) | (pgd_val(slot->original) & ~PTE_PFN_MASK));
+ } else {
+  copy = (void *)pgd_page_vaddr(slot->selected);
+ }
  pud = (pud_t *)copy + pud_index(address);
  copy = copy_table(binding, (void *)pud_pgtable(*pud));
  if (!copy) return -ENOMEM;
@@ -294,7 +316,6 @@ static int map_page(struct ptview_mm *binding, const struct ptview_page *page)
  pte = (pte_t *)copy + pte_index(address);
  set_pte(pte, pfn_pte(page_to_pfn(page->copy),
   __pgprot(pte_val(*pte) & ~(PTE_PFN_MASK | _PAGE_GLOBAL))));
- __set_bit(pgd_index(address), binding->changed);
  return 0;
 }
 
@@ -309,6 +330,16 @@ static void evict_lazy_borrower(void *opaque)
   switch_mm_irqs_off(mm, &init_mm, current);
 }
 
+static void install_slots(struct mm_struct *mm, struct ptview_mm *binding, bool restore)
+{
+ unsigned int i;
+ if (!binding) return;
+ for (i = 0; i < binding->count; ++i) {
+  struct ptview_slot *slot = &binding->slots[i];
+  set_pgd(mm->pgd + slot->index, restore ? slot->original : slot->selected);
+ }
+}
+
 int ebpfos_ptview_bind(struct ebpfos_ptview *view)
 {
  struct mm_struct *mm = current->mm;
@@ -320,18 +351,14 @@ int ebpfos_ptview_bind(struct ebpfos_ptview *view)
  old = mm->context.ptview;
  if ((old ? old->view : NULL) == view) goto out;
  if (view) {
-  next = kzalloc(sizeof(*next), GFP_KERNEL);
+  /* Each changed page contributes at most one distinct root slot. */
+  unsigned int capacity = min_t(unsigned int, view->count, PTRS_PER_PGD);
+  next = kzalloc(struct_size(next, slots, capacity), GFP_KERNEL);
   if (!next) {error = -ENOMEM;goto out;}
   INIT_LIST_HEAD(&next->tables);
-  next->root = (pgd_t *)__get_free_page(GFP_KERNEL);
-  if (!next->root) {kfree(next);next = NULL;error = -ENOMEM;goto out;}
   refcount_inc(&view->refs);__module_get(view->owner);next->view = view;
-  memcpy(next->root, mm->pgd, PAGE_SIZE);
-  /* Prepare from this mm's original kernel half, never another view's. */
-  if (old) for_each_set_bit(i, old->changed, PTRS_PER_PGD) next->root[i] = old->original[i];
-  memcpy(next->original, next->root, PAGE_SIZE);
   for (i = 0; i < view->count; ++i) {
-   error = map_page(next, &view->pages[i]);if (error) {free_mapping(next);goto out;}
+   error = map_page(next, mm, &view->pages[i]);if (error) {free_mapping(next);goto out;}
   }
  }
  /* A kernel thread may already have borrowed this formerly-global mm.
@@ -343,8 +370,8 @@ int ebpfos_ptview_bind(struct ebpfos_ptview *view)
  }
  /* Only root slots for changed kernel paths are published. User mappings
   * and all unaffected leaves remain the very same mappings. */
- if (old) for_each_set_bit(i, old->changed, PTRS_PER_PGD) set_pgd(mm->pgd + i, old->original[i]);
- if (next) for_each_set_bit(i, next->changed, PTRS_PER_PGD) set_pgd(mm->pgd + i, next->root[i]);
+ install_slots(mm, old, true);
+ install_slots(mm, next, false);
  WRITE_ONCE(mm->context.ptview, next);
  flush_tlb_mm(mm);
  free_mapping(old);
@@ -356,9 +383,8 @@ EXPORT_SYMBOL_GPL(ebpfos_ptview_bind);
 void ebpfos_ptview_mm_free(struct mm_struct *mm)
 {
  struct ptview_mm *old = mm->context.ptview;
- unsigned int i;
  if (!old) return;
- for_each_set_bit(i, old->changed, PTRS_PER_PGD) set_pgd(mm->pgd + i, old->original[i]);
+ install_slots(mm, old, true);
  mm->context.ptview = NULL;free_mapping(old);
 }
 
