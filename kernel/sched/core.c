@@ -8939,7 +8939,11 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	{ EBPFOS_FIELD(rq, donor), .target = "task_struct" },
 #endif
 #ifdef CONFIG_SMP
-	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu" },
+	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu",
+#ifdef CONFIG_TRACEPOINTS
+	  .trace = &resched_event,
+#endif
+	},
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	{ EBPFOS_FIELD(task_struct, thread_info.cpu), .live_arg = sched_selected_task,
 	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu",

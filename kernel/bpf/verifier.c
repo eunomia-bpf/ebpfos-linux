@@ -9490,6 +9490,47 @@ void __init ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count)
 }
 #endif
 
+static bool resident_original_insns(struct bpf_verifier_env *env, int first, int last)
+{
+	u32 i;
+
+	for (i = 0; i < env->kop_region_cnt; i++) {
+		const struct bpf_kop_region *r = &env->kop_regions[i];
+
+		if (r->start <= last && r->start + r->proof_len > first)
+			return false;
+	}
+	return true;
+}
+
+/* Direct local calls copy the checked entry registers. Do not infer
+ * the same lifetime from a subprogram prototype or callback frame.
+ */
+static bool resident_trace_owner(struct bpf_verifier_env *env,
+				 const struct bpf_reg_state *src,
+				 const struct ebpfos_cpu_trace *trace)
+{
+	const struct bpf_verifier_state *state = env->cur_state;
+	int i;
+
+	if (!trace || !trace->flag_mask || trace->calls->cnt != 1 ||
+	    trace->entry_id != env->prog->aux->attach_btf_id ||
+	    src->resident_path != RESIDENT_ENTRY || src->resident_arg ||
+	    src->type != (PTR_TO_BTF_ID | PTR_TRUSTED) || state->frame[0]->subprogno ||
+	    !resident_original_insns(env, env->insn_idx, env->insn_idx))
+		return false;
+	for (i = state->curframe; i; i--) {
+		const struct bpf_func_state *f = state->frame[i];
+		int pc = f->callsite;
+
+		if (f->in_callback_fn || f->in_async_callback_fn ||
+		    bpf_subprog_is_global(env, f->subprogno) || pc < 0 || pc >= env->prog->len ||
+		    !bpf_pseudo_call(&env->prog->insnsi[pc]) || !resident_original_insns(env, pc, pc))
+			return false;
+	}
+	return true;
+}
+
 /* Match the actual record and byte offset in vmlinux. Only an argument
  * from the native prototype or a checked callback can start a path.
  */
@@ -9502,7 +9543,7 @@ resident_rule_at(struct bpf_verifier_env *env, const struct bpf_reg_state *src,
 	const struct btf_type *record;
 	bool callback;
 
-	if (!src->resident_path || src->btf != btf_vmlinux || cur_func(env)->subprogno ||
+	if (!src->resident_path || src->btf != btf_vmlinux ||
 	    !tnum_is_const(src->var_off) || (!embedded && src->var_off.value) ||
 	    (off >= 0 && src->type & PTR_MAYBE_NULL) ||
 	    src->type & (MEM_USER | MEM_PERCPU | MEM_ALLOC | NON_OWN_REF))
@@ -9517,6 +9558,9 @@ resident_rule_at(struct bpf_verifier_env *env, const struct bpf_reg_state *src,
 		if (rule->callback != callback || (off >= 0 && rule->offset != off) ||
 		    rule->owner_size != record->size ||
 		    strcmp(rule->owner, btf_name_by_offset(btf_vmlinux, record->name_off)))
+			continue;
+		if (cur_func(env)->subprogno &&
+		    (off < 0 || embedded || !resident_trace_owner(env, src, rule->trace)))
 			continue;
 		if (embedded && (!rule->clear || rule->clear->member_off != src->var_off.value))
 			continue;
@@ -9550,19 +9594,6 @@ static bool resident_cpu_field(const struct ebpfos_borrow *rule,
 }
 
 /* A proof-only instruction cannot witness an actual load or store. */
-static bool resident_original_insns(struct bpf_verifier_env *env, int first, int last)
-{
-	u32 i;
-
-	for (i = 0; i < env->kop_region_cnt; i++) {
-		const struct bpf_kop_region *r = &env->kop_regions[i];
-
-		if (r->start <= last && r->start + r->proof_len > first)
-			return false;
-	}
-	return true;
-}
-
 /* A bounded CPU alone does not identify the locked instance. Require a
  * direct index load from the live owner, followed by the template address
  * and at most one independent register copy before per_cpu_ptr().
@@ -9777,13 +9808,7 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	dst->type = PTR_TO_BTF_ID | PTR_UNTRUSTED | MEM_RDONLY | (flags & MEM_RCU);
 	dst->btf = btf_vmlinux;
 	dst->btf_id = id;
-	/* Only a direct load from the locked first entry argument can
-	 * supply this wrapper. The pointer stays read-only and untrusted.
-	 */
-	if (rule->trace && rule->trace->entry_id == env->prog->aux->attach_btf_id &&
-	    rule->trace->calls->cnt == 1 && src->resident_path == RESIDENT_ENTRY &&
-	    !src->resident_arg && src->type == (PTR_TO_BTF_ID | PTR_TRUSTED) &&
-	    resident_original_insns(env, env->insn_idx, env->insn_idx))
+	if (resident_trace_owner(env, src, rule->trace))
 		dst->resident_trace_id = rule->trace->calls->pairs[0].id;
 	if (rule->array)
 		dst->resident_path = RESIDENT_CURSOR;
