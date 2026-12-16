@@ -13961,11 +13961,6 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	bool read_only = arg->arg_type & MEM_RDONLY;
 	int count;
 
-	if (arg->field_writer &&
-	    (reg->type != (PTR_TO_BTF_ID | PTR_TRUSTED) || reg->ref_obj_id ||
-	     reg->btf != btf_vmlinux || reg->btf_id != arg->btf_id ||
-	     !tnum_is_const(reg->var_off) || reg->var_off.value))
-		return -EACCES;
 	if (arg->has_scalar_max) {
 		if (reg->type != SCALAR_VALUE || reg->umax_value > arg->scalar_max)
 			return -EACCES;
@@ -13979,6 +13974,22 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	if (!type_may_be_null(arg->arg_type) &&
 	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
 		return -EACCES;
+	/* The type check below compares enclosing objects at offset zero.
+	 * Prove the original displacement before normalizing the copy.
+	 */
+	if (arg->field_writer || (arg->has_btf_offset &&
+				  base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
+				  (arg->arg_type & PTR_TRUSTED))) {
+		u32 offset = arg->has_btf_offset ? arg->btf_offset : 0;
+
+		if (type_may_be_null(arg->arg_type) && bpf_register_is_null(reg))
+			return 0;
+		if ((reg->type & ~PTR_MAYBE_NULL) != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
+		    reg->ref_obj_id || reg->btf != arg->btf || reg->btf_id != arg->btf_id ||
+		    !tnum_is_const(reg->var_off) || reg->var_off.value != offset ||
+		    offset >= btf_type_by_id(reg->btf, reg->btf_id)->size)
+			return -EACCES;
+	}
 	if (base_type(arg->arg_type) != ARG_PTR_TO_MEM || arg->arg_type & PTR_UNTRUSTED)
 		return 0;
 	/* A byte span proves neither user nor per-CPU address space.
