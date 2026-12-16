@@ -18,6 +18,7 @@
 #include <linux/bpf_verifier.h>
 #include <linux/filter.h>
 #include <net/netlink.h>
+#include <net/sock.h>
 #include <linux/file.h>
 #include <linux/vmalloc.h>
 #include <linux/stringify.h>
@@ -9319,6 +9320,118 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	       ebpfos_callback_array_allowed(reg, off, size);
 }
 
+/* Native preconditions belong to the resident target. The ext4 descriptor
+ * readers run with the mounted filesystem's private state; geometry readers
+ * also require its loaded disk superblock. update_rq_clock holds the rq lock
+ * across the current-task read. No fact applies to other instances of the
+ * same record, or to a component's choice of source name.
+ */
+enum resident_path {
+	RESIDENT_NONE,
+	EXT4_DESCRIPTOR,
+	EXT4_GEOMETRY,
+	EXT4_DISK,
+	LOCKED_RQ,
+	TCP_ACK,
+};
+
+static u8 resident_entry_path(struct bpf_verifier_env *env, const struct btf_type *fn,
+			      const struct btf_type *record)
+{
+	static const char *const descriptors[] = {
+		"ext4_block_bitmap", "ext4_inode_bitmap", "ext4_inode_table",
+		"ext4_free_group_clusters", "ext4_free_inodes_count", "ext4_itable_unused_count",
+	};
+	static const char *const geometry[] = {
+		"ext4_get_group_number", "ext4_get_group_no_and_offset", "ext4_orphan_file_empty",
+	};
+	const char *name = btf_name_by_offset(btf_vmlinux, fn->name_off);
+	const char *type = btf_name_by_offset(btf_vmlinux, record->name_off);
+
+	if (!btf_type_is_func(fn) || !env->prog->aux->attach_func_name ||
+	    strcmp(name, env->prog->aux->attach_func_name))
+		return RESIDENT_NONE;
+	if (!strcmp(type, "rq") && !strcmp(name, "update_rq_clock"))
+		return LOCKED_RQ;
+	if (!strcmp(type, "ext4_sb_info") && !strcmp(name, "ext4_get_stripe_size"))
+		return EXT4_DISK;
+	if (!strcmp(type, "super_block")) {
+		if (match_string(descriptors, ARRAY_SIZE(descriptors), name) >= 0)
+			return EXT4_DESCRIPTOR;
+		if (match_string(geometry, ARRAY_SIZE(geometry), name) >= 0)
+			return EXT4_GEOMETRY;
+	}
+	return RESIDENT_NONE;
+}
+
+/* Consume one exact pointer load after the resident layout walk. Preserve
+ * probe and lifetime restrictions. A non-null borrow is never a grant to
+ * write, call through the pointer, or publish at another target.
+ */
+static bool resident_pointer_load(struct bpf_verifier_env *env,
+				  const struct bpf_reg_state *src, int off, int size,
+				  const char *field, int kind, u32 id, enum bpf_type_flag flags,
+				  struct bpf_reg_state *dst)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+	u8 next = RESIDENT_NONE;
+	const char *target;
+	int type;
+
+	if (!src->resident_path || src->btf != btf_vmlinux || size != sizeof(void *) ||
+	    !tnum_is_const(src->var_off) || src->var_off.value ||
+	    src->type & (PTR_MAYBE_NULL | MEM_USER | MEM_PERCPU | MEM_ALLOC | NON_OWN_REF) ||
+	    flags & (MEM_USER | MEM_PERCPU) || cur_func(env)->subprogno ||
+	    env->prog->insnsi[env->insn_idx].code != (BPF_LDX | BPF_MEM | BPF_DW))
+		return false;
+
+	target = kind == PTR_TO_BTF_ID ?
+		btf_name_by_offset(btf_vmlinux, btf_type_by_id(btf_vmlinux, id)->name_off) : NULL;
+	switch (src->resident_path) {
+	case EXT4_DESCRIPTOR:
+	case EXT4_GEOMETRY:
+		/* EXT4_SB is the private allocation installed by ext4_fill_super.
+		 * The generic void pointer conveys no type outside this contract.
+		 */
+		if (kind != PTR_TO_MEM || off != offsetof(struct super_block, s_fs_info))
+			return false;
+		type = btf_find_by_name_kind(btf_vmlinux, "ext4_sb_info", BTF_KIND_STRUCT);
+		if (type <= 0 || !btf_type_by_id(btf_vmlinux, type)->size)
+			return false;
+		id = type;
+		if (src->resident_path == EXT4_GEOMETRY)
+			next = EXT4_DISK;
+		break;
+	case EXT4_DISK:
+		if (!field || strcmp(field, "s_es") || !target || strcmp(target, "ext4_super_block"))
+			return false;
+		break;
+	case LOCKED_RQ:
+		/* Without proxy execution, donor and curr share the same union slot. */
+		if (!target || strcmp(target, "task_struct") || !field ||
+		    (strcmp(field, "curr") &&
+		     (IS_ENABLED(CONFIG_SCHED_PROXY_EXEC) || strcmp(field, "donor"))))
+			return false;
+		break;
+	case TCP_ACK:
+		/* The callback's full socket pins its namespace. */
+		if (!IS_ENABLED(CONFIG_NET_NS) || !target || strcmp(target, "net") ||
+		    off != offsetof(struct sock, sk_net))
+			return false;
+		break;
+	default:
+		return false;
+	}
+	if (src->resident_path != TCP_ACK)
+		aux->ebpfos_resident_target = aux->attach_btf_id;
+	__mark_reg_known_zero(dst);
+	dst->type = PTR_TO_BTF_ID | PTR_UNTRUSTED | MEM_RDONLY | (flags & MEM_RCU);
+	dst->btf = btf_vmlinux;
+	dst->btf_id = id;
+	dst->resident_path = next;
+	return true;
+}
+
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs,
 				   int regno, int off, int size,
@@ -9585,6 +9698,12 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 
 		ret = btf_struct_access(&env->log, reg, off, size, atype, &btf_id, &flag, &field_name);
 	}
+
+	if (atype == BPF_READ && value_regno >= 0 && !array_access &&
+	    (ret == PTR_TO_BTF_ID || ret == PTR_TO_MEM) &&
+	    resident_pointer_load(env, reg, off, size, field_name, ret, btf_id, flag,
+				  &regs[value_regno]))
+		return 0;
 
 	/* Option A makes a kernel-pointer load probe-safe.
 	 * A source cast can read a larger record than the nominal BTF header.
@@ -10276,6 +10395,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 					regs[value_regno].btf = info.btf;
 					regs[value_regno].btf_id = info.btf_id;
 					regs[value_regno].ref_obj_id = info.ref_obj_id;
+					if (info.tcp_ack_socket && info.btf == btf_vmlinux &&
+					    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+					    env->prog->aux->ebpfos_component &&
+					    info.reg_type == (PTR_TO_BTF_ID | PTR_TRUSTED))
+						regs[value_regno].resident_path = TCP_ACK;
 				}
 				if (base_type(info.reg_type) == PTR_TO_MEM) {
 					regs[value_regno].mem_size = info.mem_size;
@@ -25879,6 +26003,11 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 		if (btf_kind(qual) == BTF_KIND_CONST)
 			reg->type |= MEM_RDONLY;
 	if (nominal) {
+		if (!index && reg == &cur_regs(env)[BPF_REG_1] &&
+		    !aux->trusted_kernel && !aux->dst_prog && __btf_type_is_struct(record) &&
+		    !(reg->type & (PTR_MAYBE_NULL | MEM_PERCPU | MEM_USER)))
+			reg->resident_path = resident_entry_path(env,
+				btf_type_by_id(btf, aux->attach_btf_id), record);
 		if (!btf_type_is_struct(record))
 			goto unbound;
 		return 0;

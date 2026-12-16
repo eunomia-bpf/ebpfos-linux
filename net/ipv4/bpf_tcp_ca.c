@@ -41,6 +41,8 @@ static int bpf_tcp_ca_init(struct btf *btf)
 	return 0;
 }
 
+static u32 prog_ops_moff(const struct bpf_prog *prog);
+
 static bool bpf_tcp_ca_is_valid_access(int off, int size,
 				       enum bpf_access_type type,
 				       const struct bpf_prog *prog,
@@ -51,9 +53,11 @@ static bool bpf_tcp_ca_is_valid_access(int off, int size,
 
 	if (base_type(info->reg_type) == PTR_TO_BTF_ID &&
 	    !bpf_type_has_unsafe_modifiers(info->reg_type) &&
-	    info->btf_id == sock_id)
-		/* promote it to tcp_sock */
+	    info->btf_id == sock_id) {
 		info->btf_id = tcp_sock_id;
+		info->tcp_ack_socket = !off && size == sizeof(void *) &&
+			prog_ops_moff(prog) == offsetof(struct tcp_congestion_ops, pkts_acked);
+	}
 
 	return true;
 }

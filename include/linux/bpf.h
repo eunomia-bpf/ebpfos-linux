@@ -1149,6 +1149,7 @@ struct bpf_insn_access_aux {
 	};
 	struct bpf_verifier_log *log; /* for verbose logs */
 	bool is_retval; /* is accessing function return value ? */
+	bool tcp_ack_socket; /* Full socket borrowed by pkts_acked. */
 };
 
 static inline void
@@ -1848,6 +1849,8 @@ struct bpf_prog_aux {
 	u32 ebpfos_field_access_cnt;
 	/* A warning grant for an entry must match the eventual native target. */
 	u32 ebpfos_warn_target;
+	/* A borrowed field is valid only at its original native entry. */
+	u32 ebpfos_resident_target;
 	void *native_seqs;
 	u32 native_seqs_size;
 	struct bpf_native_image *native_image;

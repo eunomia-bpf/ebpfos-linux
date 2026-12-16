@@ -127,6 +127,14 @@ int bpf_entry_program_address(struct btf *btf, u32 id, struct bpf_prog *program,
  bool task, unsigned long *target)
 {
  const struct btf_type *function = btf_type_by_id(btf, id);
+ if (program->aux->ebpfos_resident_target) {
+  /* Only the verified root can consume the resident argument contract. */
+  if (btf != bpf_get_btf_vmlinux() || id != program->aux->ebpfos_resident_target ||
+      (program->aux->ebpfos_warn_target && id != program->aux->ebpfos_warn_target))
+   return -EACCES;
+  *target = (unsigned long)program->bpf_func;
+  return 0;
+ }
  return entry_program_address(btf, function->type, function,
   btf_name_by_offset(btf, function->name_off), false, program, task, target);
 }
@@ -142,6 +150,7 @@ int bpf_method_program_address(struct btf *btf, u32 prototype, const char *name,
  const struct btf_type *function = NULL;
  int id = name ? btf_find_by_name_kind(btf, name, BTF_KIND_FUNC) : 0;
  bool source_name = !name;
+ if (program->aux->ebpfos_resident_target) return -EACCES;
  if (id > 0) {
   function = btf_type_by_id(btf, id);
   prototype = function->type;

@@ -131,6 +131,8 @@ struct bpf_reg_state {
 	 * a program value and every untouched scalar stay out.
 	 */
 	bool address_word;
+	/* Part of the compared register prefix, cleared on reinitialization. */
+	u8 resident_path;
 	struct tnum var_off;
 	/* Used to determine if any memory access using this register will
 	 * result in a bad access.
