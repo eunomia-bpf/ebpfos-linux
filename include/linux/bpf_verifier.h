@@ -553,6 +553,7 @@ struct bpf_verifier_state {
 	u32 acquired_refs;
 	u32 active_locks;
 	u32 active_preempt_locks;
+	u32 native_preempt_frame; /* one-based owner of a per-CPU pair */
 	u32 active_irq_id;
 	u32 active_lock_id;
 	void *active_lock_ptr;

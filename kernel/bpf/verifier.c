@@ -1379,6 +1379,7 @@ static int copy_reference_state(struct bpf_verifier_state *dst, const struct bpf
 	dst->acquired_refs = src->acquired_refs;
 	dst->active_locks = src->active_locks;
 	dst->active_preempt_locks = src->active_preempt_locks;
+	dst->native_preempt_frame = src->native_preempt_frame;
 	dst->active_rcu_locks = src->active_rcu_locks;
 	dst->active_irq_id = src->active_irq_id;
 	dst->active_lock_id = src->active_lock_id;
@@ -9269,6 +9270,44 @@ static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off
 	       parse_option_str(ebpfos_safe_writes, path);
 }
 
+/* Only a resident single-instruction update may change preemption depth.
+ * Keep its owner distinct from ordinary preemption kfuncs across calls.
+ */
+static bool check_native_preempt_pair(struct bpf_verifier_env *env, int off)
+{
+	struct bpf_verifier_state *state = env->cur_state;
+	u32 owner = state->curframe + 1;
+
+	for (u32 i = 0; i < env->kop_region_cnt; i++) {
+		const struct bpf_kop_region *r = &env->kop_regions[i];
+		const struct bpf_insn *call = &r->orig[1];
+		const char *name;
+		u64 payload;
+
+		if (r->orig_len != 2 || call->off || !bpf_pseudo_kop_call(call) ||
+		    !btf_type_by_id(btf_vmlinux, call->imm) ||
+		    env->insn_idx < r->start || env->insn_idx >= r->start + r->proof_len)
+			continue;
+		name = btf_type_name(btf_vmlinux, call->imm);
+		payload = bpf_kop_sidecar_payload(&r->orig[0]);
+		if (!strcmp(name, "bpf_ebpfos_kop_percpu_area_inc32") &&
+		    payload == off && !state->active_preempt_locks) {
+			state->native_preempt_frame = owner;
+			state->active_preempt_locks++;
+			return true;
+		}
+		if (!strcmp(name, "bpf_ebpfos_kop_percpu_area_dec32") &&
+		    payload == (BIT(24) | off) && state->native_preempt_frame == owner &&
+		    state->active_preempt_locks == 1) {
+			state->native_preempt_frame = 0;
+			state->active_preempt_locks--;
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				       const struct bpf_reg_state *reg,
 				       int off, int size)
@@ -9278,7 +9317,9 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	const struct btf_member *member;
 	u32 owner = cur_func(env)->subprogno;
 	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
-	bool cpu_atomic = reg->resident_path == CPU_INSTANCE && reg->type == PTR_TO_BTF_ID &&
+	bool cpu = reg->resident_path == CPU_INSTANCE && reg->type == PTR_TO_BTF_ID;
+	bool count = cpu && size == sizeof(int) && insn->code == (BPF_STX | BPF_MEM | BPF_W);
+	bool cpu_atomic = cpu &&
 			  insn->code == (BPF_STX | BPF_ATOMIC | BPF_DW) &&
 			  insn->imm == BPF_CMPXCHG && !(off & 7);
 	bool local_counter = reg->resident_path == TCP_ACK_LOCAL &&
@@ -9287,7 +9328,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	u32 i;
 
 	if (!ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
-	    owner >= aux->func_info_cnt || (!is_trusted_reg(reg) && !local_counter && !cpu_atomic) ||
+	    owner >= aux->func_info_cnt || (!is_trusted_reg(reg) && !local_counter && !cpu_atomic && !count) ||
 	    reg->type & (MEM_RDONLY | NON_OWN_REF))
 		return false;
 
@@ -9327,7 +9368,13 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		field = kasprintf(GFP_KERNEL, "%s.%s",
 				  btf_name_by_offset(btf_vmlinux, type->name_off),
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
-		return field && parse_option_str(ebpfos_safe_writes, field);
+		if (!field || !parse_option_str(ebpfos_safe_writes, field))
+			return false;
+		if (!strcmp(field, "__percpu_layout.__preempt_count"))
+			return count && kallsyms_lookup_name("__preempt_count") ==
+				(unsigned long)__per_cpu_start + off &&
+				check_native_preempt_pair(env, off);
+		return !count;
 	}
 	return (cpu_atomic || env->prog->type == BPF_PROG_TYPE_STRUCT_OPS) &&
 	       ebpfos_nested_write_allowed(reg, off, size, cpu_atomic);
@@ -19859,7 +19906,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	} else if (preempt_disable) {
 		env->cur_state->active_preempt_locks++;
 	} else if (preempt_enable) {
-		if (env->cur_state->active_preempt_locks == 0) {
+		if (env->cur_state->native_preempt_frame || !env->cur_state->active_preempt_locks) {
 			verbose(env, "unmatched attempt to enable preemption (kernel function %s)\n", func_name);
 			return -EINVAL;
 		}
@@ -24589,6 +24636,11 @@ static int process_bpf_exit_full(struct bpf_verifier_env *env,
 				      "BPF_EXIT instruction in main prog");
 	if (err)
 		return err;
+
+	if (env->cur_state->native_preempt_frame == env->cur_state->curframe + 1) {
+		verbose(env, "safe policy: unpaired per-CPU preemption update\n");
+		return -EACCES;
+	}
 
 	/* The side effect of the prepare_func_exit which is
 	 * being skipped is that it frees bpf_func_state.
