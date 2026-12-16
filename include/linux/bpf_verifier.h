@@ -43,6 +43,10 @@ enum resident_path {
 	RESIDENT_ENTRY,
 	RESIDENT_FIELD,
 	RESIDENT_CURSOR,
+	RESIDENT_DISPLACEMENT,
+	RESIDENT_CPU_WORD,
+	RESIDENT_TEMPLATE,
+	RESIDENT_INSTANCE,
 	RESIDENT_CALLBACK,
 	RESIDENT_CALLBACK_FIELD,
 	RESIDENT_PERCPU,
@@ -545,6 +549,7 @@ struct bpf_verifier_state {
 	u32 acquired_refs;
 	u32 active_locks;
 	u32 active_preempt_locks;
+	u32 native_preempt_frame; /* one-based owner of a per-CPU pair */
 	u32 active_irq_id;
 	u32 active_lock_id;
 	void *active_lock_ptr;
@@ -669,6 +674,7 @@ struct bpf_insn_aux_data {
 				u32 mem_size;	/* mem_size for non-struct typed var */
 			};
 			u8 mem_stable;
+			bool resident_var, cpu_template;
 		} btf_var;
 		/* if instruction is a call to bpf_loop this field tracks
 		 * the state of the relevant registers to make decision about inlining
@@ -685,6 +691,7 @@ struct bpf_insn_aux_data {
 	struct btf_struct_meta *kptr_struct_meta;
 	u32 native_symbol_id; /* address-only VAR in the program's source BTF */
 	u16 kop_helper_preserve_mask; /* verifier-only KOperation helper contract */
+	s8 kop_preempt_delta; /* set only on the resident counter proof store */
 	u64 map_key_state; /* constant (32 bit) key tracking for maps */
 	int ctx_field_size; /* the ctx field size for load insn, maybe 0 */
 	u32 seen; /* this insn was processed by the verifier at env->pass_cnt */

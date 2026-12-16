@@ -6,10 +6,12 @@
 #include <linux/bpf.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
+#include <linux/ebpfos.h>
 #include <linux/filter.h>
 #include <linux/init.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#include <asm/sections.h>
 
 #ifdef CONFIG_X86_64
 #define ARITHMETIC_ROWS(X) \
@@ -156,6 +158,22 @@ ARITHMETIC_ROWS(AREA_DEFINE)
 #undef OLD_DEFINE
 #undef AREA_DEFINE
 #undef DEFINE
+
+/* Match the registered operation and the native counter together. A
+ * decrement must return the zero flag used by preempt_enable_notrace().
+ */
+int ebpfos_preempt_delta(const struct bpf_kop *kop, u64 payload)
+{
+	unsigned long off = (unsigned long)&__preempt_count - (unsigned long)__per_cpu_start;
+
+	if (off > GENMASK(23, 0))
+		return 0;
+	if (kop == &percpu_area_inc32_desc && payload == off)
+		return 1;
+	if (kop == &percpu_area_dec32_desc && payload == (BIT(24) | off))
+		return -1;
+	return 0;
+}
 
 static int __init arithmetic_register(void)
 {
