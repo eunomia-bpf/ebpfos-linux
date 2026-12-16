@@ -26584,9 +26584,19 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int m
 			reg->id = ++env->id_gen;
 	}
 	record = btf_type_skip_modifiers(btf, ptr->type, &id);
-	if (nominal && (member_off >= 0 || btf_type_is_struct(record)) &&
-	    (arg->btf != btf || arg->btf_id != id ||
-	     (arg->has_btf_offset && arg->btf_offset))) {
+	/* Read-only access still needs a resident object of the right type.
+	 * A callback has a prototype instead of a data object. Leave its
+	 * call target and argument checks to the indirect call path.
+	 */
+	if (nominal && base_type(reg->type) == PTR_TO_BTF_FUNC) {
+		if (!btf_type_is_func_proto(record)) {
+			verbose(env, "safe policy: arg#%u requires a resident callback\n", index);
+			return -EACCES;
+		}
+		goto unbound;
+	}
+	if (nominal && (!btf_type_is_struct(record) || arg->btf != btf ||
+			arg->btf_id != id || (arg->has_btf_offset && arg->btf_offset))) {
 		verbose(env, "safe policy: arg#%u does not match resident record base\n", index);
 		return -EACCES;
 	}
@@ -26621,8 +26631,6 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int m
 			if (!resident_rule(env, reg, -1))
 				reg->resident_path = RESIDENT_NONE;
 		}
-		if (!btf_type_is_struct(record))
-			goto unbound;
 		return 0;
 	}
 	if (!btf_type_is_struct(record) || (reg->type & MEM_RDONLY))
