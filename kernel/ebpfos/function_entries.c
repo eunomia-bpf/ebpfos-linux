@@ -110,22 +110,35 @@ static int entry_program_address(struct btf *btf, u32 prototype,
  const struct btf_type *function, const char *name, bool source_name, struct bpf_prog *program,
  bool task, unsigned long *target)
 {
- u32 resident = program->aux->ebpfos_resident_target;
+ const struct bpf_prog_aux *aux = program->aux;
+ bool safe_entry = bpf_native_func_entry(program) && aux->safety_policy == BPF_POLICY_SAFE;
 
- if (resident && (btf != bpf_get_btf_vmlinux() || source_name || !function ||
-                  function != btf_type_by_id(btf, resident)))
-  return -EACCES;
- if (program->aux->ebpfos_warn_target &&
+ if (aux->ebpfos_warn_target &&
      (btf != bpf_get_btf_vmlinux() || source_name || !function ||
-      function != btf_type_by_id(btf, program->aux->ebpfos_warn_target)))
+      function != btf_type_by_id(btf, aux->ebpfos_warn_target)))
   return -EACCES;
+ /* Both read bounds and field writes depend on the root checked at load.
+  * Keep its resident function, or its exact slot prototype for a table
+  * checked without a function, even when the method has a name.
+  */
+ if (safe_entry) {
+  const struct btf_type *bound;
+
+  if (!btf || btf != aux->attach_btf || !aux->attach_btf_id)
+   return -EACCES;
+  bound = btf_type_by_id(btf, aux->attach_btf_id);
+  if (!bound || (btf_type_is_func(bound) ?
+      bound != function || bound->type != prototype :
+      !btf_type_is_func_proto(bound) || aux->attach_btf_id != prototype))
+   return -EACCES;
+ }
  if (program->type == BPF_PROG_TYPE_NATIVE) {
   *target = (unsigned long)program->bpf_func;
   return 0;
  }
  *target = (unsigned long)program->bpf_func;
  entry_export(btf, prototype, function, name, source_name, program, target);
- if (resident && *target != (unsigned long)program->bpf_func)
+ if (safe_entry && *target != (unsigned long)program->bpf_func)
   return -EACCES;
  return 0;
 }
@@ -149,11 +162,11 @@ int bpf_method_program_address(struct btf *btf, u32 prototype, const char *name,
  const struct btf_type *function = NULL;
  int id = name ? btf_find_by_name_kind(btf, name, BTF_KIND_FUNC) : 0;
  bool source_name = !name;
- if (program->aux->ebpfos_resident_target) return -EACCES;
- if (id > 0) {
+
+ if (program->aux->ebpfos_resident_target)
+  return -EACCES;
+ if (id > 0)
   function = btf_type_by_id(btf, id);
-  prototype = function->type;
- }
  if (!name && program->type != BPF_PROG_TYPE_NATIVE) {
   struct bpf_prog_aux *aux = program->aux;
   const struct btf_type *root;
