@@ -51,6 +51,14 @@ struct ebpfos_percpu_borrow {
 	struct ebpfos_percpu_borrow *next;
 };
 
+/* A locked owner may clear a slot equal to its embedded member. */
+struct ebpfos_percpu_clear {
+	const void __percpu *slot;
+	unsigned long entry;
+	u32 member_off;
+	const char *grant;
+};
+
 /* Built-in owners register live fields before the end of kernel init.
  * A private pointer requires the resident function's namespace at entry.
  */
@@ -61,6 +69,7 @@ struct ebpfos_borrow {
 	/* A built-in caller can guarantee a live argument at a specific slot. */
 	bool (*live_arg)(unsigned long address, u32 index);
 	const struct ebpfos_counted_array *array;
+	const struct ebpfos_percpu_clear *clear;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;
 };

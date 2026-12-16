@@ -8880,6 +8880,17 @@ static bool sched_selected_task(unsigned long address, u32 index)
 }
 #endif
 
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
+/* With one CFS queue per CPU, task_rq(p)->cfs is protected by the
+ * runqueue lock held across the class callback.
+ */
+static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
+	.slot = &runqueues.cfs.next,
+	.member_off = offsetof(struct task_struct, se),
+	.grant = "__percpu_layout.runqueues.cfs.next",
+};
+#endif
+
 /* Without proxy execution curr and donor occupy the same slot. */
 static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	{ EBPFOS_FIELD(rq, curr), .target = "task_struct" },
@@ -8890,7 +8901,11 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu" },
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	{ EBPFOS_FIELD(task_struct, thread_info.cpu), .live_arg = sched_selected_task,
-	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu" },
+	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu",
+#ifndef CONFIG_FAIR_GROUP_SCHED
+	  .clear = &next_buddy,
+#endif
+	},
 #endif
 #endif
 };
@@ -8899,6 +8914,9 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 static int __init migration_init(void)
 {
 #ifdef CONFIG_EBPFOS
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
+	next_buddy.entry = (unsigned long)fair_sched_class.set_next_task;
+#endif
 	ebpfos_register_borrows(rq_borrows, ARRAY_SIZE(rq_borrows));
 #endif
 	sched_cpu_starting(smp_processor_id());
