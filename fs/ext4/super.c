@@ -7515,6 +7515,10 @@ static struct ebpfos_borrow ext4_borrows[] __ro_after_init = {
 	{ EBPFOS_FIELD(ext4_inode_info, vfs_inode.i_sb), .target = "super_block" },
 	{ EBPFOS_FIELD(super_block, s_fs_info), .target = "ext4_sb_info", .entry_prefix = "ext4_" },
 	{ EBPFOS_FIELD(ext4_sb_info, s_es), .target = "ext4_super_block" },
+	{ EBPFOS_FIELD(ext4_sb_info, s_orphan_info.of_binfo), .target = "ext4_orphan_block",
+	  .count_offset = offsetof(struct ext4_sb_info, s_orphan_info.of_blocks),
+	  .count_grant = "ext4_orphan_info.of_blocks",
+	  .stride = sizeof(struct ext4_orphan_block), .max_count = EXT4_MAX_ORPHAN_FILE_BLOCKS },
 };
 #endif
 

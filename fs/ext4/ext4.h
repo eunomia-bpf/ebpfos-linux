@@ -1501,6 +1501,8 @@ static inline int ext4_inodes_per_orphan_block(struct super_block *sb)
 			sizeof(u32);
 }
 
+#define EXT4_MAX_ORPHAN_FILE_BLOCKS 512
+
 struct ext4_orphan_block {
 	atomic_t ob_free_entries;	/* Number of free orphan entries in block */
 	struct buffer_head *ob_bh;	/* Buffer for orphan block */

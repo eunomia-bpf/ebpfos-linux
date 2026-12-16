@@ -42,6 +42,7 @@ enum resident_path {
 	RESIDENT_NONE,
 	RESIDENT_ENTRY,
 	RESIDENT_FIELD,
+	RESIDENT_ARRAY,
 	RESIDENT_CALLBACK,
 	RESIDENT_CALLBACK_FIELD,
 	RESIDENT_PERCPU,
@@ -387,6 +388,13 @@ struct bpf_retval_range {
 	bool return_32bit;
 };
 
+struct bpf_resident_walk {
+	const struct ebpfos_borrow *rule;
+	u32 consumed;
+	u8 count_reg, base_reg;
+	bool cursor;
+};
+
 /* state of the program:
  * type of all registers and stack info
  */
@@ -429,6 +437,9 @@ struct bpf_func_state {
 	/* Exact caller stack address required at exit. Zero offset disables it. */
 	u32 result_stack_frame;
 	s32 result_stack_off;
+
+	/* The base register holds the owner, then its array cursor. */
+	struct bpf_resident_walk walk;
 
 	/* The following fields should be last. See copy_func_state() */
 	/* The state of the stack. Each element of the array describes BPF_REG_SIZE

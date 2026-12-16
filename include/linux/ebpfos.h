@@ -37,6 +37,11 @@ struct ebpfos_borrow {
 	u32 owner_size, offset;
 	const char *entry_prefix, *cpu_grant;
 	bool callback, percpu;
+	/* A positive count pins that many initialized records until return.
+	 * The bound limits verification work, never the allocation extent.
+	 */
+	const char *count_grant;
+	u32 count_offset, max_count, stride;
 	struct ebpfos_borrow *next;
 };
 
