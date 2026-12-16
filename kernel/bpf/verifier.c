@@ -13874,8 +13874,13 @@ static int native_record_arg(struct bpf_verifier_env *env, struct btf *btf,
  return 0;
 }
 
+static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int member_off,
+				   const struct bpf_subprog_arg_info *arg,
+				   struct bpf_reg_state *reg, unsigned long **records);
+
 static int init_native_record_arg(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
-                                  struct bpf_func_state *frame, const struct bpf_native_arg *arg)
+                                  struct bpf_func_state *frame, const struct bpf_native_arg *arg,
+                                  int entry_arg)
 {
  u32 reg_index = 0;
  for (u32 offset = 0; offset < arg->size; offset += 8) {
@@ -13916,9 +13921,16 @@ static int init_native_record_arg(struct bpf_verifier_env *env, struct bpf_subpr
   reg->type = base_type(info.arg_type) == ARG_PTR_TO_BTF_ID ? PTR_TO_BTF_ID | PTR_TRUSTED : PTR_TO_MEM;
   reg->type |= info.arg_type & (MEM_USER | MEM_PERCPU | MEM_RDONLY);
   if (base_type(reg->type) == PTR_TO_BTF_ID) {
-   reg->btf = bpf_get_btf_vmlinux();reg->btf_id = info.btf_id;
+   info.btf = bpf_get_btf_vmlinux();
+   reg->btf = info.btf;
+   reg->btf_id = info.btf_id;
   } else reg->mem_size = info.mem_size;
   reg->id = ++env->id_gen;
+  if (entry_arg >= 0) {
+   err = ebpfos_check_entry_arg(env, entry_arg, offset, &info, reg, NULL);
+   if (err)
+    return err;
+  }
  }
  return 0;
 }
@@ -26449,7 +26461,7 @@ static unsigned long *ebpfos_resident_records(const struct btf *btf)
  * access still needs the right record. A byte window can narrow that
  * record but cannot enlarge it or authorize writes to a resident variable.
  */
-static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
+static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int member_off,
 				   const struct bpf_subprog_arg_info *arg,
 				   struct bpf_reg_state *reg, unsigned long **records)
 {
@@ -26464,13 +26476,35 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 	    !bpf_native_func_entry(env->prog))
 		return 0;
 	proto = ebpfos_entry_proto(aux);
-	if (!proto || btf != btf_vmlinux)
+	if (!proto || btf != btf_vmlinux) {
+		if (member_off >= 0)
+			return -EACCES;
 		goto unbound;
+	}
 	/* A memory argument needs an actual pointer in the resident slot.
 	 * A read-only view cannot supply missing pointer provenance.
 	 */
 	ptr = index < btf_type_vlen(proto) ?
 		btf_type_skip_modifiers(btf, btf_params(proto)[index].type, NULL) : NULL;
+	if (member_off >= 0) {
+		const struct btf_type *outer = ptr;
+		const struct btf_member *m;
+		u32 i;
+
+		/* A by-value word needs a pointer at this exact byte in the
+		 * resident struct. A union does not identify its active arm.
+		 */
+		ptr = NULL;
+		if (outer && __btf_type_is_struct(outer)) {
+			for_each_member(i, outer, m) {
+				if (__btf_member_bit_offset(outer, m) != (u64)member_off * 8 ||
+				    __btf_member_bitfield_size(outer, m))
+					continue;
+				ptr = btf_type_skip_modifiers(btf, m->type, NULL);
+				break;
+			}
+		}
+	}
 	if (!ptr || !btf_type_is_ptr(ptr)) {
 		verbose(env, "safe policy: arg#%u requires a resident pointer parameter\n", index);
 		return -EACCES;
@@ -26486,7 +26520,7 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 	 * identity across copies so an actual null check refines them all.
 	 */
 	fn = btf_type_by_id(btf, aux->attach_btf_id);
-	if (is_kfunc_arg_nullable(btf, &btf_params(proto)[index]) ||
+	if (member_off >= 0 || is_kfunc_arg_nullable(btf, &btf_params(proto)[index]) ||
 	    btf_find_next_decl_tag(btf, fn, index, "arg:nullable",
 				   btf_named_start_id(btf, false) - 1) > 0) {
 		reg->type |= PTR_MAYBE_NULL;
@@ -26494,7 +26528,7 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 			reg->id = ++env->id_gen;
 	}
 	record = btf_type_skip_modifiers(btf, ptr->type, &id);
-	if (nominal && btf_type_is_struct(record) &&
+	if (nominal && (member_off >= 0 || btf_type_is_struct(record)) &&
 	    (arg->btf != btf || arg->btf_id != id ||
 	     (arg->has_btf_offset && arg->btf_offset))) {
 		verbose(env, "safe policy: arg#%u does not match resident record base\n", index);
@@ -26512,6 +26546,11 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 				index, btf_type_is_struct(record) ? "record" : "pointee");
 			return -EACCES;
 		}
+	}
+	/* Copying a pointer field proves neither ownership nor write access. */
+	if (member_off >= 0) {
+		reg->type |= MEM_RDONLY;
+		return 0;
 	}
 	for (qual = btf_type_by_id(btf, ptr->type); qual != record;
 	     qual = btf_type_by_id(btf, qual->type))
@@ -26649,7 +26688,8 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 				continue;
 
 			if (location && btf_type_is_struct(btf_type_skip_modifiers(env->prog->aux->btf, location->type_id, NULL))) {
-				ret = init_native_record_arg(env, sub, state->frame[0], location);
+				ret = init_native_record_arg(env, sub, state->frame[0], location,
+							     subprog ? -1 : ai);
 				if (ret) goto out;
 				continue;
 			}
@@ -26749,7 +26789,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			}
 			if (!subprog && (base_type(arg->arg_type) == ARG_PTR_TO_MEM ||
 					 base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID)) {
-				ret = ebpfos_check_entry_arg(env, ai, arg, reg, &records);
+				ret = ebpfos_check_entry_arg(env, ai, -1, arg, reg, &records);
 				if (ret)
 					goto out;
 			}
