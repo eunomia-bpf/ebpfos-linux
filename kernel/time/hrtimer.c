@@ -22,7 +22,9 @@
  *	et. al.
  */
 
+#include <linux/btf_ids.h>
 #include <linux/cpu.h>
+#include <linux/ebpfos.h>
 #include <linux/export.h>
 #include <linux/percpu.h>
 #include <linux/hrtimer.h>
@@ -700,6 +702,29 @@ static inline int hrtimer_hres_active(struct hrtimer_cpu_base *cpu_base)
 	return IS_ENABLED(CONFIG_HIGH_RES_TIMERS) ?
 		cpu_base->hres_active : 0;
 }
+
+#if defined(CONFIG_EBPFOS) && defined(CONFIG_TRACEPOINTS) && defined(CONFIG_SCHED_HRTICK)
+BTF_ID_LIST_SINGLE(hrtick_entry, func, set_next_task_fair)
+BTF_KFUNCS_START_OPTIONAL(rearm_trace)
+BTF_ID_FLAGS(func, __do_trace_hrtimer_rearm)
+BTF_KFUNCS_END(rearm_trace)
+
+static int __init hrtimer_register_rearm_trace(void)
+{
+	static struct ebpfos_trace_contract rearm __ro_after_init = {
+		.calls = &rearm_trace,
+		.event = &__tracepoint_hrtimer_rearm,
+		.scalar_bool = true,
+	};
+
+	static_assert(__same_type(__do_trace_hrtimer_rearm, void (ktime_t, bool)));
+	if (tracepoint_is_faultable(rearm.event))
+		return -EINVAL;
+	rearm.entry_id = hrtick_entry[0];
+	return ebpfos_register_trace_contract(&rearm);
+}
+late_initcall(hrtimer_register_rearm_trace);
+#endif
 
 static inline void hrtimer_rearm_event(ktime_t expires_next, bool deferred)
 {

@@ -6048,6 +6048,8 @@ int __init ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule)
 
 	if (!rule->calls->cnt)
 		return 0;
+	if (rule->scalar_bool && (rule->owner_id || rule->flag_mask))
+		return -EINVAL;
 	if (!rule->entry_id || rule->calls->cnt != 1 || resident_trace(rule->calls->pairs[0].id) ||
 	    (rule->owner_id && (!*rule->owner_id || rule->flag_mask)))
 		return -EINVAL;
@@ -20154,7 +20156,15 @@ static int check_resident_trace(struct bpf_verifier_env *env,
 
 	if (!bpf_native_func_entry(env->prog) || env->cur_state->speculative || pc < 4)
 		goto invalid;
-	if (rule->flag_mask) {
+	if (rule->scalar_bool) {
+		if (p[jump].code != (BPF_ALU | BPF_MOV | BPF_K) ||
+		    p[jump].dst_reg != BPF_REG_2 || (u32)p[jump].imm > 1 ||
+		    (p[jump - 1].code != (BPF_ALU64 | BPF_MOV | BPF_X) &&
+		     p[jump - 1].code != (BPF_ALU64 | BPF_MOV | BPF_K)) ||
+		    p[jump - 1].dst_reg != BPF_REG_1)
+			goto invalid;
+		jump -= 2;
+	} else if (rule->flag_mask) {
 		if ((p[jump].code != (BPF_ALU | BPF_MOV | BPF_X) &&
 		     p[jump].code != (BPF_ALU | BPF_MOV | BPF_K)) || p[jump].dst_reg != BPF_REG_3 ||
 		    p[jump - 1].code != (BPF_ALU | BPF_MOV | BPF_X) ||
@@ -20197,6 +20207,13 @@ static int check_resident_trace(struct bpf_verifier_env *env,
 			verbose(env, "safe policy: unproven trace member\n");
 			return -EACCES;
 		}
+		env->prog->aux->ebpfos_resident_target = rule->entry_id;
+		return 0;
+	}
+	if (rule->scalar_bool) {
+		if (regs[BPF_REG_1].type != SCALAR_VALUE ||
+		    regs[BPF_REG_2].type != SCALAR_VALUE || regs[BPF_REG_2].umax_value > 1)
+			goto invalid;
 		env->prog->aux->ebpfos_resident_target = rule->entry_id;
 		return 0;
 	}

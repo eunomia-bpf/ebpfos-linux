@@ -60,6 +60,7 @@ struct ebpfos_trace_contract {
 	const u32 *owner_id; /* single embedded member of an entry argument */
 	u32 member_off;
 	u8 owner_arg;
+	bool scalar_bool; /* (64-bit scalar, constant boolean) */
 	struct ebpfos_trace_contract *next;
 };
 
