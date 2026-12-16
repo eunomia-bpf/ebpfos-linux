@@ -14431,13 +14431,61 @@ static int process_bpf_exit_full(struct bpf_verifier_env *env,
 				 bool *do_print_state, bool exception_exit,
 				 const char *exception_prefix);
 
+static bool native_pointer_record(struct btf *btf, const struct bpf_native_arg *arg)
+{
+	return btf_type_is_struct(btf_type_skip_modifiers(btf, arg->type_id, NULL)) &&
+	       !btf_native_scalar_storage(btf, arg->type_id, 0);
+}
+
+/* Keep a complete pointer spill at the same physical argument offset.
+ * The prototype selects words to inspect, never their pointer state.
+ */
+static int set_record_callee_state(struct bpf_verifier_env *env, struct bpf_func_state *caller,
+				   struct bpf_func_state *callee, int insn_idx)
+{
+	const struct bpf_subprog_info *sub = &env->subprog_info[callee->subprogno];
+	u32 end = sub->native_local_stack + round_up(sub->native_arg_out, 8) +
+		  round_up(sub->native_arg_in, 8);
+	int err = set_callee_state(env, caller, callee, insn_idx);
+
+	if (err || !sub->native_arg_in)
+		return err;
+	for (u32 i = 0; i < sub->arg_cnt; i++) {
+		const struct bpf_native_arg *arg = &sub->native_abi.args[i + sub->native_abi.result_buffer];
+		struct bpf_native_arg word = *arg;
+
+		if (arg->reg >= 0 || !native_pointer_record(env->prog->aux->btf, arg))
+			continue;
+		if (end > BPF_TRACKED_STACK || !IS_ALIGNED(end, BPF_REG_SIZE) ||
+		    (u64)arg->stack_offset + arg->size > sub->native_arg_in)
+			return -EACCES;
+		for (u32 off = 0; off + BPF_REG_SIZE <= arg->size; off += BPF_REG_SIZE) {
+			struct native_arg_scope tmp __free(native_arg) = {};
+
+			word.stack_offset = arg->stack_offset + off;
+			err = native_stack_arg_at(env, &word, &tmp, 13, BPF_REG_SIZE);
+			if (err)
+				return err;
+			if (base_type(tmp.reg->type) != PTR_TO_BTF_ID &&
+			    base_type(tmp.reg->type) != PTR_TO_MEM)
+				continue;
+			err = grow_stack_state(env, callee, end);
+			if (err)
+				return err;
+			save_register_state(env, callee, bpf_get_spi(-(s64)end + word.stack_offset),
+					    tmp.reg, BPF_REG_SIZE);
+		}
+	}
+	return 0;
+}
+
 static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			   int *insn_idx)
 {
 	struct bpf_verifier_state *state = env->cur_state;
 	struct bpf_func_state *caller;
 	int err, subprog, target_insn;
-	bool caller_stack = false;
+	bool caller_stack = false, record_pointer = false;
 
 	target_insn = *insn_idx + insn->imm + 1;
 	subprog = bpf_find_subprog(env, target_insn);
@@ -14466,6 +14514,12 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 				&sub->native_abi.args[i + sub->native_abi.result_buffer] : NULL;
 			u32 words = arg ? arg->words : 1;
 
+			/* An aggregate layout says where a pointer travels, but
+			 * only the caller supplies its permissions and null state.
+			 */
+			if (arg && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    native_pointer_record(env->prog->aux->btf, arg))
+				record_pointer = true;
 			if (arg && arg->reg < 0)
 				continue;
 			for (u32 word = 0; word < words; word++) {
@@ -14544,13 +14598,14 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			}
 		}
 
-		if (err || caller_stack) {
+		if (err || caller_stack || record_pointer) {
 			/* Do not use an independent summary for this call. Keep
 			 * the actual caller capabilities and verify every instruction
 			 * through the ordinary caller-context path below instead.
 			 */
 			verbose(env, "Checking func#%d ('%s') in caller context: %s\n",
-				subprog, sub_name, caller_stack ? "stack argument" :
+				subprog, sub_name, record_pointer ? "pointer in by-value argument" :
+				caller_stack ? "stack argument" :
 				"no matching argument summary");
 			goto check_callee;
 		}
@@ -14653,7 +14708,8 @@ check_callee:
 	/* for regular function entry setup new frame and continue
 	 * from that frame.
 	 */
-	err = setup_func_entry(env, subprog, *insn_idx, set_callee_state, state);
+	err = setup_func_entry(env, subprog, *insn_idx,
+			       record_pointer ? set_record_callee_state : set_callee_state, state);
 	if (err)
 		return err;
 
