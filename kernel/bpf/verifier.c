@@ -15308,11 +15308,33 @@ static bool native_kop_scalar_stack(struct bpf_verifier_env *env, u32 base,
 	return true;
 }
 
+/* The static per-CPU area exists for every possible CPU. Do not infer
+ * lifetime for a loaded pointer or assume that CPU numbers are dense.
+ */
+static bool static_cpu_selection(const struct bpf_reg_state *base,
+				 const struct bpf_reg_state *cpu)
+{
+	const struct btf_type *area;
+	s32 id;
+
+	if (base->type != (PTR_TO_BTF_ID | MEM_PERCPU) || base->btf != btf_vmlinux ||
+	    !tnum_equals_const(base->var_off, 0) ||
+	    cpu->type != SCALAR_VALUE || cpu->umax_value >= nr_cpu_ids ||
+	    cpu->umax_value >= cpumask_first_zero(cpu_possible_mask))
+		return false;
+	id = btf_find_by_name_kind(btf_vmlinux, "__percpu_area", BTF_KIND_VAR);
+	if (id <= 0)
+		return false;
+	area = btf_type_by_id(btf_vmlinux, id);
+	return area->type == base->btf_id;
+}
+
 static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			     int *insn_idx_p)
 {
 	enum bpf_prog_type prog_type = resolve_prog_type(env->prog);
 	bool returns_cpu_specific_alloc_ptr = false, local_stats = false;
+	bool static_cpu = false;
 	const struct bpf_func_proto *fn = NULL;
 	enum bpf_return_type ret_type;
 	enum bpf_type_flag ret_flag;
@@ -16251,6 +16273,13 @@ ordinary_helper:
 
 		if (env->prog->aux->ebpfos_component &&
 		    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+			if (func_id == BPF_FUNC_per_cpu_ptr &&
+			    static_cpu_selection(reg, &regs[BPF_REG_2])) {
+				err = mark_chain_precision(env, BPF_REG_2);
+				if (err)
+					return err;
+				static_cpu = true;
+			}
 			local_stats = func_id == BPF_FUNC_this_cpu_ptr &&
 				env->insn_aux_data[insn_idx].kop_helper_preserve_mask &&
 				reg->resident_path == RESIDENT_PERCPU && !cur_func(env)->subprogno &&
@@ -16398,6 +16427,8 @@ ordinary_helper:
 				regs[BPF_REG_0].type = PTR_TO_BTF_ID | ret_flag;
 			}
 
+			if (static_cpu)
+				regs[BPF_REG_0].type &= ~PTR_MAYBE_NULL;
 			if (local_stats)
 				regs[BPF_REG_0].resident_path = RESIDENT_LOCAL;
 			regs[BPF_REG_0].btf = meta.ret_btf;
