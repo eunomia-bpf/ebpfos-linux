@@ -9320,14 +9320,14 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	       ebpfos_callback_array_allowed(reg, off, size);
 }
 
-/* Native preconditions belong to the resident target. The ext4 descriptor
- * readers run with the mounted filesystem's private state; geometry readers
- * also require its loaded disk superblock. update_rq_clock holds the rq lock
- * across the current-task read. No fact applies to other instances of the
- * same record, or to a component's choice of source name.
+/* Each edge describes a field pinned by the native caller for the duration
+ * of the entry. A path starts at one argument, never at a type in isolation.
+ * The ext4 inode is already attached to the mounted superblock at iget.
+ * Only geometry readers require the loaded on-disk superblock.
  */
 enum resident_path {
 	RESIDENT_NONE,
+	EXT4_INODE,
 	EXT4_DESCRIPTOR,
 	EXT4_GEOMETRY,
 	EXT4_DISK,
@@ -9335,32 +9335,37 @@ enum resident_path {
 	TCP_ACK,
 };
 
-static u8 resident_entry_path(struct bpf_verifier_env *env, const struct btf_type *fn,
+static u8 resident_entry_path(const struct bpf_prog_aux *aux, u32 index,
 			      const struct btf_type *record)
 {
-	static const char *const descriptors[] = {
-		"ext4_block_bitmap", "ext4_inode_bitmap", "ext4_inode_table",
-		"ext4_free_group_clusters", "ext4_free_inodes_count", "ext4_itable_unused_count",
+	static const struct {
+		const char *entry, *owner;
+		u8 arg, path;
+	} roots[] = {
+		{ "ext4_inode_blocks", "ext4_inode_info", 1, EXT4_INODE },
+		{ "ext4_block_bitmap", "super_block", 0, EXT4_DESCRIPTOR },
+		{ "ext4_inode_bitmap", "super_block", 0, EXT4_DESCRIPTOR },
+		{ "ext4_inode_table", "super_block", 0, EXT4_DESCRIPTOR },
+		{ "ext4_free_group_clusters", "super_block", 0, EXT4_DESCRIPTOR },
+		{ "ext4_free_inodes_count", "super_block", 0, EXT4_DESCRIPTOR },
+		{ "ext4_itable_unused_count", "super_block", 0, EXT4_DESCRIPTOR },
+		{ "ext4_get_group_number", "super_block", 0, EXT4_GEOMETRY },
+		{ "ext4_get_group_no_and_offset", "super_block", 0, EXT4_GEOMETRY },
+		{ "ext4_orphan_file_empty", "super_block", 0, EXT4_GEOMETRY },
+		{ "ext4_get_stripe_size", "ext4_sb_info", 0, EXT4_DISK },
+		{ "update_rq_clock", "rq", 0, LOCKED_RQ },
 	};
-	static const char *const geometry[] = {
-		"ext4_get_group_number", "ext4_get_group_no_and_offset", "ext4_orphan_file_empty",
-	};
-	const char *name = btf_name_by_offset(btf_vmlinux, fn->name_off);
-	const char *type = btf_name_by_offset(btf_vmlinux, record->name_off);
+	const struct btf_type *fn = btf_type_by_id(btf_vmlinux, aux->attach_btf_id);
+	const char *owner = btf_name_by_offset(btf_vmlinux, record->name_off);
+	unsigned int i;
 
-	if (!btf_type_is_func(fn) || !env->prog->aux->attach_func_name ||
-	    strcmp(name, env->prog->aux->attach_func_name))
+	if (!btf_type_is_func(fn) || !aux->attach_func_name ||
+	    strcmp(btf_name_by_offset(btf_vmlinux, fn->name_off), aux->attach_func_name))
 		return RESIDENT_NONE;
-	if (!strcmp(type, "rq") && !strcmp(name, "update_rq_clock"))
-		return LOCKED_RQ;
-	if (!strcmp(type, "ext4_sb_info") && !strcmp(name, "ext4_get_stripe_size"))
-		return EXT4_DISK;
-	if (!strcmp(type, "super_block")) {
-		if (match_string(descriptors, ARRAY_SIZE(descriptors), name) >= 0)
-			return EXT4_DESCRIPTOR;
-		if (match_string(geometry, ARRAY_SIZE(geometry), name) >= 0)
-			return EXT4_GEOMETRY;
-	}
+	for (i = 0; i < ARRAY_SIZE(roots); i++)
+		if (index == roots[i].arg && !strcmp(owner, roots[i].owner) &&
+		    !strcmp(aux->attach_func_name, roots[i].entry))
+			return roots[i].path;
 	return RESIDENT_NONE;
 }
 
@@ -9388,6 +9393,11 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	target = kind == PTR_TO_BTF_ID ?
 		btf_name_by_offset(btf_vmlinux, btf_type_by_id(btf_vmlinux, id)->name_off) : NULL;
 	switch (src->resident_path) {
+	case EXT4_INODE:
+		if (!field || strcmp(field, "i_sb") || !target || strcmp(target, "super_block"))
+			return false;
+		next = EXT4_GEOMETRY;
+		break;
 	case EXT4_DESCRIPTOR:
 	case EXT4_GEOMETRY:
 		/* EXT4_SB is the private allocation installed by ext4_fill_super.
@@ -9701,9 +9711,12 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 
 	if (atype == BPF_READ && value_regno >= 0 && !array_access &&
 	    (ret == PTR_TO_BTF_ID || ret == PTR_TO_MEM) &&
-	    resident_pointer_load(env, reg, off, size, field_name, ret, btf_id, flag,
-				  &regs[value_regno]))
+	    resident_pointer_load(env, &source, off, size, field_name, ret, btf_id, flag,
+				  &regs[value_regno])) {
+		if (source.type & PTR_UNTRUSTED)
+			note_probe_read_scope(env);
 		return 0;
+	}
 
 	/* Option A makes a kernel-pointer load probe-safe.
 	 * A source cast can read a larger record than the nominal BTF header.
@@ -26003,11 +26016,10 @@ static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index,
 		if (btf_kind(qual) == BTF_KIND_CONST)
 			reg->type |= MEM_RDONLY;
 	if (nominal) {
-		if (!index && reg == &cur_regs(env)[BPF_REG_1] &&
+		if (index <= 1 && reg == &cur_regs(env)[BPF_REG_1 + index] &&
 		    !aux->trusted_kernel && !aux->dst_prog && __btf_type_is_struct(record) &&
 		    !(reg->type & (PTR_MAYBE_NULL | MEM_PERCPU | MEM_USER)))
-			reg->resident_path = resident_entry_path(env,
-				btf_type_by_id(btf, aux->attach_btf_id), record);
+			reg->resident_path = resident_entry_path(aux, index, record);
 		if (!btf_type_is_struct(record))
 			goto unbound;
 		return 0;
