@@ -4224,6 +4224,26 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 		emit_cfi(&prog, image,
 			 cfi_get_func_hash(func_addr),
 			 cfi_get_func_arity(func_addr));
+
+		/* Tail-dispatch a single void callback with register arguments.
+		 * The dispatcher calls the JIT entry indirectly, so keep the
+		 * direct sequence on builds with indirect branch thunks.
+		 */
+		if (!IS_ENABLED(CONFIG_MITIGATION_RETPOLINE) &&
+		    flags == BPF_TRAMP_F_INDIRECT && !m->ret_size &&
+		    fentry->nr_links == 1 && !fmod_ret->nr_links && !fexit->nr_links &&
+		    !fentry->links[0]->cookie && nr_regs == m->nr_args &&
+		    get_nr_used_regs(m) == nr_regs) {
+			struct bpf_prog *p = fentry->links[0]->link.prog;
+			void *target = bpf_struct_ops_dispatch(p, nr_regs);
+
+			if (target) {
+				emit_mov_imm64(&prog, BPF_REG_1 + nr_regs, (long)p >> 32, (u32)(long)p);
+				if (emit_jump(&prog, target, image + (prog - (u8 *)rw_image)))
+					return -EINVAL;
+				goto check_size;
+			}
+		}
 	} else {
 		/*
 		 * Direct-call fentry stub, as such it needs accounting for the
@@ -4402,6 +4422,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 		EMIT4(0x48, 0x83, 0xC4, 8); /* add rsp, 8 */
 	}
 	emit_return(&prog, image + (prog - (u8 *)rw_image));
+check_size:
 	/* Make sure the trampoline generation logic doesn't overflow */
 	if (WARN_ON_ONCE(prog > (u8 *)rw_image_end - BPF_INSN_SAFETY)) {
 		ret = -EFAULT;
