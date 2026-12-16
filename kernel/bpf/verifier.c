@@ -26324,6 +26324,38 @@ static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux)
 	return proto && btf_type_is_func_proto(proto) ? proto : NULL;
 }
 
+/* A hidden result pointer or a multiword value can shift later inputs
+ * even when their individual C types match the resident parameters.
+ */
+static int ebpfos_check_entry_slots(struct bpf_verifier_env *env,
+				    const struct bpf_native_abi *entry)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+	const struct btf_type *proto = ebpfos_entry_proto(aux);
+	struct bpf_native_abi resident;
+
+	if (!proto)
+		return 0;
+	if (bpf_native_abi_plan(aux->attach_btf, proto, &resident, false) ||
+	    entry->result_buffer != resident.result_buffer ||
+	    entry->nr_args > resident.nr_args) {
+		verbose(env, "safe policy: incompatible resident entry frame\n");
+		return -EACCES;
+	}
+	for (u32 i = 0; i < entry->nr_args; i++) {
+		const struct bpf_native_arg *arg = &entry->args[i];
+		const struct bpf_native_arg *slot = &resident.args[i];
+
+		if (arg->reg != slot->reg || arg->stack_offset != slot->stack_offset ||
+		    arg->words != slot->words || arg->word_mask != slot->word_mask ||
+		    arg->size > max_t(u32, slot->size, sizeof(u32))) {
+			verbose(env, "safe policy: slot %u differs from resident frame\n", i);
+			return -EACCES;
+		}
+	}
+	return 0;
+}
+
 /* The native caller defines the promoted low word. A subword range
  * needs matching signedness, and a full register needs a full-width input.
  */
@@ -26682,6 +26714,12 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 				regs[13] = saved_temp;
 			}
 
+		}
+		if (!subprog && aux->safety_policy == BPF_POLICY_SAFE &&
+		    bpf_native_func_entry(env->prog)) {
+			ret = ebpfos_check_entry_slots(env, &sub->native_abi);
+			if (ret)
+				goto out;
 		}
 		if (sub->native_frame) for (u32 ti = 0; ti < sub->native_abi.tail_count; ++ti) {
 			struct bpf_native_arg location = bpf_native_tail_arg(&sub->native_abi, ti);
