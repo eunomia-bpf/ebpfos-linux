@@ -571,6 +571,37 @@ static void emit_prologue(u8 **pprog, u8 *ip, u32 stack_depth, bool ebpf_from_cb
 	*pprog = prog;
 }
 
+#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_SMP)
+/* Match bpf_per_cpu_ptr() including the u32 argument conversion and the
+ * NULL result for an out-of-range CPU. Only RAX is clobbered.
+ */
+static bool emit_per_cpu_ptr(u8 **pprog)
+{
+	u8 *prog = *pprog, *skip;
+
+	if (!is_simm32((long)__per_cpu_offset))
+		return false;
+#ifndef nr_cpu_ids
+	if (!is_simm32((long)&nr_cpu_ids))
+		return false;
+#endif
+	EMIT2(0x31, 0xc0); /* xor eax, eax */
+#ifdef nr_cpu_ids
+	EMIT2_off32(0x81, 0xfe, nr_cpu_ids); /* cmp esi, limit */
+#else
+	EMIT3_off32(0x3b, 0x34, 0x25, (long)&nr_cpu_ids); /* cmp esi, [nr_cpu_ids] */
+#endif
+	EMIT2(X86_JAE, 0);
+	skip = prog;
+	EMIT2(0x89, 0xf0); /* mov eax, esi */
+	EMIT4_off32(0x48, 0x8b, 0x04, 0xc5, (long)__per_cpu_offset); /* mov rax, [rax*8 + offsets] */
+	EMIT3(0x48, 0x01, 0xf8); /* add rax, rdi */
+	skip[-1] = prog - skip;
+	*pprog = prog;
+	return true;
+}
+#endif
+
 static int emit_patch(u8 **pprog, void *func, void *ip, u8 opcode)
 {
 	u8 *prog = *pprog;
@@ -3028,6 +3059,12 @@ populate_extable:
 				 * cleanup or register changes are not yet modeled.
 				 */
 			}
+#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_SMP)
+			/* Leave relocations and exception recovery on the normal call path. */
+			if (!ctx->aot && !fault_call && !src_reg &&
+			    func == (u8 *)bpf_per_cpu_ptr_proto.func && emit_per_cpu_ptr(&prog))
+				break;
+#endif
 			if (src_reg == BPF_PSEUDO_CALL && tail_call_reachable) {
 				LOAD_TAIL_CALL_CNT_PTR(stack_depth);
 				ip += 7;
@@ -4224,6 +4261,26 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 		emit_cfi(&prog, image,
 			 cfi_get_func_hash(func_addr),
 			 cfi_get_func_arity(func_addr));
+
+		/* Tail-dispatch a single void callback with register arguments.
+		 * The dispatcher calls the JIT entry indirectly, so keep the
+		 * direct sequence on builds with indirect branch thunks.
+		 */
+		if (!IS_ENABLED(CONFIG_MITIGATION_RETPOLINE) &&
+		    flags == BPF_TRAMP_F_INDIRECT && !m->ret_size &&
+		    fentry->nr_links == 1 && !fmod_ret->nr_links && !fexit->nr_links &&
+		    !fentry->links[0]->cookie && nr_regs == m->nr_args &&
+		    get_nr_used_regs(m) == nr_regs) {
+			struct bpf_prog *p = fentry->links[0]->link.prog;
+			void *target = bpf_struct_ops_dispatch(p, nr_regs);
+
+			if (target) {
+				emit_mov_imm64(&prog, BPF_REG_1 + nr_regs, (long)p >> 32, (u32)(long)p);
+				if (emit_jump(&prog, target, image + (prog - (u8 *)rw_image)))
+					return -EINVAL;
+				goto check_size;
+			}
+		}
 	} else {
 		/*
 		 * Direct-call fentry stub, as such it needs accounting for the
@@ -4402,6 +4459,7 @@ static int __arch_prepare_bpf_trampoline(struct bpf_tramp_image *im, void *rw_im
 		EMIT4(0x48, 0x83, 0xC4, 8); /* add rsp, 8 */
 	}
 	emit_return(&prog, image + (prog - (u8 *)rw_image));
+check_size:
 	/* Make sure the trampoline generation logic doesn't overflow */
 	if (WARN_ON_ONCE(prog > (u8 *)rw_image_end - BPF_INSN_SAFETY)) {
 		ret = -EFAULT;

@@ -1412,8 +1412,8 @@ static void notrace __bpf_prog_exit_sleepable(struct bpf_prog *prog, u64 start,
 	rcu_read_unlock_trace();
 }
 
-static u64 notrace __bpf_prog_enter(struct bpf_prog *prog,
-				    struct bpf_tramp_run_ctx *run_ctx)
+static __always_inline u64 notrace __bpf_prog_enter(struct bpf_prog *prog,
+						  struct bpf_tramp_run_ctx *run_ctx)
 	__acquires(RCU)
 {
 	rcu_read_lock_dont_migrate();
@@ -1423,14 +1423,60 @@ static u64 notrace __bpf_prog_enter(struct bpf_prog *prog,
 	return bpf_prog_start_time();
 }
 
-static void notrace __bpf_prog_exit(struct bpf_prog *prog, u64 start,
-				    struct bpf_tramp_run_ctx *run_ctx)
+static __always_inline void notrace __bpf_prog_exit(struct bpf_prog *prog, u64 start,
+						    struct bpf_tramp_run_ctx *run_ctx)
 	__releases(RCU)
 {
 	bpf_reset_run_ctx(run_ctx->saved_run_ctx);
 
 	update_prog_stats(prog, start);
 	rcu_read_unlock_migrate();
+}
+
+/* A short void callback can use one frame for the argument vector,
+ * run context and accounting. Retain the metadata word before ctx[0].
+ */
+static __always_inline void run_struct_ops(struct bpf_prog *prog, u64 *args)
+{
+	struct bpf_tramp_run_ctx ctx = { .bpf_cookie = 0 };
+	u64 start = __bpf_prog_enter(prog, &ctx);
+
+	prog->bpf_func(args + 1, prog->insnsi);
+	__bpf_prog_exit(prog, start, &ctx);
+}
+
+static void notrace run_struct_ops1(u64 a, struct bpf_prog *prog)
+{
+	u64 args[] = { 1, a };
+
+	run_struct_ops(prog, args);
+}
+
+static void notrace run_struct_ops2(u64 a, u64 b, struct bpf_prog *prog)
+{
+	u64 args[] = { 2, a, b };
+
+	run_struct_ops(prog, args);
+}
+
+static void notrace run_struct_ops3(u64 a, u64 b, u64 c, struct bpf_prog *prog)
+{
+	u64 args[] = { 3, a, b, c };
+
+	run_struct_ops(prog, args);
+}
+
+void *bpf_struct_ops_dispatch(const struct bpf_prog *prog, u32 nr_args)
+{
+	if (prog->type != BPF_PROG_TYPE_STRUCT_OPS || !prog->jited ||
+	    prog->sleepable || bpf_prog_check_recur(prog))
+		return NULL;
+	switch (nr_args) {
+	case 1: return run_struct_ops1;
+	case 2: return run_struct_ops2;
+	case 3: return run_struct_ops3;
+	default: return NULL;
+	}
 }
 
 void notrace __bpf_tramp_enter(struct bpf_tramp_image *tr)
