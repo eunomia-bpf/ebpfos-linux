@@ -9303,10 +9303,10 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	const struct btf_member *member;
 	u32 owner = cur_func(env)->subprogno;
 	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	const struct bpf_verifier_state *state = env->cur_state;
 	bool cpu = reg->resident_path == RESIDENT_INSTANCE && reg->type == PTR_TO_BTF_ID;
 	bool count = cpu && size == sizeof(int) && insn->code == (BPF_STX | BPF_MEM | BPF_W);
-	bool cpu_atomic = cpu &&
-			  insn->code == (BPF_STX | BPF_ATOMIC | BPF_DW) &&
+	bool cpu_atomic = cpu && insn->code == (BPF_STX | BPF_ATOMIC | BPF_DW) &&
 			  insn->imm == BPF_CMPXCHG && !(off & 7);
 	bool local_counter = reg->resident_path == RESIDENT_LOCAL &&
 			     reg->type == PTR_TO_BTF_ID &&
@@ -9314,9 +9314,18 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	u32 i;
 
 	if (!ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
-	    owner >= aux->func_info_cnt || (!is_trusted_reg(reg) && !local_counter && !cpu_atomic && !count) ||
-	    reg->type & (MEM_RDONLY | NON_OWN_REF))
+	    owner >= aux->func_info_cnt || reg->type & (MEM_RDONLY | NON_OWN_REF))
 		return false;
+
+	/* Only the frame holding the native pair may update a CPU slot.
+	 * A field grant cannot borrow the caller's preemption protection.
+	 */
+	if (cpu) {
+		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1))
+			return false;
+	} else if (!is_trusted_reg(reg) && !local_counter) {
+		return false;
+	}
 
 	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
 		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
@@ -10843,13 +10852,14 @@ static int check_atomic_rmw(struct bpf_verifier_env *env,
 	}
 
 	/* FETCH can replace the input register before the store check.
-	 * Check the incoming value against the shared scalar field rule now.
+	 * Check both the new value and the comparison operand before then.
 	 */
 	if (env->prog->aux->ebpfos_component &&
 	    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
 	    base_type(reg_state(env, insn->dst_reg)->type) == PTR_TO_BTF_ID &&
 	    !type_is_alloc(reg_state(env, insn->dst_reg)->type) &&
-	    reg_state(env, insn->src_reg)->type != SCALAR_VALUE) {
+	    (reg_state(env, insn->src_reg)->type != SCALAR_VALUE ||
+	     (insn->imm == BPF_CMPXCHG && reg_state(env, BPF_REG_0)->type != SCALAR_VALUE))) {
 		verbose(env, "safe policy: atomic field write requires a scalar source\n");
 		return -EACCES;
 	}
