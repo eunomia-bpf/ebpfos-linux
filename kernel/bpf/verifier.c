@@ -9497,14 +9497,18 @@ static bool counted_word_walk(const struct bpf_insn *p, int len, int ptr, int n,
  * Only independent register computations may intervene. The kernel supplies
  * the allocation limit, and ordinary scalar verification checks termination.
  */
-static bool resident_counted_array(struct bpf_verifier_env *env,
+static bool resident_counted_array(struct bpf_verifier_env *env, u32 id,
 				   const struct ebpfos_counted_array *a)
 {
 	const struct bpf_insn *p = env->prog->insnsi;
+	const struct btf_type *elem = btf_type_by_id(btf_vmlinux, id);
 	int pc = env->insn_idx, ptr = p[pc].dst_reg, owner = p[pc].src_reg;
 	struct bpf_reg_state *count;
 	int i, n;
 
+	if (!elem || !__btf_type_is_struct(elem) || elem->size != a->stride ||
+	    !btf_type_is_scalar_region(btf_vmlinux, id, a->word_off, sizeof(u32)))
+		return false;
 	if (!ptr || env->kop_region_cnt || env->cur_state->speculative ||
 	    p[pc].off != a->array_off || bpf_is_jmp_point(env, pc))
 		return false;
@@ -9529,7 +9533,7 @@ static bool resident_counted_array(struct bpf_verifier_env *env,
 			return false;
 	count = &cur_regs(env)[n];
 	if (count->type != SCALAR_VALUE || !count->umin_value || count->umin_value > a->limit ||
-	    !counted_word_walk(p + pc + 1, env->prog->len - pc - 1, ptr, n, a))
+	    !counted_word_walk(p + pc + 1, env->subprog_info[1].start - pc - 1, ptr, n, a))
 		return false;
 	count->umax_value = min_t(u64, count->umax_value, a->limit);
 	reg_bounds_sync(count);
@@ -9585,7 +9589,7 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 		    !strcmp(aux->attach_func_name, "ext4_orphan_file_empty") &&
 		    (!ebpfos_safe_writes ||
 		     !parse_option_str(ebpfos_safe_writes, "ext4_orphan_info.of_blocks")) &&
-		    resident_counted_array(env, &ext4_orphan_blocks)) {
+		    resident_counted_array(env, id, &ext4_orphan_blocks)) {
 			next = COUNTED_CURSOR;
 			break;
 		}
@@ -20778,10 +20782,9 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 		/* The closed walk establishes a fresh single-element view on
 		 * the nonzero successor. Its zero successor can only exit.
 		 */
-		if (IS_ENABLED(CONFIG_EBPFOS) && IS_BUILTIN(CONFIG_EXT4_FS) &&
-		    ptr_reg->resident_path == COUNTED_CURSOR &&
+		if (ptr_reg->resident_path == COUNTED_CURSOR && ptr_reg->btf == btf_vmlinux &&
 		    insn->code == (BPF_ALU64 | BPF_ADD | BPF_K) &&
-		    insn->imm == ext4_orphan_blocks.stride)
+		    insn->imm == btf_type_by_id(btf_vmlinux, ptr_reg->btf_id)->size)
 			return 0;
 		if (ptr_reg->resident_path)
 			return -EACCES;
