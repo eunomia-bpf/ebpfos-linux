@@ -50,6 +50,7 @@
 #include <linux/fs_parser.h>
 #include <linux/fserror.h>
 
+#include <linux/ebpfos.h>
 #include "ext4.h"
 #include "ext4_extents.h"	/* Needed for trace points definition */
 #include "ext4_jbd2.h"
@@ -7506,6 +7507,17 @@ static struct file_system_type ext4_fs_type = {
 };
 MODULE_ALIAS_FS("ext4");
 
+#if defined(CONFIG_EBPFOS) && !defined(MODULE)
+/* The embedded inode belongs to ext4. A generic superblock argument
+ * needs an ext4 entry before its private pointer has this layout.
+ */
+static struct ebpfos_borrow ext4_borrows[] __ro_after_init = {
+	{ EBPFOS_FIELD(ext4_inode_info, vfs_inode.i_sb), .target = "super_block" },
+	{ EBPFOS_FIELD(super_block, s_fs_info), .target = "ext4_sb_info", .entry_prefix = "ext4_" },
+	{ EBPFOS_FIELD(ext4_sb_info, s_es), .target = "ext4_super_block" },
+};
+#endif
+
 static int __init ext4_init_fs(void)
 {
 	int err;
@@ -7556,6 +7568,9 @@ static int __init ext4_init_fs(void)
 	err = register_filesystem(&ext4_fs_type);
 	if (err)
 		goto out;
+#if defined(CONFIG_EBPFOS) && !defined(MODULE)
+	ebpfos_register_borrows(ext4_borrows, ARRAY_SIZE(ext4_borrows));
+#endif
 
 	return 0;
 out:

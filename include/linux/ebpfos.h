@@ -29,7 +29,23 @@ struct ebpfos_component_call_frame {
 #define EBPFOS_COMPONENT_CALL_CONTEXT_SIZE \
 	((u32)sizeof(struct ebpfos_component_call_frame))
 
+/* Built-in owners register live fields before the end of kernel init.
+ * A private pointer requires the resident function's namespace at entry.
+ */
+struct ebpfos_borrow {
+	const char *owner, *target;
+	u32 owner_size, offset;
+	const char *entry_prefix, *cpu_grant;
+	bool callback, percpu;
+	struct ebpfos_borrow *next;
+};
+
+#define EBPFOS_FIELD(type, member) \
+	.owner = #type, .owner_size = sizeof(struct type), \
+	.offset = offsetof(struct type, member)
+
 #ifdef CONFIG_EBPFOS
+void ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count);
 bool ebpfos_native_kfunc(u32 id);
 #else
 static inline bool ebpfos_native_kfunc(u32 id) { return false; }
