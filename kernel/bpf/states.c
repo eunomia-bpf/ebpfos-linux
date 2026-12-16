@@ -868,7 +868,8 @@ static bool refsafe(struct bpf_verifier_state *old, struct bpf_verifier_state *c
 	if (old->active_locks != cur->active_locks)
 		return false;
 
-	if (old->active_preempt_locks != cur->active_preempt_locks)
+	if (old->active_preempt_locks != cur->active_preempt_locks ||
+	    old->native_preempt_frame != cur->native_preempt_frame)
 		return false;
 
 	if (old->active_rcu_locks != cur->active_rcu_locks)

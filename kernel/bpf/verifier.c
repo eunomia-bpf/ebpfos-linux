@@ -1376,6 +1376,7 @@ static int copy_reference_state(struct bpf_verifier_state *dst, const struct bpf
 	dst->acquired_refs = src->acquired_refs;
 	dst->active_locks = src->active_locks;
 	dst->active_preempt_locks = src->active_preempt_locks;
+	dst->native_preempt_frame = src->native_preempt_frame;
 	dst->active_rcu_locks = src->active_rcu_locks;
 	dst->active_irq_id = src->active_irq_id;
 	dst->active_lock_id = src->active_lock_id;
@@ -5834,11 +5835,15 @@ static int lower_kop_proof_regions(struct bpf_verifier_env *env)
 		/* Both stock helpers and typed kfuncs can be proof-only services.
 		 * Their descriptor contract ends when the original KOp is restored.
 		 */
-		for (u32 j = 0; j < count; j++)
-			if (bpf_helper_call(&new_prog->insnsi[region->start + j]) ||
-			    bpf_pseudo_kfunc_call(&new_prog->insnsi[region->start + j]))
-				env->insn_aux_data[region->start + j].kop_helper_preserve_mask =
-					kop->proof_helper_preserve_mask;
+		for (u32 j = 0; j < count; j++) {
+			struct bpf_insn_aux_data *aux = &env->insn_aux_data[region->start + j];
+			const struct bpf_insn *insn = &new_prog->insnsi[region->start + j];
+
+			if (bpf_helper_call(insn) || bpf_pseudo_kfunc_call(insn))
+				aux->kop_helper_preserve_mask = kop->proof_helper_preserve_mask;
+			if (insn->code == (BPF_STX | BPF_MEM | BPF_W) && !region->orig[1].off)
+				aux->kop_preempt_delta = ebpfos_preempt_delta(kop, payload);
+		}
 		if (region->is_noreturn) {
 			env->insn_aux_data[region->start + count - 1].is_noreturn = true;
 			env->prog->aux->kop_terminal_effect = true;
@@ -9217,8 +9222,8 @@ static char *ebpfos_safe_writes __ro_after_init;
 core_param(ebpfos_safe_writes, ebpfos_safe_writes, charp, 0);
 
 /* Match the full resident path of embedded callback storage. */
-static bool ebpfos_callback_array_allowed(const struct bpf_reg_state *reg,
-					  int off, int size)
+static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off, int size,
+					 bool cpu_atomic)
 {
 	const struct btf *btf = reg->btf;
 	const struct btf_type *t = btf_type_by_id(btf, reg->btf_id);
@@ -9256,8 +9261,37 @@ static bool ebpfos_callback_array_allowed(const struct bpf_reg_state *reg,
 		pos -= start / 8;
 		t = child;
 	}
+	if (cpu_atomic) {
+		while (btf_type_is_typedef(t))
+			t = btf_type_by_id(btf, t->type);
+		return !pos && btf_type_is_int(t) && t->size == size && !btf_int_offset(t) &&
+		       btf_int_bits(t) == size * BITS_PER_BYTE && parse_option_str(ebpfos_safe_writes, path);
+	}
 	return btf_type_is_array(t) && btf_plain_scalar_global(btf, btf_array(t)->type) &&
 	       parse_option_str(ebpfos_safe_writes, path);
+}
+
+/* Only a resident single-instruction update may change preemption depth.
+ * Keep its owner distinct from ordinary preemption kfuncs across calls.
+ */
+static bool check_native_preempt_pair(struct bpf_verifier_env *env)
+{
+	struct bpf_verifier_state *state = env->cur_state;
+	int delta = env->insn_aux_data[env->insn_idx].kop_preempt_delta;
+	u32 owner = state->curframe + 1;
+
+	if (delta == 1 && !state->active_preempt_locks) {
+		state->native_preempt_frame = owner;
+		state->active_preempt_locks++;
+		return true;
+	}
+	if (delta == -1 && state->native_preempt_frame == owner &&
+	    state->active_preempt_locks == 1) {
+		state->native_preempt_frame = 0;
+		state->active_preempt_locks--;
+		return true;
+	}
+	return false;
 }
 
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
@@ -9268,15 +9302,30 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	const struct btf_type *type;
 	const struct btf_member *member;
 	u32 owner = cur_func(env)->subprogno;
+	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	const struct bpf_verifier_state *state = env->cur_state;
+	bool cpu = reg->resident_path == RESIDENT_INSTANCE && reg->type == PTR_TO_BTF_ID;
+	bool count = cpu && size == sizeof(int) && insn->code == (BPF_STX | BPF_MEM | BPF_W);
+	bool cpu_atomic = cpu && insn->code == (BPF_STX | BPF_ATOMIC | BPF_DW) &&
+			  insn->imm == BPF_CMPXCHG && !(off & 7);
 	bool local_counter = reg->resident_path == RESIDENT_LOCAL &&
 			     reg->type == PTR_TO_BTF_ID &&
 			     env->prog->type == BPF_PROG_TYPE_STRUCT_OPS;
 	u32 i;
 
 	if (!ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
-	    owner >= aux->func_info_cnt || (!is_trusted_reg(reg) && !local_counter) ||
-	    reg->type & (MEM_RDONLY | NON_OWN_REF))
+	    owner >= aux->func_info_cnt || reg->type & (MEM_RDONLY | NON_OWN_REF))
 		return false;
+
+	/* Only the frame holding the native pair may update a CPU slot.
+	 * A field grant cannot borrow the caller's preemption protection.
+	 */
+	if (cpu) {
+		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1))
+			return false;
+	} else if (!is_trusted_reg(reg) && !local_counter) {
+		return false;
+	}
 
 	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
 		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
@@ -9314,15 +9363,26 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		field = kasprintf(GFP_KERNEL, "%s.%s",
 				  btf_name_by_offset(btf_vmlinux, type->name_off),
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
-		return field && parse_option_str(ebpfos_safe_writes, field);
+		if (!field || !parse_option_str(ebpfos_safe_writes, field))
+			return false;
+		if (!strcmp(field, "__percpu_layout.__preempt_count"))
+			return count && check_native_preempt_pair(env);
+		return !count;
 	}
-	return env->prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
-	       ebpfos_callback_array_allowed(reg, off, size);
+	return (cpu_atomic || env->prog->type == BPF_PROG_TYPE_STRUCT_OPS) &&
+	       ebpfos_nested_write_allowed(reg, off, size, cpu_atomic);
 }
 
 static struct ebpfos_borrow *resident_borrows __ro_after_init;
+static struct ebpfos_percpu_borrow *percpu_borrows __ro_after_init;
 
 #ifdef CONFIG_EBPFOS
+void __init ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule)
+{
+	rule->next = percpu_borrows;
+	percpu_borrows = rule;
+}
+
 void __init ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count)
 {
 	while (count--) {
@@ -10295,6 +10355,36 @@ static bool use_source_invariant(struct bpf_verifier_env *env, struct bpf_reg_st
 	return false;
 }
 
+/* Match a resolved vmlinux variable against its registered address. */
+static bool resident_var_at(struct bpf_verifier_env *env, int pc, const void *addr)
+{
+	const struct bpf_insn *p = env->prog->insnsi + pc;
+
+	return p->code == (BPF_LD | BPF_IMM | BPF_DW) && p->src_reg == BPF_PSEUDO_BTF_ID &&
+	       env->insn_aux_data[pc].btf_var.resident_var &&
+	       (((u64)(u32)p[1].imm << 32) | (u32)p->imm) == (unsigned long)addr;
+}
+
+/* The displacement must be a complete word from a dense possible CPU range.
+ * At the addition, also check the table, key and slot as one contract.
+ */
+static bool resident_cpu_displacement(struct bpf_verifier_env *env,
+				      const struct bpf_reg_state *reg, int off, int size)
+{
+	int pc = env->insn_idx;
+	const struct bpf_insn *p = env->prog->insnsi + pc;
+
+	return pc >= 3 && percpu_borrows && reg->type == (PTR_TO_MEM | MEM_RDONLY) &&
+	       p[-3].code == (BPF_LD | BPF_IMM | BPF_DW) && p[-3].src_reg == BPF_PSEUDO_BTF_ID &&
+	       !off && size == sizeof(u64) && num_possible_cpus() == nr_cpu_ids &&
+	       reg->umax_value < (u64)nr_cpu_ids * size &&
+	       !((reg->var_off.value | reg->var_off.mask) & (size - 1)) &&
+	       p[-1].code == (BPF_ALU64 | BPF_ADD | BPF_X) &&
+	       p[-1].dst_reg == p->src_reg && p[-3].dst_reg == p->src_reg &&
+	       env->insn_aux_data[pc - 3].btf_var.mem_stable == BPF_MEM_KERNEL_STABLE &&
+	       env->insn_aux_data[pc - 3].btf_var.resident_var;
+}
+
 static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regno,
 			    int off, int bpf_size, enum bpf_access_type t,
 			    int value_regno, bool strict_alignment_once, bool is_ldsx,
@@ -10442,7 +10532,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		err = check_mem_region_access(env, regno, off, size,
 					      reg->mem_size, false);
 		if (!err && value_regno >= 0 && (t == BPF_READ || rdonly_mem)) {
+			bool displacement = resident_cpu_displacement(env, reg, off, size);
+
 			mark_reg_unknown(env, regs, value_regno);
+			if (displacement)
+				regs[value_regno].resident_path = RESIDENT_DISPLACEMENT;
 			/* The same rule covers a component's own object: a full
 			 * word read out of it is an address the kernel supplied,
 			 * and the native function simply loaded through it.
@@ -10758,13 +10852,14 @@ static int check_atomic_rmw(struct bpf_verifier_env *env,
 	}
 
 	/* FETCH can replace the input register before the store check.
-	 * Check the incoming value against the shared scalar field rule now.
+	 * Check both the new value and the comparison operand before then.
 	 */
 	if (env->prog->aux->ebpfos_component &&
 	    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
 	    base_type(reg_state(env, insn->dst_reg)->type) == PTR_TO_BTF_ID &&
 	    !type_is_alloc(reg_state(env, insn->dst_reg)->type) &&
-	    reg_state(env, insn->src_reg)->type != SCALAR_VALUE) {
+	    (reg_state(env, insn->src_reg)->type != SCALAR_VALUE ||
+	     (insn->imm == BPF_CMPXCHG && reg_state(env, BPF_REG_0)->type != SCALAR_VALUE))) {
 		verbose(env, "safe policy: atomic field write requires a scalar source\n");
 		return -EACCES;
 	}
@@ -14372,6 +14467,23 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		    env->prog->aux->safety_policy == BPF_POLICY_SAFE)
 			goto check_callee;
 
+		/* Keep the caller's CPU range when a native writer takes one
+		 * scalar index. A field request only selects body verification.
+		 */
+		if (sub->native_frame && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    sub->arg_cnt == 1 && sub->args[0].arg_type == ARG_ANYTHING) {
+			const struct bpf_prog_aux *aux = env->prog->aux;
+
+			for (u32 j = 0; j < aux->ebpfos_field_access_cnt; j++) {
+				const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[j];
+
+				if (row->func_info_idx == subprog && aux->attach_btf == btf_vmlinux &&
+				    btf_type_by_id(btf_vmlinux, row->btf_id) &&
+				    !strcmp(btf_type_name(btf_vmlinux, row->btf_id), "__percpu_layout"))
+					goto check_callee;
+			}
+		}
+
 		if (err || caller_stack) {
 			/* Do not use an independent summary for this call. Keep
 			 * the actual caller capabilities and verify every instruction
@@ -15409,7 +15521,7 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 			     int *insn_idx_p)
 {
 	enum bpf_prog_type prog_type = resolve_prog_type(env->prog);
-	bool returns_cpu_specific_alloc_ptr = false, local_stats = false;
+	bool returns_cpu_specific_alloc_ptr = false, local_stats = false, cpu_instance = false;
 	const struct bpf_func_proto *fn = NULL;
 	enum bpf_return_type ret_type;
 	enum bpf_type_flag ret_flag;
@@ -16348,6 +16460,24 @@ ordinary_helper:
 
 		if (env->prog->aux->ebpfos_component &&
 		    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+			/* The template spans every possible CPU. per_cpu_ptr
+			 * rejects an out-of-range index, so require its proof here.
+			 */
+			if (reg->resident_path == RESIDENT_TEMPLATE && reg->btf == btf_vmlinux &&
+			    reg->type == (PTR_TO_BTF_ID | MEM_PERCPU) &&
+			    tnum_is_const(reg->var_off) && !reg->var_off.value) {
+				const struct bpf_reg_state *cpu = &regs[BPF_REG_2];
+
+				if (func_id == BPF_FUNC_this_cpu_ptr) {
+					cpu_instance = true;
+				} else if (cpu->type == SCALAR_VALUE && cpu->umax_value < nr_cpu_ids &&
+					   num_possible_cpus() == nr_cpu_ids) {
+					err = mark_chain_precision(env, BPF_REG_2);
+					if (err)
+						return err;
+					cpu_instance = true;
+				}
+			}
 			local_stats = func_id == BPF_FUNC_this_cpu_ptr &&
 				env->insn_aux_data[insn_idx].kop_helper_preserve_mask &&
 				reg->resident_path == RESIDENT_PERCPU && !cur_func(env)->subprogno &&
@@ -16497,6 +16627,10 @@ ordinary_helper:
 
 			if (local_stats)
 				regs[BPF_REG_0].resident_path = RESIDENT_LOCAL;
+			if (cpu_instance) {
+				regs[BPF_REG_0].type &= ~PTR_MAYBE_NULL;
+				regs[BPF_REG_0].resident_path = RESIDENT_INSTANCE;
+			}
 			regs[BPF_REG_0].btf = meta.ret_btf;
 			regs[BPF_REG_0].btf_id = meta.ret_btf_id;
 		}
@@ -19839,7 +19973,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	} else if (preempt_disable) {
 		env->cur_state->active_preempt_locks++;
 	} else if (preempt_enable) {
-		if (env->cur_state->active_preempt_locks == 0) {
+		if (env->cur_state->native_preempt_frame || !env->cur_state->active_preempt_locks) {
 			verbose(env, "unmatched attempt to enable preemption (kernel function %s)\n", func_name);
 			return -EINVAL;
 		}
@@ -20486,6 +20620,64 @@ static int sanitize_check_bounds(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* Require a positive guard on every path to the paired pointer load.
+ * The key's value at verification time cannot establish this property.
+ */
+static bool resident_percpu_read(struct bpf_verifier_env *env,
+				   const struct bpf_reg_state *base,
+				   const struct bpf_reg_state *offset)
+{
+	const struct bpf_insn *p = env->prog->insnsi;
+	int pc = env->insn_idx, i;
+	const struct bpf_insn *jump, *load;
+	const struct ebpfos_percpu_borrow *rule;
+
+	if (offset->resident_path != RESIDENT_DISPLACEMENT || pc < 11 ||
+	    base->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL | MEM_PERCPU) ||
+	    base->btf != btf_vmlinux || cur_func(env)->subprogno ||
+	    !env->prog->aux->ebpfos_resident_target || env->cur_state->speculative ||
+	    p[pc].code != (BPF_ALU64 | BPF_ADD | BPF_X) ||
+	    p[pc - 4].code != (BPF_LDX | BPF_MEM | BPF_DW) ||
+	    p[pc - 4].dst_reg != p[pc].dst_reg ||
+	    p[pc - 3].code != (BPF_LD | BPF_IMM | BPF_DW) ||
+	    p[pc - 3].src_reg != BPF_PSEUDO_BTF_ID ||
+	    p[pc - 3].dst_reg != p[pc].src_reg ||
+	    p[pc - 1].code != (BPF_LDX | BPF_MEM | BPF_DW) || p[pc - 1].off ||
+	    p[pc - 1].src_reg != p[pc].src_reg || p[pc - 1].dst_reg != p[pc].src_reg)
+		return false;
+
+	for (i = pc; i >= 3; i--) {
+		if (bpf_is_jmp_point(env, i))
+			return false;
+		switch (BPF_CLASS(p[i].code)) {
+		case BPF_ALU64:
+		case BPF_ALU:
+		case BPF_LD:
+		case BPF_LDX:
+			continue;
+		}
+		break;
+	}
+	if (i < 3 || i >= pc - 7 || bpf_is_jmp_point(env, i - 1))
+		return false;
+	jump = &p[i];
+	load = &p[i - 1];
+	if (jump->code != (BPF_JMP32 | BPF_JSLT | BPF_K) || jump->imm != 1 ||
+	    jump->off < pc - i || load->code != (BPF_LDX | BPF_MEM | BPF_W) ||
+	    load->off || load->dst_reg != jump->dst_reg || load->src_reg != p[i - 3].dst_reg)
+		return false;
+
+	for (rule = percpu_borrows; rule; rule = rule->next)
+		if (resident_var_at(env, i - 3, rule->enabled) &&
+		    resident_var_at(env, pc - 7, rule->offsets) &&
+		    resident_var_at(env, pc - 3, rule->slot) &&
+		    btf_type_by_id(btf_vmlinux, base->btf_id)->size == rule->size &&
+		    !strcmp(btf_type_name(btf_vmlinux, base->btf_id), rule->target) &&
+		    btf_int_word_field(btf_vmlinux, base->btf_id, 0, sizeof(u64)))
+			return true;
+	return false;
+}
+
 /* Handles arithmetic on a pointer and a scalar: computes new min/max and var_off.
  * Caller should also handle BPF_MOV case separately.
  * If we return -EACCES, caller may want to try again treating pointer as a
@@ -20534,6 +20726,13 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 	}
 
 	if (ptr_reg->type & PTR_MAYBE_NULL) {
+		if (resident_percpu_read(env, ptr_reg, off_reg)) {
+			__mark_reg_known_zero(dst_reg);
+			dst_reg->type = PTR_TO_MEM | MEM_RDONLY | PTR_UNTRUSTED;
+			dst_reg->mem_size = sizeof(u64);
+			dst_reg->resident_path = RESIDENT_CPU_WORD;
+			return 0;
+		}
 		/* Only livepatch may rely on the source to establish that
 		 * the base is live before computing an interior address.
 		 */
@@ -23484,6 +23683,8 @@ static int check_ld_imm(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		case PTR_TO_BTF_FUNC:
 			dst_reg->btf = aux->btf_var.btf;
 			dst_reg->btf_id = aux->btf_var.btf_id;
+			if (aux->btf_var.cpu_template)
+				dst_reg->resident_path = RESIDENT_TEMPLATE;
 			break;
 		case SCALAR_VALUE: {
 			const struct btf_type *symbol = btf_type_by_id(env->prog->aux->btf, aux->native_symbol_id);
@@ -24509,6 +24710,11 @@ static int process_bpf_exit_full(struct bpf_verifier_env *env,
 	if (err)
 		return err;
 
+	if (env->cur_state->native_preempt_frame == env->cur_state->curframe + 1) {
+		verbose(env, "safe policy: unpaired per-CPU preemption update\n");
+		return -EACCES;
+	}
+
 	/* The side effect of the prepare_func_exit which is
 	 * being skipped is that it frees bpf_func_state.
 	 * Typically, process_bpf_exit will only be hit with
@@ -25213,6 +25419,17 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 		    bytes <= (unsigned long)__end_rodata - addr)
 			aux->btf_var.mem_stable = BPF_MEM_KERNEL_STABLE;
 	}
+	if (!source_btf && btf == btf_vmlinux && env->prog->aux->ebpfos_component &&
+	    env->prog->aux->safety_policy == BPF_POLICY_SAFE && bpf_native_func_entry(env->prog))
+		aux->btf_var.resident_var = true;
+#ifdef CONFIG_SMP
+	if (aux->btf_var.resident_var && percpu && !strcmp(sym_name, "__percpu_area") &&
+	    addr == (unsigned long)__per_cpu_start && __btf_type_is_struct(t) &&
+	    t->size == (unsigned long)__per_cpu_end - addr &&
+	    !strcmp(btf_name_by_offset(btf, t->name_off), "__percpu_layout"))
+		aux->btf_var.cpu_template = true;
+#endif
+
 	if (btf_is_kernel(btf) && btf_pointer_global(btf, type)) {
 		aux->btf_var.reg_type = PTR_TO_BTF_ID | PTR_TRUSTED;
 		if (percpu)
