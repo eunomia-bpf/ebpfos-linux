@@ -13742,6 +13742,11 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	bool read_only = arg->arg_type & MEM_RDONLY;
 	int count;
 
+	if (arg->field_writer &&
+	    (reg->type != (PTR_TO_BTF_ID | PTR_TRUSTED) || reg->ref_obj_id ||
+	     reg->btf != btf_vmlinux || reg->btf_id != arg->btf_id ||
+	     !tnum_is_const(reg->var_off) || reg->var_off.value))
+		return -EACCES;
 	if (arg->has_scalar_max) {
 		if (reg->type != SCALAR_VALUE || reg->umax_value > arg->scalar_max)
 			return -EACCES;

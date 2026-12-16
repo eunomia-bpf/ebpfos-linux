@@ -799,6 +799,8 @@ struct bpf_subprog_arg_info {
 	/* A callback is non-NULL whenever any selected unsigned count is nonzero. */
 	u64 callback_count_mask;
 	u64 callback_count32_mask;
+	/* Every caller must supply the exact writable resident record. */
+	bool field_writer : 1;
 	/* Fixed interior address within the independently checked BTF object. */
 	bool has_btf_offset : 1;
 	bool has_scalar_max : 1;
