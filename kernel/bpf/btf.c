@@ -7415,16 +7415,15 @@ enum bpf_struct_walk_result {
 	WALK_STRUCT,
 };
 
-static void btf_pointer_flags(const struct btf *btf, u32 id,
-			      enum bpf_type_flag *flags, bool *nullable)
+void btf_pointer_flags(const struct btf *btf, u32 id,
+		       enum bpf_type_flag *flags, bool *nullable)
 {
 	const struct btf_type *t = btf_type_by_id(btf, id);
 	const char *tag;
 
 	if (nullable)
 		*nullable = true;
-	for (; t && (btf_type_is_modifier(t) || btf_type_is_type_tag(t));
-	     t = btf_type_by_id(btf, t->type)) {
+	for (; t && btf_type_is_modifier(t); t = btf_type_by_id(btf, t->type)) {
 		if (!btf_type_is_type_tag(t) || btf_type_kflag(t))
 			continue;
 		tag = __btf_name_by_offset(btf, t->name_off);

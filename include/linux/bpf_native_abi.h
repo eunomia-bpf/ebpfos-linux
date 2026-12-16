@@ -34,6 +34,8 @@ struct bpf_subprog_arg_info;
 struct bpf_verifier_log;
 struct btf_type;
 bool btf_native_scalar_storage(struct btf *btf, u32 id, u32 depth);
+void btf_pointer_flags(const struct btf *btf, u32 id,
+		       enum bpf_type_flag *flags, bool *nullable);
 int btf_native_pointer_word(struct btf *btf, u32 id, u32 offset, u32 *pointer);
 int btf_native_pointer_arg(struct btf *btf, u32 id, struct bpf_subprog_arg_info *arg,
                            struct bpf_verifier_log *log);
