@@ -45,6 +45,10 @@ enum resident_path {
 	EXT4_GEOMETRY,
 	EXT4_DISK,
 	LOCKED_RQ,
+	CPU_OFFSETS,
+	CPU_DISPLACEMENT,
+	HYBRID_KEY,
+	HYBRID_STORAGE,
 	TCP_ACK,
 	TCP_ACK_NET,
 	TCP_ACK_STATS,
@@ -671,6 +675,7 @@ struct bpf_insn_aux_data {
 				u32 mem_size;	/* mem_size for non-struct typed var */
 			};
 			u8 mem_stable;
+			u8 resident_path;
 		} btf_var;
 		/* if instruction is a call to bpf_loop this field tracks
 		 * the state of the relevant registers to make decision about inlining

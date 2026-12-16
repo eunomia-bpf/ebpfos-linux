@@ -10251,6 +10251,17 @@ static bool use_source_invariant(struct bpf_verifier_env *env, struct bpf_reg_st
 	return false;
 }
 
+/* A full aligned word from the boot-fixed offset table selects a CPU
+ * only when every index in the checked range denotes a possible CPU.
+ */
+static bool resident_cpu_displacement(const struct bpf_reg_state *reg, int off, int size)
+{
+	return reg->resident_path == CPU_OFFSETS && reg->type == (PTR_TO_MEM | MEM_RDONLY) &&
+	       !off && size == sizeof(unsigned long) && num_possible_cpus() == nr_cpu_ids &&
+	       reg->umax_value < (u64)nr_cpu_ids * size &&
+	       !((reg->var_off.value | reg->var_off.mask) & (size - 1));
+}
+
 static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regno,
 			    int off, int bpf_size, enum bpf_access_type t,
 			    int value_regno, bool strict_alignment_once, bool is_ldsx,
@@ -10398,7 +10409,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		err = check_mem_region_access(env, regno, off, size,
 					      reg->mem_size, false);
 		if (!err && value_regno >= 0 && (t == BPF_READ || rdonly_mem)) {
+			bool displacement = resident_cpu_displacement(reg, off, size);
+
 			mark_reg_unknown(env, regs, value_regno);
+			if (displacement)
+				regs[value_regno].resident_path = CPU_DISPLACEMENT;
 			/* The same rule covers a component's own object: a full
 			 * word read out of it is an address the kernel supplied,
 			 * and the native function simply loaded through it.
@@ -20442,6 +20457,60 @@ static int sanitize_check_bounds(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* arch_enable_hybrid_capacity_scale publishes a permanent per-CPU
+ * allocation before enabling its key. Prove the positive fall-through
+ * from the actual key read, never from its value at verification time.
+ * Only straight-line loads and arithmetic may separate guard and use.
+ */
+static bool resident_capacity_read(struct bpf_verifier_env *env,
+				   const struct bpf_reg_state *base,
+				   const struct bpf_reg_state *offset)
+{
+	const struct bpf_insn *p = env->prog->insnsi;
+	int pc = env->insn_idx, i;
+	const struct bpf_insn *jump, *load;
+
+	if (offset->resident_path != CPU_DISPLACEMENT || pc < 8 ||
+	    base->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL | MEM_PERCPU) ||
+	    base->btf != btf_vmlinux || cur_func(env)->subprogno ||
+	    !env->prog->aux->ebpfos_resident_target || env->cur_state->speculative ||
+	    p[pc].code != (BPF_ALU64 | BPF_ADD | BPF_X) ||
+	    p[pc - 4].code != (BPF_LDX | BPF_MEM | BPF_DW) ||
+	    p[pc - 4].dst_reg != p[pc].dst_reg ||
+	    p[pc - 3].code != (BPF_LD | BPF_IMM | BPF_DW) ||
+	    p[pc - 3].src_reg != BPF_PSEUDO_BTF_ID ||
+	    env->insn_aux_data[pc - 3].btf_var.resident_path != HYBRID_STORAGE ||
+	    p[pc - 3].dst_reg != p[pc].src_reg ||
+	    p[pc - 1].code != (BPF_LDX | BPF_MEM | BPF_DW) || p[pc - 1].off ||
+	    p[pc - 1].src_reg != p[pc].src_reg || p[pc - 1].dst_reg != p[pc].src_reg ||
+	    strcmp(btf_type_name(btf_vmlinux, base->btf_id), "arch_hybrid_cpu_scale"))
+		return false;
+
+	for (i = pc; i >= 3; i--) {
+		if (bpf_is_jmp_point(env, i))
+			return false;
+		switch (BPF_CLASS(p[i].code)) {
+		case BPF_ALU64:
+		case BPF_ALU:
+		case BPF_LD:
+		case BPF_LDX:
+			continue;
+		}
+		break;
+	}
+	if (i < 3 || i >= pc - 4 || bpf_is_jmp_point(env, i - 1))
+		return false;
+	jump = &p[i];
+	load = &p[i - 1];
+	return jump->code == (BPF_JMP32 | BPF_JSLT | BPF_K) && jump->imm == 1 &&
+	       jump->off >= pc - i && load->code == (BPF_LDX | BPF_MEM | BPF_W) &&
+	       load->off == offsetof(struct static_key_false, key.enabled) &&
+	       load->dst_reg == jump->dst_reg && load->src_reg == p[i - 3].dst_reg &&
+	       p[i - 3].code == (BPF_LD | BPF_IMM | BPF_DW) &&
+	       p[i - 3].src_reg == BPF_PSEUDO_BTF_ID &&
+	       env->insn_aux_data[i - 3].btf_var.resident_path == HYBRID_KEY;
+}
+
 /* Handles arithmetic on a pointer and a scalar: computes new min/max and var_off.
  * Caller should also handle BPF_MOV case separately.
  * If we return -EACCES, caller may want to try again treating pointer as a
@@ -20490,6 +20559,13 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 	}
 
 	if (ptr_reg->type & PTR_MAYBE_NULL) {
+		if (resident_capacity_read(env, ptr_reg, off_reg)) {
+			__mark_reg_known_zero(dst_reg);
+			dst_reg->type = PTR_TO_MEM | MEM_RDONLY | PTR_UNTRUSTED;
+			dst_reg->mem_size = sizeof(unsigned long);
+			dst_reg->resident_path = HYBRID_STORAGE;
+			return 0;
+		}
 		/* Only livepatch may rely on the source to establish that
 		 * the base is live before computing an interior address.
 		 */
@@ -20512,8 +20588,11 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 	 * source's own `p->field + index` (623 census rows, 11-17, 400 of
 	 * them per-cpu).
 	 */
-	if (ptr_reg->type & PTR_UNTRUSTED)
+	if (ptr_reg->type & PTR_UNTRUSTED) {
+		if (ptr_reg->resident_path)
+			return -EACCES;
 		return 0;
+	}
 
 	switch (base_type(ptr_reg->type)) {
 	case PTR_TO_CTX:
@@ -23428,6 +23507,8 @@ static int check_ld_imm(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		switch (base_type(dst_reg->type)) {
 		case PTR_TO_MEM:
 			dst_reg->mem_size = aux->btf_var.mem_size;
+			if (aux->btf_var.resident_path == CPU_OFFSETS)
+				dst_reg->resident_path = CPU_OFFSETS;
 			break;
 		case PTR_TO_BTF_ID:
 		case PTR_TO_BTF_FUNC:
@@ -25162,6 +25243,19 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 		    bytes <= (unsigned long)__end_rodata - addr)
 			aux->btf_var.mem_stable = BPF_MEM_KERNEL_STABLE;
 	}
+	/* Only resident VAR relocations identify this architecture contract. */
+	if (IS_ENABLED(CONFIG_X86_64) && IS_ENABLED(CONFIG_SMP) && !source_btf &&
+	    btf == btf_vmlinux && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    bpf_native_func_entry(env->prog) && env->prog->aux->ebpfos_component) {
+		if (!strcmp(sym_name, "__per_cpu_offset") &&
+		    aux->btf_var.mem_stable == BPF_MEM_KERNEL_STABLE)
+			aux->btf_var.resident_path = CPU_OFFSETS;
+		else if (!strcmp(sym_name, "arch_hybrid_cap_scale_key"))
+			aux->btf_var.resident_path = HYBRID_KEY;
+		else if (!strcmp(sym_name, "arch_cpu_scale"))
+			aux->btf_var.resident_path = HYBRID_STORAGE;
+	}
+
 	if (btf_is_kernel(btf) && btf_pointer_global(btf, type)) {
 		aux->btf_var.reg_type = PTR_TO_BTF_ID | PTR_TRUSTED;
 		if (percpu)
