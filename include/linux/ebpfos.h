@@ -60,14 +60,15 @@ struct ebpfos_guarded_member {
 	const char *guard_grant, *guard_alias, *grant;
 };
 
-/* An entry may forward its arguments or a locked record/member pair. */
-struct ebpfos_guarded_pair {
+/* An entry may forward a live pair, a locked member or its CPU index. */
+struct ebpfos_guarded_call {
 	struct btf_id_set8 *calls;
 	u32 entry_id;
 	const struct ebpfos_guarded_member *member;
+	const char *cpu_call_grant;
 	const void *features, *active, *enabled;
 	u32 mask, cpu_off, task_cpu_off;
-	struct ebpfos_guarded_pair *next;
+	struct ebpfos_guarded_call *next;
 };
 
 /* A resident trace wrapper owns its callback data and read-side lock. */
@@ -162,7 +163,7 @@ static inline int ebpfos_preempt_delta(const struct bpf_kop *kop, u64 payload) {
 #endif
 
 #ifdef CONFIG_EBPFOS
-int ebpfos_register_guarded_pair(struct ebpfos_guarded_pair *rule);
+int ebpfos_register_guarded_call(struct ebpfos_guarded_call *rule);
 int ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule);
 void ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule);
 void ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule);

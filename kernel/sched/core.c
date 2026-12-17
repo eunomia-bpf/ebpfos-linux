@@ -8911,7 +8911,7 @@ BTF_KFUNCS_END(fair_tick_call)
  */
 static int __init sched_register_tick(u32 entry)
 {
-	static struct ebpfos_guarded_pair tick __ro_after_init = {
+	static struct ebpfos_guarded_call tick __ro_after_init = {
 		.calls = &fair_tick_call,
 		.features = &sysctl_sched_features,
 		.mask = BIT(__SCHED_FEAT_HRTICK),
@@ -8922,7 +8922,7 @@ static int __init sched_register_tick(u32 entry)
 	};
 
 	tick.entry_id = entry;
-	return ebpfos_register_guarded_pair(&tick);
+	return ebpfos_register_guarded_call(&tick);
 }
 #else
 static int __init sched_register_tick(u32 entry) { return 0; }
@@ -8949,7 +8949,7 @@ static int __init sched_register_trace_contract(void)
 	};
 #ifndef CONFIG_FAIR_GROUP_SCHED
 #ifdef CONFIG_THREAD_INFO_IN_TASK
-	static struct ebpfos_guarded_pair dequeue __ro_after_init = {
+	static struct ebpfos_guarded_call dequeue __ro_after_init = {
 		.calls = &fair_dequeue_call,
 		.member = &fair_dequeue,
 	};
@@ -8985,7 +8985,7 @@ static int __init sched_register_trace_contract(void)
 	static_assert(sizeof_field(struct task_struct, se.on_rq) == 1);
 	dequeue.entry_id = fair_trace_entry[0];
 	if (!err)
-		err = ebpfos_register_guarded_pair(&dequeue);
+		err = ebpfos_register_guarded_call(&dequeue);
 #endif
 #endif
 	return err ?: sched_register_tick(fair_trace_entry[0]);
