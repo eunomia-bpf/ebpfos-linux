@@ -8985,6 +8985,28 @@ static bool sched_selected_task(unsigned long address, u32 index)
 /* With one CFS queue per CPU, task_rq(p)->cfs is protected by the
  * runqueue lock held across the class callback.
  */
+static bool sched_selected_rq(unsigned long address, u32 index)
+{
+	return address && !index && address == (unsigned long)fair_sched_class.set_next_task;
+}
+
+/* account_entity_enqueue links a queued task into this runqueue under
+ * its lock. Dequeue unlinks it under the same lock. With group scheduling
+ * disabled there is no throttled group between the task and this list.
+ */
+BTF_ID_LIST_SINGLE(sched_link, struct, list_head)
+static const struct ebpfos_list_move fair_move = {
+	.link_type = sched_link,
+	.guard_off = offsetof(struct task_struct, on_rq),
+	.queued = TASK_ON_RQ_QUEUED,
+	.node_off = offsetof(struct task_struct, se.group_node),
+	.guard_grant = "task_struct.on_rq",
+	.move_grant = "rq.cfs_tasks.move",
+	.next_grant = "task_struct.se.group_node.next",
+	.prev_grant = "task_struct.se.group_node.prev",
+	.first_grant = "rq.cfs_tasks.next",
+};
+
 BTF_ID_LIST_SINGLE(timeline_entity, struct, sched_entity)
 static const struct ebpfos_member_read timeline_root = {
 	.slot = &runqueues.cfs.tasks_timeline.rb_root.rb_node,
@@ -9058,6 +9080,9 @@ static const struct ebpfos_record_lock removed_lock = {
 
 /* Without proxy execution curr and donor occupy the same slot. */
 static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
+	{ EBPFOS_FIELD(rq, cfs_tasks), .live_arg = sched_selected_rq, .move = &fair_move },
+#endif
 	{ EBPFOS_FIELD(rq, curr), .target = "task_struct",
 #if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
 	  .trace = &resched_event,

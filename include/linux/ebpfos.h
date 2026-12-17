@@ -108,6 +108,14 @@ struct ebpfos_member_slot {
 	const char *grant;
 };
 
+/* The locked head and the queued member form a single list_move. */
+struct ebpfos_list_move {
+	const u32 *link_type;
+	u32 guard_off, queued, node_off;
+	const char *guard_grant, *move_grant;
+	const char *next_grant, *prev_grant, *first_grant;
+};
+
 /* Built-in owners register live fields before the end of kernel init.
  * A private pointer requires the resident function's namespace at entry.
  */
@@ -123,6 +131,7 @@ struct ebpfos_borrow {
 	const struct ebpfos_member_read *member_read;
 	const struct ebpfos_record_field *entry_updates;
 	const struct ebpfos_member_slot *selected_slot;
+	const struct ebpfos_list_move *move;
 	const struct ebpfos_trace_contract *trace;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;
