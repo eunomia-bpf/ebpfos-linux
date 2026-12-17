@@ -27249,17 +27249,31 @@ static int check_native_frames(struct bpf_verifier_env *env)
 			const struct btf_type *tag = btf_type_by_id(btf, id);
 			const char *value = btf_name_by_offset(btf, tag->name_off) + 15;
 			u32 incoming, outgoing, local, alignment;
+			char extra;
 
-			sscanf(value, "%u:%u:%u:%u", &incoming, &outgoing, &local, &alignment);
+			/* Check the entire declaration before narrowing to u16. */
+			if (sub->native_frame ||
+			    sscanf(value, "%5u:%5u:%5u:%5u%c", &incoming, &outgoing,
+				   &local, &alignment, &extra) != 4 ||
+			    (incoming | outgoing | local | alignment) > U16_MAX ||
+			    alignment < 8 || !is_power_of_2(alignment)) {
+				verbose(env, "invalid native frame declaration for func#%u\n", i);
+				return -EINVAL;
+			}
 			proto = btf_type_by_id(btf, fn->type);
 			err = bpf_native_abi_plan(btf, proto, &sub->native_abi, aux->trusted_kernel);
 			if (err)
 				return err;
 			err = bpf_native_abi_tail(btf, fn, &sub->native_abi);
 			if (err) return err;
-			/* Trusted code carries the compiler's physical frame. BTF
-			 * source types need not retain its calling convention or padding.
+			/* Include the typed variadic tail in the incoming extent.
+			 * A trusted physical frame may differ from the source ABI.
 			 */
+			if (!aux->trusted_kernel && aux->safety_policy == BPF_POLICY_SAFE &&
+			    incoming != sub->native_abi.stack_size) {
+				verbose(env, "safe policy: native input size differs from ABI for func#%u\n", i);
+				return -EINVAL;
+			}
 			sub->native_frame = true;
 			sub->native_arg_in = incoming;
 			sub->native_arg_out = outgoing;
