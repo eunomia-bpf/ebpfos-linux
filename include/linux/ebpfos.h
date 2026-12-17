@@ -46,7 +46,7 @@ struct ebpfos_percpu_atomic {
 /* A positive key pins the first word of each possible CPU's record. */
 struct ebpfos_percpu_borrow {
 	const void *enabled, *slot, *offsets;
-	const char *target;
+	const u32 *target_id;
 	u32 size;
 	struct ebpfos_percpu_borrow *next;
 };
@@ -132,7 +132,7 @@ struct ebpfos_list_move {
  * A private pointer requires the resident function's namespace at entry.
  */
 struct ebpfos_borrow {
-	const char *owner, *target;
+	const u32 *owner_id, *target_id;
 	u32 owner_size, offset;
 	const char *entry_prefix, *cpu_grant, *cpu_alias;
 	/* A built-in caller can guarantee a live argument at a specific slot. */
@@ -151,8 +151,10 @@ struct ebpfos_borrow {
 	struct ebpfos_borrow *next;
 };
 
+#define EBPFOS_BORROW_TYPE(type) BTF_ID_LIST_SINGLE(ebpfos_##type, struct, type)
+
 #define EBPFOS_FIELD(type, member) \
-	.owner = #type, .owner_size = sizeof(struct type), \
+	.owner_id = ebpfos_##type, .owner_size = sizeof(struct type), \
 	.offset = offsetof(struct type, member)
 
 struct bpf_kop;
