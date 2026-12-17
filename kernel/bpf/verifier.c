@@ -9421,7 +9421,25 @@ static bool check_native_preempt_pair(struct bpf_verifier_env *env)
 	return false;
 }
 
+static bool requested_field(struct bpf_verifier_env *env, u32 id, u64 off, int size)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	u32 i;
+
+	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
+		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
+
+		if (row->func_info_idx == cur_func(env)->subprogno && row->btf_id == id &&
+		    row->offset == off && row->size == size)
+			return true;
+	}
+	return false;
+}
+
 static bool resident_owner_clear(struct bpf_verifier_env *env, int off, int size, u8 arg);
+
+static bool resident_record_clear(struct bpf_verifier_env *env,
+				  const struct bpf_reg_state *reg, int off, int size);
 
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				       const struct bpf_reg_state *reg,
@@ -9447,6 +9465,9 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	    owner >= aux->func_info_cnt || reg->type & (MEM_RDONLY | NON_OWN_REF))
 		return false;
 
+	if (reg->resident_path == RESIDENT_OWNER_RECORD)
+		return resident_record_clear(env, reg, off, size);
+
 	/* Only the frame holding the native pair may update a CPU slot.
 	 * A field grant cannot borrow the caller's preemption protection.
 	 */
@@ -9458,14 +9479,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		return false;
 	}
 
-	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
-		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
-
-		if (row->func_info_idx == owner && row->btf_id == reg->btf_id &&
-		    row->offset == off && row->size == size)
-			break;
-	}
-	if (i == aux->ebpfos_field_access_cnt)
+	if (!requested_field(env, reg->btf_id, off, size))
 		return false;
 	if (reg->resident_path == RESIDENT_OWNER_CPU)
 		return reg->type == PTR_TO_BTF_ID &&
@@ -9680,6 +9694,65 @@ static int resident_owner_arg(struct bpf_verifier_env *env)
 	    rule->clear->entry != kallsyms_lookup_name(env->prog->aux->attach_func_name))
 		return -1;
 	return src->resident_arg;
+}
+
+static const struct ebpfos_record_lock *
+resident_record_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *reg)
+{
+	const struct ebpfos_borrow *rule;
+	unsigned long entry;
+
+	if (reg->resident_path != RESIDENT_OWNER_RECORD || reg->type != PTR_TO_BTF_ID ||
+	    reg->btf != btf_vmlinux || env->cur_state->curframe != 1 ||
+	    env->cur_state->speculative || !resident_original_insns(env, env->insn_idx, env->insn_idx))
+		return NULL;
+	entry = kallsyms_lookup_name(env->prog->aux->attach_func_name);
+	for (rule = resident_borrows; rule; rule = rule->next) {
+		const struct ebpfos_record_lock *lock = rule->record_lock;
+
+		if (!lock || !rule->clear || rule->clear->entry != entry || !rule->live_arg ||
+		    !rule->live_arg(entry, reg->resident_arg) || *lock->type != reg->btf_id ||
+		    (unsigned long)lock->record - (unsigned long)__per_cpu_start != reg->resident_record_off)
+			continue;
+		return lock;
+	}
+	return NULL;
+}
+
+/* The request names the full CPU template. The instruction addresses the
+ * narrower record, and only the acquiring frame may reset its counters.
+ */
+static bool resident_record_clear(struct bpf_verifier_env *env,
+				  const struct bpf_reg_state *reg, int off, int size)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	struct bpf_verifier_state *state = env->cur_state;
+	const struct ebpfos_record_clear *field;
+	const struct ebpfos_record_lock *lock;
+	struct bpf_reference_state *held;
+	int layout;
+
+	if (BPF_CLASS(insn->code) != BPF_ST || BPF_MODE(insn->code) != BPF_MEM ||
+	    insn->imm || !tnum_is_const(reg->var_off))
+		return false;
+	lock = resident_record_rule(env, reg);
+	if (!lock || !lock->clears)
+		return false;
+	held = find_lock_state(state, REF_TYPE_NATIVE_LOCK,
+			       reg->resident_record_off + lock->offset + 1, state->active_lock_ptr);
+	if (!held || held->lock_frameno != state->curframe ||
+	    kallsyms_lookup_name(held->ptr) != lock->acquire)
+		return false;
+	for (field = lock->clears; field->grant; field++)
+		if (field->offset == off && field->size == size)
+			break;
+	if (!field->grant || !parse_option_str(ebpfos_safe_writes, field->grant) ||
+	    !btf_type_is_scalar_region(reg->btf, reg->btf_id, off, size))
+		return false;
+	layout = btf_find_by_name_kind(btf_vmlinux, "__percpu_layout", BTF_KIND_STRUCT);
+	if (layout <= 0)
+		return false;
+	return requested_field(env, layout, (u64)reg->resident_record_off + off, size);
 }
 
 /* The fallthrough must compare the same slot with the selected owner's
@@ -18703,9 +18776,6 @@ static bool is_native_ref_release_arg(struct bpf_verifier_env *env,
 	return false;
 }
 
-/* An ops field supplies only its kernel prototype. A byte span needs an
- * explicit provider declaration. Never infer a count from the next scalar.
- */
 /* A record borrow is not a trusted pointer. Only the registered pair
  * may take its exact embedded lock, in the direct callee of the owner.
  */
@@ -18714,32 +18784,23 @@ static bool resident_record_lock(struct bpf_verifier_env *env,
 				 const struct bpf_reg_state *reg)
 {
 	const struct bpf_kfunc_desc *desc = meta->desc;
-	const struct ebpfos_borrow *rule;
+	const struct ebpfos_record_lock *lock;
 	const char *name;
-	unsigned long entry;
 
-	if (reg->resident_path != RESIDENT_OWNER_RECORD || reg->type != PTR_TO_BTF_ID ||
-	    reg->btf != btf_vmlinux || meta->btf != btf_vmlinux || !meta->native_call ||
-	    !desc || desc->offset || !desc->native_call || !meta->func_decl ||
-	    !btf_type_is_func(meta->func_decl) || env->cur_state->curframe != 1 ||
-	    env->cur_state->speculative || !resident_original_insns(env, env->insn_idx, env->insn_idx))
+	if (meta->btf != btf_vmlinux || !meta->native_call || !desc || desc->offset ||
+	    !desc->native_call || !meta->func_decl || !btf_type_is_func(meta->func_decl))
 		return false;
-	entry = kallsyms_lookup_name(env->prog->aux->attach_func_name);
+	lock = resident_record_rule(env, reg);
+	if (!lock || !tnum_equals_const(reg->var_off, lock->offset))
+		return false;
 	name = btf_name_by_offset(meta->btf, meta->func_decl->name_off);
-	for (rule = resident_borrows; rule; rule = rule->next) {
-		const struct ebpfos_record_lock *lock = rule->record_lock;
-
-		if (!lock || !rule->clear || rule->clear->entry != entry || !rule->live_arg ||
-		    !rule->live_arg(entry, reg->resident_arg) || *lock->type != reg->btf_id ||
-		    (unsigned long)lock->record - (unsigned long)__per_cpu_start != reg->resident_record_off ||
-		    !tnum_equals_const(reg->var_off, lock->offset))
-			continue;
-		return (desc->addr == lock->acquire && ebpfos_native_lock_acquire(name)) ||
-		       (desc->addr == lock->release && ebpfos_native_lock_release(name));
-	}
-	return false;
+	return (desc->addr == lock->acquire && ebpfos_native_lock_acquire(name)) ||
+	       (desc->addr == lock->release && ebpfos_native_lock_release(name));
 }
 
+/* An ops field supplies only its kernel prototype. A byte span needs an
+ * explicit provider declaration. Never infer a count from the next scalar.
+ */
 static int check_safe_native_pointer(struct bpf_verifier_env *env,
 				     struct bpf_kfunc_call_arg_meta *meta,
 				     const struct bpf_native_abi *abi,

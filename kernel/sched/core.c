@@ -8993,7 +8993,20 @@ static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
+#define REMOVED_CLEAR(field) { offsetof(struct cfs_rq, removed.field), \
+			       sizeof_field(struct cfs_rq, removed.field), \
+			       "__percpu_layout.runqueues.cfs.removed." #field }
+static const struct ebpfos_record_clear removed_clears[] = {
+	REMOVED_CLEAR(nr),
+	REMOVED_CLEAR(load_avg),
+	REMOVED_CLEAR(util_avg),
+	REMOVED_CLEAR(runnable_avg),
+	{}
+};
+#undef REMOVED_CLEAR
+
 static const struct ebpfos_record_lock removed_lock = {
+	.clears = removed_clears,
 	.record = &runqueues.cfs,
 	.type = cfs_record,
 	.offset = offsetof(struct cfs_rq, removed.lock),

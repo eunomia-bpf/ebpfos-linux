@@ -73,14 +73,21 @@ struct ebpfos_trace_contract {
 	struct ebpfos_trace_contract *next;
 };
 
-/* A locked owner may clear a slot equal to its embedded member. */
+/* Exact scalar fields that may be reset while the record lock is held. */
+struct ebpfos_record_clear {
+	u32 offset, size;
+	const char *grant;
+};
+
 struct ebpfos_record_lock {
 	const void __percpu *record;
 	const u32 *type;
 	u32 offset;
 	unsigned long acquire, release;
+	const struct ebpfos_record_clear *clears;
 };
 
+/* A locked owner may clear a slot equal to its embedded member. */
 struct ebpfos_percpu_clear {
 	const void __percpu *slot;
 	unsigned long entry;
