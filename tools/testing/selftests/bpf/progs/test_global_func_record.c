@@ -88,4 +88,14 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 	return read_queue((void *)&area->runqueues.cfs + (shifted ? 8 : 0));
 }
 
+extern u64 sched_clock_cpu(int cpu) __ksym __weak;
+
+SEC("?component/update_rq_clock")
+NATIVE int update_rq_clock(struct rq *rq __arg_trusted)
+{
+	/* CPU zero is in range but need not own this runqueue. */
+	sched_clock_cpu(0);
+	return 0;
+}
+
 char _license[] SEC("license") = "GPL";

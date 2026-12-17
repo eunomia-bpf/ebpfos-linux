@@ -6025,13 +6025,13 @@ static const struct ebpfos_trace_contract *resident_trace(u32 id)
 	return NULL;
 }
 
-static struct ebpfos_guarded_pair *guarded_pairs __ro_after_init;
+static struct ebpfos_guarded_call *guarded_calls __ro_after_init;
 
-static const struct ebpfos_guarded_pair *resident_pair(u32 id)
+static const struct ebpfos_guarded_call *resident_guarded_call(u32 id)
 {
-	const struct ebpfos_guarded_pair *rule;
+	const struct ebpfos_guarded_call *rule;
 
-	for (rule = guarded_pairs; rule; rule = rule->next)
+	for (rule = guarded_calls; rule; rule = rule->next)
 		if (btf_id_set8_contains(rule->calls, id))
 			return rule;
 	return NULL;
@@ -6041,18 +6041,18 @@ static const struct ebpfos_guarded_pair *resident_pair(u32 id)
 static int resident_call_filter(const struct bpf_prog *prog, u32 id)
 {
 	const struct ebpfos_trace_contract *rule = resident_trace(id);
-	const struct ebpfos_guarded_pair *pair = resident_pair(id);
+	const struct ebpfos_guarded_call *call = resident_guarded_call(id);
 	const struct bpf_prog_aux *aux = prog->aux;
 
-	if (!rule && !pair)
+	if (!rule && !call)
 		return 0;
 	return aux->ebpfos_component && aux->safety_policy == BPF_POLICY_SAFE &&
 	       prog->expected_attach_type == BPF_TRACE_REPLACE && !aux->trusted_kernel &&
 	       !aux->dst_prog && aux->attach_btf == btf_vmlinux &&
-	       aux->attach_btf_id == (rule ? rule->entry_id : pair->entry_id) ? 0 : -EACCES;
+	       aux->attach_btf_id == (rule ? rule->entry_id : call->entry_id) ? 0 : -EACCES;
 }
 
-int __init ebpfos_register_guarded_pair(struct ebpfos_guarded_pair *rule)
+int __init ebpfos_register_guarded_call(struct ebpfos_guarded_call *rule)
 {
 	const struct btf_kfunc_id_set set = {
 		.set = rule->calls,
@@ -6063,15 +6063,16 @@ int __init ebpfos_register_guarded_pair(struct ebpfos_guarded_pair *rule)
 	if (!rule->calls->cnt)
 		return 0;
 	if (!rule->entry_id || rule->calls->cnt != 1 ||
-	    (!rule->member && (!rule->features || !rule->mask ||
-			       !rule->active || !rule->enabled)) ||
-	    resident_pair(rule->calls->pairs[0].id) ||
+	    (rule->member && rule->cpu_call_grant) ||
+	    (!rule->member && !rule->cpu_call_grant &&
+	     (!rule->features || !rule->mask || !rule->active || !rule->enabled)) ||
+	    resident_guarded_call(rule->calls->pairs[0].id) ||
 	    resident_trace(rule->calls->pairs[0].id))
 		return -EINVAL;
 	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &set);
 	if (!err) {
-		rule->next = guarded_pairs;
-		guarded_pairs = rule;
+		rule->next = guarded_calls;
+		guarded_calls = rule;
 	}
 	return err;
 }
@@ -6086,7 +6087,8 @@ int __init ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule)
 
 	if (!rule->calls->cnt)
 		return 0;
-	if (!rule->entry_id || rule->calls->cnt != 1 || resident_pair(rule->calls->pairs[0].id) ||
+	if (!rule->entry_id || rule->calls->cnt != 1 ||
+	    resident_guarded_call(rule->calls->pairs[0].id) ||
 	    resident_trace(rule->calls->pairs[0].id) ||
 	    (rule->owner_id && (!*rule->owner_id || rule->flag_mask || rule->cpu_member)) ||
 	    (rule->cpu_member && rule->flag_mask))
@@ -20749,7 +20751,7 @@ static bool resident_member_guard(struct bpf_verifier_env *env,
  * entry arguments. No component-supplied address or bound is authoritative.
  */
 static bool resident_feature_guard(struct bpf_verifier_env *env,
-				const struct ebpfos_guarded_pair *rule)
+				const struct ebpfos_guarded_call *rule)
 {
 	struct bpf_insn *p = env->prog->insnsi;
 	const struct bpf_reg_state *regs = cur_regs(env);
@@ -20809,9 +20811,36 @@ static bool resident_feature_guard(struct bpf_verifier_env *env,
 	return true;
 }
 
+/* A scalar within the CPU range is insufficient. The call must consume
+ * a fresh load of the immutable CPU field from the entry's first argument.
+ */
+static bool resident_cpu_guard(struct bpf_verifier_env *env,
+			       const struct ebpfos_guarded_call *call)
+{
+	const struct bpf_reg_state *regs = cur_regs(env), *owner;
+	const struct ebpfos_borrow *rule;
+	const struct bpf_insn *ld;
+	int pc = env->insn_idx;
+
+	if (!pc || bpf_is_jmp_point(env, pc) || env->cur_state->active_locks ||
+	    !resident_original_insns(env, pc - 1, pc) ||
+	    !parse_option_str(ebpfos_safe_writes, call->cpu_call_grant))
+		return false;
+	ld = &env->prog->insnsi[pc - 1];
+	if (ld->code != (BPF_LDX | BPF_MEM | BPF_W) || ld->dst_reg != BPF_REG_1 ||
+	    ld->src_reg < BPF_REG_6 || ld->src_reg > BPF_REG_9 || ld->off != call->cpu_off ||
+	    regs[1].type != SCALAR_VALUE || regs[1].umax_value >= nr_cpu_ids)
+		return false;
+	owner = &regs[ld->src_reg];
+	if (!resident_entry_owner(env, owner, 0) || owner->ref_obj_id)
+		return false;
+	rule = resident_rule(env, owner, ld->off);
+	return rule && resident_cpu_field(rule, owner);
+}
+
 /* A second call or a back edge across the call could repeat the effect. */
-static bool resident_pair_guard(struct bpf_verifier_env *env,
-				const struct ebpfos_guarded_pair *rule)
+static bool resident_call_guard(struct bpf_verifier_env *env,
+				const struct ebpfos_guarded_call *rule)
 {
 	struct bpf_insn *p = env->prog->insnsi;
 	u32 *site = rule->member ? &env->guarded_member_pc : &env->guarded_pair_pc;
@@ -20821,9 +20850,13 @@ static bool resident_pair_guard(struct bpf_verifier_env *env,
 	    env->cur_state->curframe || cur_func(env)->subprogno ||
 	    rule->entry_id != env->prog->aux->attach_btf_id)
 		return false;
-	if (rule->member ? !resident_member_guard(env, rule->member) :
-			   !resident_feature_guard(env, rule))
+	if (rule->cpu_call_grant) {
+		if (!resident_cpu_guard(env, rule))
+			return false;
+	} else if (rule->member ? !resident_member_guard(env, rule->member) :
+				  !resident_feature_guard(env, rule)) {
 		return false;
+	}
 	if (*site)
 		return *site == pc;
 	for (i = pc + 1; i < env->subprog_info[1].start; i++) {
@@ -20986,13 +21019,14 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 #endif
 	if (meta.btf == btf_vmlinux && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
 		const struct ebpfos_trace_contract *rule = resident_trace(meta.func_id);
-		const struct ebpfos_guarded_pair *pair = resident_pair(meta.func_id);
+		const struct ebpfos_guarded_call *call = resident_guarded_call(meta.func_id);
 
-		if (pair && (meta.native_call || insn->off || !resident_pair_guard(env, pair))) {
-			verbose(env, "safe policy: unproven guarded entry pair\n");
+		if (call && (meta.native_call || insn->off || !resident_call_guard(env, call))) {
+			verbose(env, "safe policy: unproven guarded entry %s\n",
+				call->cpu_call_grant ? "CPU" : "pair");
 			return -EACCES;
 		}
-		if (pair && pair->member)
+		if (call && call->member)
 			cpu_member = true;
 		if (rule) {
 			if (meta.native_call || insn->off)

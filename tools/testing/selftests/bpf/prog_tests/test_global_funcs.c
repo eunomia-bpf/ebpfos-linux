@@ -141,7 +141,7 @@ out:
 enum record_case {
 	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
-	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED,
+	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
 	RECORD_ROOT, RECORD_ADJACENT, RECORD_OTHER, RECORD_UNCHECKED,
 };
 
@@ -164,6 +164,8 @@ static void subtest_selected_record(enum record_case which)
 		err = btf__find_by_name_kind(btf, "__do_trace_pelt_cfs_policy_tp", BTF_KIND_FUNC);
 	if (err > 0 && which == RECORD_UNGUARDED)
 		err = btf__find_by_name_kind(btf, "__dequeue_entity", BTF_KIND_FUNC);
+	if (err > 0 && which == RECORD_FIXED_CPU)
+		err = btf__find_by_name_kind(btf, "sched_clock_cpu", BTF_KIND_FUNC);
 	btf__free(btf);
 	if (err == -ENOENT) {
 		test__skip();
@@ -191,6 +193,14 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->other = which == RECORD_OTHER;
 	skel->rodata->unchecked = which == RECORD_UNCHECKED;
 	prog = skel->progs.set_next_task_fair;
+	if (which == RECORD_FIXED_CPU) {
+		bpf_program__set_autoload(prog, false);
+		prog = skel->progs.update_rq_clock;
+		bpf_program__set_autoload(prog, true);
+		err = bpf_program__set_attach_target(prog, 0, "update_rq_clock");
+		if (!ASSERT_OK(err, "target"))
+			goto out;
+	}
 	if (!ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
 	    !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
 		goto out;
@@ -207,6 +217,9 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_UNGUARDED) {
 		ASSERT_EQ(err, -EACCES, "unguarded dequeue");
 		ASSERT_HAS_SUBSTR(log, "unproven guarded entry pair", "guard");
+	} else if (which == RECORD_FIXED_CPU) {
+		ASSERT_EQ(err, -EACCES, "unrelated CPU");
+		ASSERT_HAS_SUBSTR(log, "unproven guarded entry CPU", "owner");
 	} else if (which == RECORD_QUEUE) {
 		ASSERT_OK(err, "live runqueue");
 	} else if (which == RECORD_PARTIAL) {
@@ -271,6 +284,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_WEIGHTED_TIME);
 	if (test__start_subtest("unguarded_dequeue"))
 		subtest_selected_record(RECORD_UNGUARDED);
+	if (test__start_subtest("fixed_clock_cpu"))
+		subtest_selected_record(RECORD_FIXED_CPU);
 	if (test__start_subtest("selected_queue"))
 		subtest_selected_record(RECORD_QUEUE);
 	if (test__start_subtest("partial_unlink"))
