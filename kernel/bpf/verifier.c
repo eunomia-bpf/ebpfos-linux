@@ -9807,6 +9807,142 @@ resident_record_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *r
 	return resident_lock_at(env, reg, reg->resident_record_off, reg->btf_id);
 }
 
+/* When the tagged word is retained for the color, only its masked
+ * copy denotes the parent. Require a straight-line load from the locked
+ * owner's registered node. A parent read conveys no mutation rights.
+ */
+static int resident_parent_read(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct bpf_insn *ld, *copy;
+	const struct bpf_reg_state *src;
+	const struct ebpfos_borrow *rule;
+	unsigned long entry;
+	int pc = env->insn_idx;
+
+	if (insn->code != (BPF_ALU64 | BPF_AND | BPF_K) || insn->imm != -4 ||
+	    !aux->ebpfos_component || aux->safety_policy != BPF_POLICY_SAFE ||
+	    !bpf_native_func_entry(env->prog) || !aux->attach_func_name ||
+	    !aux->ebpfos_resident_target || aux->ebpfos_resident_target != aux->attach_btf_id ||
+	    env->cur_state->curframe != 1 || env->cur_state->speculative ||
+	    pc < env->subprog_info[cur_func(env)->subprogno].start + 2 ||
+	    bpf_is_jmp_point(env, pc) || bpf_is_jmp_point(env, pc - 1) ||
+	    !resident_original_insns(env, pc - 2, pc))
+		return 0;
+	ld = insn - 2;
+	copy = insn - 1;
+	if (ld->code != (BPF_LDX | BPF_MEM | BPF_DW) ||
+	    ld->off != offsetof(struct rb_node, __rb_parent_color) ||
+	    copy->code != (BPF_ALU64 | BPF_MOV | BPF_X) || copy->off || copy->imm ||
+	    copy->src_reg != ld->dst_reg || copy->dst_reg != insn->dst_reg ||
+	    ld->src_reg == ld->dst_reg || ld->src_reg == copy->dst_reg ||
+	    cur_regs(env)[insn->dst_reg].type != SCALAR_VALUE)
+		return 0;
+	src = &cur_regs(env)[ld->src_reg];
+	if (!resident_entry_owner(env, src, src->resident_arg) ||
+	    src->btf != btf_vmlinux || src->ref_obj_id)
+		return 0;
+
+	entry = kallsyms_lookup_name(aux->attach_func_name);
+	for (rule = resident_borrows; rule; rule = rule->next) {
+		const struct ebpfos_cached_minimum *m;
+
+		if (!rule->record_lock || !rule->clear || rule->clear->entry != entry ||
+		    !rule->live_arg || !rule->live_arg(entry, src->resident_arg))
+			continue;
+		m = rule->record_lock->minimum;
+		if (!m || src->btf_id != *m->owner ||
+		    !tnum_equals_const(src->var_off, (u64)m->member_off + m->node_off) ||
+		    !btf_struct_ids_match(&env->log, src->btf, src->btf_id, src->var_off.value,
+					  btf_vmlinux, *m->node, false))
+			continue;
+		return mark_btf_ld_reg(env, cur_regs(env), insn->dst_reg, PTR_TO_BTF_ID,
+				       btf_vmlinux, *m->node, PTR_MAYBE_NULL | PTR_UNTRUSTED | MEM_RDONLY);
+	}
+	return 0;
+}
+
+static bool resident_minimum_body(const struct bpf_insn *p, int slot, int member)
+{
+	u8 obj = p[0].src_reg, node = p[0].dst_reg;
+	u8 record = p[2].src_reg, value = p[2].dst_reg;
+	const struct bpf_insn advance[] = {
+		BPF_MOV64_REG(node, obj),
+		BPF_ALU64_IMM(BPF_ADD, node, member),
+		BPF_LDX_MEM(BPF_DW, value, record, slot),
+		BPF_JMP_REG(BPF_JNE, value, node, 5),
+		BPF_LDX_MEM(BPF_DW, value, obj, member + offsetof(struct rb_node, rb_right)),
+		BPF_JMP_IMM(BPF_JNE, value, 0, 2),
+		BPF_LDX_MEM(BPF_DW, value, node, offsetof(struct rb_node, __rb_parent_color)),
+		BPF_ALU64_IMM(BPF_AND, value, -4),
+		BPF_STX_MEM(BPF_DW, record, value, slot),
+	};
+
+	return obj != record && obj != node && obj != value && node != record &&
+	       node != value && record != value && !memcmp(p, advance, sizeof(advance));
+}
+
+/* The locked minimum has no left child. Its right child, if present,
+ * must be a red leaf. Otherwise only the untagged parent can succeed it.
+ * Recognize the complete entry block, never a general scalar-to-link cast.
+ */
+static bool resident_minimum_store(struct bpf_verifier_env *env,
+				   const struct bpf_reg_state *reg, int off, int size)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct ebpfos_record_lock *lock;
+	const struct ebpfos_cached_minimum *m;
+	u32 sub = cur_func(env)->subprogno;
+	u32 start = env->subprog_info[sub].start;
+	u32 end = env->subprog_info[sub + 1].start;
+	const struct bpf_insn *p = env->prog->insnsi + start;
+	const struct bpf_reg_state *obj;
+	enum bpf_type_flag flags = 0;
+	bool nullable;
+	int layout;
+	u32 id, i;
+
+	if (!sub || env->insn_idx != start + 8 || start + 9 >= end ||
+	    reg->resident_path != RESIDENT_OWNER_RECORD || size != sizeof(void *) ||
+	    !*ebpfos_safe_writes || !bpf_native_func_entry(env->prog) || !aux->attach_func_name ||
+	    !aux->ebpfos_resident_target || aux->ebpfos_resident_target != aux->attach_btf_id ||
+	    env->cur_state->active_locks || !tnum_equals_const(reg->var_off, 0) ||
+	    !resident_original_insns(env, start, start + 8))
+		return false;
+	lock = resident_record_rule(env, reg);
+	if (!lock || !lock->minimum)
+		return false;
+	m = lock->minimum;
+	if (off != m->offset || m->offset > S16_MAX ||
+	    m->node_off > S16_MAX - offsetof(struct rb_node, rb_right) ||
+	    p[0].src_reg >= BPF_REG_10 || !resident_minimum_body(p, off, m->node_off))
+		return false;
+	obj = &cur_regs(env)[p[0].src_reg];
+	if (!resident_entry_owner(env, obj, reg->resident_arg) || obj->ref_obj_id ||
+	    obj->btf != btf_vmlinux || obj->btf_id != *m->owner ||
+	    !tnum_equals_const(obj->var_off, m->member_off) ||
+	    !btf_struct_ids_match(&env->log, obj->btf, obj->btf_id, m->member_off + m->node_off,
+				  btf_vmlinux, *m->node, false) ||
+	    btf_struct_store_access(&env->log, reg, off, size, &id, &flags, &nullable, NULL) !=
+	    PTR_TO_BTF_ID || flags || id != *m->node)
+		return false;
+
+	/* The right-child branch must be the only jump to the store.
+	 * Reject all other entries, including back edges and jump tables.
+	 */
+	for (i = start + 9; i < end; i += bpf_is_ldimm64(&env->prog->insnsi[i]) ? 2 : 1) {
+		struct bpf_iarray *succ = bpf_insn_successors(env, i);
+		int j;
+
+		for (j = 0; j < succ->cnt; j++)
+			if (succ->items[j] <= start + 8)
+				return false;
+	}
+	layout = btf_find_by_name_kind(btf_vmlinux, "__percpu_layout", BTF_KIND_STRUCT);
+	return layout > 0 && parse_option_str(ebpfos_safe_writes, m->grant) &&
+	       requested_field(env, layout, (u64)reg->resident_record_off + off, size);
+}
+
 /* The request names the full CPU template. The instruction addresses the
  * narrower record, and only the acquiring frame may reset its counters.
  */
@@ -9831,6 +9967,8 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 		lock = resident_record_rule(env, reg);
 	if (!lock)
 		return false;
+	if (lock->minimum && off == lock->minimum->offset)
+		return resident_minimum_store(env, reg, off, size);
 	if (state->curframe == 1 && BPF_CLASS(insn->code) == BPF_ST && !insn->imm && lock->clears) {
 		held = find_lock_state(state, REF_TYPE_NATIVE_LOCK,
 				       reg->resident_record_off + lock->offset + 1,
@@ -9905,6 +10043,8 @@ static bool resident_slot_store(struct bpf_verifier_env *env, const struct bpf_r
 	bool nullable;
 	u32 id;
 
+	if (dst->resident_path == RESIDENT_OWNER_RECORD)
+		return resident_minimum_store(env, dst, off, size);
 	if (dst->resident_path != RESIDENT_OWNER_CPU || dst->type != PTR_TO_BTF_ID ||
 	    dst->btf != btf_vmlinux || !tnum_is_const(dst->var_off) || off < 0 ||
 	    size != sizeof(void *) || insn->code != (BPF_STX | BPF_MEM | BPF_DW) ||
@@ -23573,6 +23713,8 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		/* check dest operand */
 		err = check_reg_arg(env, insn->dst_reg, DST_OP_NO_MARK);
 		err = err ?: adjust_reg_min_max_vals(env, insn);
+		if (!err && opcode == BPF_AND)
+			err = resident_parent_read(env, insn);
 		if (err)
 			return err;
 		if (normalizes_native)

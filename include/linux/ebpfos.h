@@ -86,7 +86,14 @@ struct ebpfos_record_field {
 	const char *grant;
 };
 
+struct ebpfos_cached_minimum {
+	const u32 *owner, *node;
+	u32 offset, member_off, node_off;
+	const char *grant;
+};
+
 struct ebpfos_record_lock {
+	const struct ebpfos_cached_minimum *minimum;
 	const void __percpu *record;
 	const u32 *type;
 	u32 offset;

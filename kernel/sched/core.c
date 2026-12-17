@@ -9075,7 +9075,19 @@ static const struct ebpfos_record_field average_updates[] = {
 };
 #undef CFS_FIELD
 
+BTF_ID_LIST_SINGLE(timeline_node, struct, rb_node)
+BTF_ID_LIST_SINGLE(timeline_owner, struct, task_struct)
+static const struct ebpfos_cached_minimum timeline_minimum = {
+	.owner = timeline_owner,
+	.node = timeline_node,
+	.offset = offsetof(struct cfs_rq, tasks_timeline.rb_leftmost),
+	.member_off = offsetof(struct task_struct, se),
+	.node_off = offsetof(struct sched_entity, run_node),
+	.grant = "__percpu_layout.runqueues.cfs.tasks_timeline.rb_leftmost",
+};
+
 static const struct ebpfos_record_lock removed_lock = {
+	.minimum = &timeline_minimum,
 	.clears = removed_clears,
 	.updates = average_updates,
 	.record = &runqueues.cfs,
