@@ -141,7 +141,8 @@ out:
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
-	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
+	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
+	RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
 	RECORD_ROOT, RECORD_ADJACENT, RECORD_OTHER, RECORD_UNCHECKED,
@@ -211,11 +212,19 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->other = which == RECORD_OTHER;
 	skel->rodata->unchecked = which == RECORD_UNCHECKED;
 	prog = skel->progs.set_next_task_fair;
-	if (which == RECORD_EXTRA_FRAME) {
+	if (which >= RECORD_EXTRA_FRAME && which <= RECORD_POINTER_MAX) {
+		static const char * const tags[] = {
+			[RECORD_EXTRA_FRAME] = "bpf:stack-args:8:0:0:16",
+			[RECORD_MIXED_TRUST] = "arg:untrusted",
+			[RECORD_ADDRESS] = "arg:address",
+			[RECORD_POINTER_MAX] = "arg:max:1",
+		};
+		int index = which == RECORD_EXTRA_FRAME ? -1 : 1;
+
 		btf = bpf_object__btf(skel->obj);
 		err = btf__find_by_name_kind(btf, bpf_program__name(prog), BTF_KIND_FUNC);
 		if (!ASSERT_GT(err, 0, "entry") ||
-		    !ASSERT_GT(btf__add_decl_tag(btf, "bpf:stack-args:8:0:0:16", err, -1), 0, "frame"))
+		    !ASSERT_GT(btf__add_decl_tag(btf, tags[which], err, index), 0, "extra tag"))
 			goto out;
 	}
 	if (which == RECORD_FIXED_CPU) {
@@ -267,6 +276,9 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_EXTRA_FRAME) {
 		ASSERT_EQ(err, -EINVAL, "conflicting frames");
 		ASSERT_HAS_SUBSTR(log, "invalid native frame declaration", "duplicate frame");
+	} else if (which >= RECORD_MIXED_TRUST && which <= RECORD_POINTER_MAX) {
+		ASSERT_EQ(err, -EACCES, "conflicting tags");
+		ASSERT_HAS_SUBSTR(log, "arg#1 has conflicting argument contracts", "task contract");
 	} else if (which == RECORD_SHIFTED) {
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
@@ -350,6 +362,12 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_BASE);
 	if (test__start_subtest("conflicting_native_frames"))
 		subtest_selected_record(RECORD_EXTRA_FRAME);
+	if (test__start_subtest("conflicting_task_trust"))
+		subtest_selected_record(RECORD_MIXED_TRUST);
+	if (test__start_subtest("trusted_task_address"))
+		subtest_selected_record(RECORD_ADDRESS);
+	if (test__start_subtest("scalar_bound_on_task"))
+		subtest_selected_record(RECORD_POINTER_MAX);
 	if (test__start_subtest("shifted_record"))
 		subtest_selected_record(RECORD_SHIFTED);
 	if (test__start_subtest("unrequested_update"))

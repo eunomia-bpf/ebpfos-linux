@@ -8924,6 +8924,18 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		    (!btf_type_is_ptr(t) || user_address || has_scalar_max ||
 		     (tags & ~ARG_TAG_NULLABLE) != ARG_TAG_TRUSTED))
 			goto bad_offset;
+		/* Resolve the complete contract before selecting an argument kind.
+		 * No earlier branch may silently override a conflicting declaration.
+		 */
+		if (safe && ((has_scalar_max && !btf_type_is_int(t) && !btf_is_any_enum(t)) ||
+			     ((read_only || user_address) && !btf_type_is_ptr(t)) ||
+			     (user_address && (tags || read_only ||
+					       sub->args[i].callback_count_mask)) ||
+			     ((tags & ARG_TAG_TRUSTED) &&
+			      (tags & ~(ARG_TAG_TRUSTED | ARG_TAG_NULLABLE))))) {
+			bpf_log(log, "arg#%u has conflicting argument contracts\n", i);
+			return -EACCES;
+		}
 		if ((size_arg >= 0 || sub->args[i].callback_count_mask) && !btf_type_is_ptr(t))
 			goto bad_count;
 		if (size_arg >= 0 && (user_address || has_btf_offset ||
