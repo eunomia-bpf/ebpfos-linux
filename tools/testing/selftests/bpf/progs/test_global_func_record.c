@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+
+#define NATIVE __attribute__((btf_decl_tag("bpf:stack-args:0:0:0:16")))
+
+struct __percpu_layout___local {
+	struct rq runqueues;
+} __attribute__((preserve_access_index));
+
+extern struct __percpu_layout___local __percpu_area __ksym;
+const volatile bool shifted;
+
+__noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
+{
+	return q->nr_queued;
+}
+
+SEC("component/set_next_task_fair")
+NATIVE int set_next_task_fair(void *rq, struct task_struct *p __arg_trusted, bool first)
+{
+	struct __percpu_layout___local *area;
+
+	/* Keep the task live across the CPU selection. */
+	asm volatile("" : "+r"(p) :: "r0", "r1", "r2", "r3", "r4", "r5", "memory");
+	area = bpf_per_cpu_ptr(&__percpu_area, p->thread_info.cpu);
+	if (!area)
+		return 0;
+	return read_queue((void *)&area->runqueues.cfs + (shifted ? 8 : 0));
+}
+
+char _license[] SEC("license") = "GPL";

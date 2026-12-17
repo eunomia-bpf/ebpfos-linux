@@ -48,6 +48,7 @@ enum resident_path {
 	RESIDENT_TEMPLATE,
 	RESIDENT_INSTANCE,
 	RESIDENT_OWNER_CPU,
+	RESIDENT_OWNER_RECORD,
 	RESIDENT_PINNED,
 	RESIDENT_CALLBACK,
 	RESIDENT_CALLBACK_FIELD,
@@ -82,7 +83,10 @@ struct bpf_reg_state {
 		struct {
 			struct btf *btf;
 			u32 btf_id;
-			u32 resident_trace_id; /* only this wrapper can observe the borrow */
+			union {
+				u32 resident_trace_id; /* only this wrapper can observe the borrow */
+				u32 resident_record_off; /* selected record in the CPU template */
+			};
 		};
 
 		struct { /* for PTR_TO_MEM | PTR_TO_MEM_OR_NULL */
