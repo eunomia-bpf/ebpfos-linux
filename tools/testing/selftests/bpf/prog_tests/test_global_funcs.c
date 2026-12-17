@@ -143,7 +143,7 @@ enum record_case {
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX, RECORD_RESULT_TYPE,
-	RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
+	RECORD_SCALAR_RESULT, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
 	RECORD_ROOT, RECORD_ADJACENT, RECORD_OTHER, RECORD_UNCHECKED,
@@ -213,7 +213,7 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->other = which == RECORD_OTHER;
 	skel->rodata->unchecked = which == RECORD_UNCHECKED;
 	prog = skel->progs.set_next_task_fair;
-	if (which >= RECORD_EXTRA_FRAME && which <= RECORD_RESULT_TYPE) {
+	if (which >= RECORD_EXTRA_FRAME && which <= RECORD_SCALAR_RESULT) {
 		static const char * const tags[] = {
 			[RECORD_EXTRA_FRAME] = "bpf:stack-args:8:0:0:16",
 			[RECORD_MIXED_TRUST] = "arg:untrusted",
@@ -223,6 +223,7 @@ static void subtest_selected_record(enum record_case which)
 			[RECORD_RESULT_OFFSET] = "ret:arg_or_null:1:-2147483649",
 			[RECORD_RESULT_SUFFIX] = "ret:arg:1:0\n",
 			[RECORD_RESULT_TYPE] = "ret:arg:1:0",
+			[RECORD_SCALAR_RESULT] = "ret:record-ro:0:4",
 		};
 		int index = which >= RECORD_MIXED_TRUST && which <= RECORD_POINTER_MAX ? 1 : -1;
 
@@ -289,6 +290,9 @@ static void subtest_selected_record(enum record_case which)
 		ASSERT_HAS_SUBSTR(log, which == RECORD_RESULT_TYPE ?
 				  "invalid argument result prototype" :
 				  "invalid argument result declaration", "argument result");
+	} else if (which == RECORD_SCALAR_RESULT) {
+		ASSERT_EQ(err, -EACCES, "integer result");
+		ASSERT_HAS_SUBSTR(log, "invalid read-only record result contract", "record result");
 	} else if (which == RECORD_SHIFTED) {
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
@@ -420,6 +424,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_RESULT_SUFFIX);
 	if (test__start_subtest("argument_result_on_integer"))
 		subtest_selected_record(RECORD_RESULT_TYPE);
+	if (test__start_subtest("record_pointer_on_integer"))
+		subtest_selected_record(RECORD_SCALAR_RESULT);
 	if (test__start_subtest("shifted_record"))
 		subtest_selected_record(RECORD_SHIFTED);
 	if (test__start_subtest("unrequested_update"))

@@ -8650,7 +8650,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 	struct btf *btf = prog->aux->btf;
 	const struct btf_param *args;
 	const struct btf_type *t, *ref_t, *fn_t;
-	u32 i, nargs, btf_id;
+	u32 i, nargs, btf_id, ro_words = 0;
 	const char *tname;
 
 	if (sub->args_cached)
@@ -8812,12 +8812,33 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				if (!sub->native_abi.result_buffer &&
 				    !(sub->native_abi.result_word_mask & BIT(word))) continue;
 				err = btf_native_record_ro_size(btf, fn_t, word, &bytes, log);
-				if (err) return err;
+				if (err)
+					return err;
+				if (bytes) {
+					if (safe && (bytes >= BPF_MAX_VAR_SIZ ||
+						     word >= record->size / BPF_REG_SIZE))
+						goto bad_record_result;
+					ro_words++;
+				}
 				if (sub->native_abi.result_buffer)
 					sub->readonly_stack_result |= bytes != 0;
 				else sub->readonly_record_result_size[physical++] = bytes;
 			}
 		}
+	}
+	if (safe) {
+		int id = btf_named_start_id(btf, false) - 1;
+
+		/* Each decoded pointer word consumed one unique declaration.
+		 * Reject extra tags, including those on scalar or absent words.
+		 */
+		while ((id = btf_find_next_decl_tag(btf, fn_t, -1, "ret:record-ro:", id)) > 0) {
+			if (!ro_words)
+				goto bad_record_result;
+			ro_words--;
+		}
+		if (id != -ENOENT || ro_words)
+			goto bad_record_result;
 	}
 	/* check that function is void or returns int, exception cb also requires this */
 	t = btf_type_by_id(btf, t->type);
@@ -9193,6 +9214,9 @@ skip_pointer:
 
 	return 0;
 
+bad_record_result:
+	bpf_log(log, "safe policy: invalid read-only record result contract\n");
+	return -EACCES;
 bad_offset:
 	bpf_log(log, "arg#%u has invalid record offset contract\n", i);
 	return -EACCES;
