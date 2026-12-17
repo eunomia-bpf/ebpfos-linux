@@ -11449,11 +11449,38 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type type,
 			     bool allow_trust_mismatch);
 
+/* Record the source before a load can overwrite it. Only the selected
+ * template and its verified embedded records have a permanent CPU extent.
+ * A pointer read from that storage does not inherit this property.
+ */
+static bool resident_cpu_load(const struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+			      const struct bpf_insn *insn)
+{
+	unsigned long span = (unsigned long)__per_cpu_end - (unsigned long)__per_cpu_start;
+	s64 off;
+
+	if (reg->type != PTR_TO_BTF_ID || reg->btf != btf_vmlinux ||
+	    env->prog->aux->safety_policy != BPF_POLICY_SAFE || env->cur_state->speculative ||
+	    BPF_CLASS(insn->code) != BPF_LDX || !tnum_is_const(reg->var_off) ||
+	    reg->var_off.value > INT_MAX)
+		return false;
+
+	off = (s64)reg->var_off.value + insn->off;
+	if (reg->resident_path == RESIDENT_OWNER_RECORD)
+		off += reg->resident_record_off;
+	else if (reg->resident_path != RESIDENT_OWNER_CPU &&
+		 reg->resident_path != RESIDENT_INSTANCE && reg->resident_path != RESIDENT_PINNED)
+		return false;
+
+	return off >= 0 && off + BPF_LDST_BYTES(insn) <= span;
+}
+
 static int check_load_mem(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			  bool strict_alignment_once, bool is_ldsx,
 			  bool allow_trust_mismatch, const char *ctx)
 {
 	struct bpf_reg_state *regs = cur_regs(env);
+	struct bpf_insn_aux_data *aux = &env->insn_aux_data[env->insn_idx];
 	enum bpf_reg_type src_reg_type;
 	bool probe_scalar = false;
 	int err;
@@ -11469,6 +11496,10 @@ static int check_load_mem(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		return err;
 
 	src_reg_type = regs[insn->src_reg].type;
+	if (resident_cpu_load(env, &regs[insn->src_reg], insn))
+		aux->percpu_load = true;
+	else
+		aux->non_percpu_load = true;
 
 	/* Check if (src_reg + off) is readable. The state of dst_reg will be
 	 * updated by this call.

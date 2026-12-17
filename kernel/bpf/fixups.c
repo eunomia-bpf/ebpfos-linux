@@ -281,6 +281,8 @@ static void adjust_insn_aux_data(struct bpf_verifier_env *env,
 	 * original insn at old prog.
 	 */
 	data[off].zext_dst = insn_has_def32(insn + off + cnt - 1);
+	/* A replacement load must not inherit the original address proof. */
+	data[off].percpu_load = false;
 
 	if (cnt == 1)
 		return;
