@@ -9454,14 +9454,19 @@ static int check_field_requests(struct bpf_verifier_env *env)
 			.type = PTR_TO_BTF_ID, .btf = btf, .btf_id = row->btf_id,
 		};
 		enum bpf_type_flag flag = 0;
+		int kind = -EINVAL;
 		u32 id;
 
-		if (row->func_info_idx >= aux->func_info_cnt || !t || !__btf_type_is_struct(t) ||
-		    !is_power_of_2(row->size) || row->size > BPF_REG_SIZE ||
-		    row->offset > t->size || row->size > t->size - row->offset ||
-		    row->offset > INT_MAX - row->size ||
-		    btf_struct_access(&env->log, &reg, row->offset, row->size, BPF_WRITE,
-				      &id, &flag, NULL) < 0) {
+		if (row->func_info_idx < aux->func_info_cnt && t && __btf_type_is_struct(t) &&
+		    is_power_of_2(row->size) && row->size <= BPF_REG_SIZE &&
+		    row->offset <= t->size && row->size <= t->size - row->offset &&
+		    row->offset <= INT_MAX - row->size)
+			kind = btf_struct_access(&env->log, &reg, row->offset, row->size,
+						 BPF_WRITE, &id, &flag, NULL);
+
+		/* A scalar access can cover a shared bitfield byte or const storage. */
+		if (kind < 0 || (kind == SCALAR_VALUE &&
+				 !btf_writable_scalar_region(btf, row->btf_id, row->offset, row->size))) {
 			verbose(env,
 				"safe policy: invalid field request #%u func#%u type_id=%u off=%u size=%u\n",
 				i, row->func_info_idx, row->btf_id, row->offset, row->size);
