@@ -2261,6 +2261,7 @@ const struct btf_type *btf_type_id_size(const struct btf *btf,
 enum btf_region_access {
 	BTF_SCALAR_READ,
 	BTF_SCALAR_WRITE,
+	BTF_FIELD_WRITE,
 	BTF_SLOT_WRITE,
 };
 
@@ -2324,7 +2325,10 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 		const struct btf_type *member = btf_type_by_id(btf, m->type);
 		u32 begin = __btf_member_bit_offset(t, m) / 8, end;
 
-		if (!member || IS_ERR(btf_resolve_size(btf, member, &bytes)))
+		if (!member)
+			return false;
+		member = btf_resolve_size(btf, member, &bytes);
+		if (IS_ERR(member))
 			return false;
 		if (__btf_member_bitfield_size(t, m)) {
 			u32 bit = __btf_member_bit_offset(t, m);
@@ -2332,14 +2336,19 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 			if (access != BTF_SCALAR_READ && begin < off + size &&
 			    (u64)bit + __btf_member_bitfield_size(t, m) > (u64)off * 8)
 				return false;
-			member = btf_type_skip_modifiers(btf, m->type, NULL);
-			if (!member || (!btf_type_is_int(member) && !btf_is_any_enum(member)))
+			if (!btf_type_is_int(member) && !btf_is_any_enum(member))
 				return false;
 			continue;
 		}
 		end = min_t(u64, (u64)begin + bytes, off + size);
 		if (begin >= off + size || (u64)begin + bytes <= off)
 			continue;
+		/* Field requests name a whole scalar. Arrays retain byte ranges,
+		 * and nested records check their own members below.
+		 */
+		if (access == BTF_FIELD_WRITE && !btf_type_is_struct(member) &&
+		    !btf_type_is_array(member) && (begin != off || size != bytes))
+			return false;
 		if (access == BTF_SLOT_WRITE)
 			return begin <= off && end == off + size &&
 			       btf_check_region(btf, m->type, off - begin, size, access);
@@ -2360,6 +2369,12 @@ bool btf_writable_scalar_region(const struct btf *btf, u32 type_id,
 				u32 off, u32 size)
 {
 	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_WRITE);
+}
+
+bool btf_writable_scalar_field(const struct btf *btf, u32 type_id,
+			       u32 off, u32 size)
+{
+	return btf_check_region(btf, type_id, off, size, BTF_FIELD_WRITE);
 }
 
 bool btf_writable_pointer_slot(const struct btf *btf, u32 type_id, u32 off)
@@ -8609,7 +8624,8 @@ static bool btf_field_writer_arg(struct bpf_prog *prog, int subprog,
 		arg->arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED;
 		arg->btf = btf;
 		arg->btf_id = row->btf_id;
-		arg->field_writer = true;
+		arg->has_btf_offset = true;
+		arg->btf_offset = 0;
 		aux->ebpfos_resident_target = aux->attach_btf_id;
 		return true;
 	}
@@ -8621,6 +8637,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				     struct bpf_verifier_log *log,
 				     struct bpf_verifier_env *env)
 {
+	bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
 	bool is_global = prog->aux->func_info_aux[subprog].linkage == BTF_FUNC_GLOBAL;
 	enum bpf_prog_type prog_type = prog->type;
 	struct btf *btf = prog->aux->btf;
@@ -8694,7 +8711,6 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 	{
 		const char *tag = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_mem:");
 		const char *kernel = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_mem:");
-		bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
 
 		if (safe && (tag != ERR_PTR(-ENOENT) || kernel != ERR_PTR(-ENOENT)) &&
 		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
@@ -8721,7 +8737,6 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		const char *null = btf_find_decl_tag_value(btf, fn_t, -1, "ret:null");
 		const char *tag = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_btf");
 		const struct btf_type *result = btf_type_skip_modifiers(btf, t->type, NULL);
-		bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
 
 		if (safe && (null != ERR_PTR(-ENOENT) || tag != ERR_PTR(-ENOENT)) &&
 		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
@@ -8871,6 +8886,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 					goto bad_count;
 				has_scalar_max = true;
 			} else if (strncmp(tag, "offset:", 7) == 0) {
+				if (safe && has_btf_offset)
+					goto bad_offset;
 				if (kstrtou32(tag + 7, 10, &btf_offset))
 					return -EINVAL;
 				has_btf_offset = true;
@@ -8903,6 +8920,10 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		t = btf_type_by_id(btf, args[i].type);
 		while (btf_type_is_modifier(t))
 			t = btf_type_by_id(btf, t->type);
+		if (safe && has_btf_offset &&
+		    (!btf_type_is_ptr(t) || user_address || has_scalar_max ||
+		     (tags & ~ARG_TAG_NULLABLE) != ARG_TAG_TRUSTED))
+			goto bad_offset;
 		if ((size_arg >= 0 || sub->args[i].callback_count_mask) && !btf_type_is_ptr(t))
 			goto bad_count;
 		if (size_arg >= 0 && (user_address || has_btf_offset ||
@@ -8993,6 +9014,12 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 			kern_type_id = btf_global_arg_type(env, log, i, btf, t, &sub->args[i]);
 			if (kern_type_id < 0)
 				return kern_type_id;
+			/* Validate the contract even when a caller passes NULL. */
+			if (safe && has_btf_offset) {
+				ref_t = btf_type_by_id(sub->args[i].btf, kern_type_id);
+				if (!btf_type_is_struct(ref_t) || btf_offset >= ref_t->size)
+					goto bad_offset;
+			}
 			sub->args[i].arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED | pointer_flags;
 			if (tags & ARG_TAG_NULLABLE)
 				sub->args[i].arg_type |= PTR_MAYBE_NULL;
@@ -9053,8 +9080,12 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 			    !pointer_flags && !sub->args[i].callback_count_mask &&
 			    sub->native_frame && !sub->is_cb && !sub->is_exception_cb &&
 			    btf_field_writer_arg(prog, subprog, btf_type_by_id(btf, t->type),
-						 &sub->args[i]))
+						 &sub->args[i])) {
+				/* A request must not choose between same-name records. */
+				if (btf_get_ptr_to_btf_id(log, i, btf, t, NULL) != sub->args[i].btf_id)
+					return -EACCES;
 				continue;
+			}
 			t = btf_type_skip_modifiers(btf, t->type, &pointee);
 			/* A callable has a prototype, not a data extent. The existing
 			 * BTF argument descriptor retains its namespace; initialization
@@ -9127,6 +9158,9 @@ skip_pointer:
 
 	return 0;
 
+bad_offset:
+	bpf_log(log, "arg#%u has invalid record offset contract\n", i);
+	return -EACCES;
 bad_count:
 	bpf_log(log, "arg#%u has invalid count contract\n", i);
 	return -EACCES;
