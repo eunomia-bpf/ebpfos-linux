@@ -145,6 +145,7 @@ enum record_case {
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
 	RECORD_SOURCE_CONFLICT, RECORD_OFFSET_CONFLICT, RECORD_RESULT_TYPE,
 	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_USER_FIELD, RECORD_HOOK_RESULT,
+	RECORD_HOOK_ALIAS, RECORD_HOOK_OFFSET, RECORD_USER_ALIAS, RECORD_PERCPU_RESULT,
 	RECORD_SHIFTED,
 	RECORD_SIGNED_COUNT, RECORD_DATA_COUNT, RECORD_SIGNED_SPAN, RECORD_HOOK_SPAN,
 	RECORD_USER_SPAN, RECORD_OPTIONAL_HOOK, RECORD_HOOK_DATA,
@@ -273,7 +274,7 @@ static void subtest_selected_record(enum record_case which)
 		    !ASSERT_GT(btf__add_decl_tag(btf, "ret:arg:1:0", err, -1), 0, "paired tag"))
 			goto out;
 	}
-	if (which >= RECORD_UNION_RESULT && which <= RECORD_HOOK_RESULT) {
+	if (which >= RECORD_UNION_RESULT && which <= RECORD_PERCPU_RESULT) {
 		const char *tag = "ret:record-ro:0:4";
 		struct btf_type *proto;
 		int func, ptr, result, id, type = 0;
@@ -283,11 +284,20 @@ static void subtest_selected_record(enum record_case which)
 		if (!ASSERT_GT(func, 0, "callee"))
 			goto out;
 		id = btf__type_by_id(btf, func)->type;
-		if (which == RECORD_HOOK_RESULT) {
-			tag = "ret:ro_mem:4";
+		if (which >= RECORD_HOOK_RESULT && which <= RECORD_HOOK_OFFSET) {
+			tag = which == RECORD_HOOK_RESULT ? "ret:ro_mem:4" :
+			      which == RECORD_HOOK_ALIAS ? "ret:arg:0:0" : "ret:arg:0:1";
 			type = btf__add_func_proto(btf, 0);
-		} else if (which == RECORD_USER_FIELD) {
+		} else if (which == RECORD_USER_FIELD || which == RECORD_USER_ALIAS) {
+			if (which == RECORD_USER_ALIAS)
+				tag = "ret:arg_or_null:0:0";
 			type = btf__add_type_tag(btf, "user", 0);
+		} else if (which == RECORD_PERCPU_RESULT) {
+			tag = "ret:ro_kernel_btf";
+			type = btf__find_by_name_kind(btf, "cfs_rq", BTF_KIND_STRUCT);
+			if (!ASSERT_GT(type, 0, "record type"))
+				goto out;
+			type = btf__add_type_tag(btf, "percpu", type);
 		}
 		if (!ASSERT_GE(type, 0, "pointee"))
 			goto out;
@@ -295,7 +305,7 @@ static void subtest_selected_record(enum record_case which)
 		if (!ASSERT_GT(ptr, 0, "pointer"))
 			goto out;
 		result = ptr;
-		if (which != RECORD_HOOK_RESULT) {
+		if (which == RECORD_UNION_RESULT || which == RECORD_USER_FIELD) {
 			result = which == RECORD_UNION_RESULT ?
 				 btf__add_union(btf, "mixed_result", 8) :
 				 btf__add_struct(btf, "user_result", 8);
@@ -312,6 +322,8 @@ static void subtest_selected_record(enum record_case which)
 			goto out;
 		proto = (struct btf_type *)btf__type_by_id(btf, id);
 		proto->type = result;
+		if (which == RECORD_HOOK_OFFSET)
+			btf_params(proto)[0].type = result;
 	}
 	if (which == RECORD_FIXED_CPU) {
 		bpf_program__set_autoload(prog, false);
@@ -370,6 +382,12 @@ static void subtest_selected_record(enum record_case which)
 		ASSERT_HAS_SUBSTR(log, which == RECORD_RESULT_TYPE ?
 				  "invalid argument result prototype" :
 				  "invalid argument result declaration", "argument result");
+	} else if (which >= RECORD_HOOK_ALIAS && which <= RECORD_USER_ALIAS) {
+		ASSERT_EQ(err, -EACCES, "invalid alias");
+		ASSERT_HAS_SUBSTR(log, "invalid argument result prototype", "alias type");
+	} else if (which == RECORD_PERCPU_RESULT) {
+		ASSERT_EQ(err, -EACCES, "percpu result");
+		ASSERT_HAS_SUBSTR(log, "invalid nullable result contract", "typed result");
 	} else if (which == RECORD_HOOK_RESULT) {
 		ASSERT_EQ(err, -EACCES, "callback result");
 		ASSERT_HAS_SUBSTR(log, "conflicting read-only result contract", "byte result");
@@ -527,6 +545,14 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_USER_FIELD);
 	if (test__start_subtest("bytes_on_callback_result"))
 		subtest_selected_record(RECORD_HOOK_RESULT);
+	if (test__start_subtest("data_argument_as_callback_result"))
+		subtest_selected_record(RECORD_HOOK_ALIAS);
+	if (test__start_subtest("callback_result_with_offset"))
+		subtest_selected_record(RECORD_HOOK_OFFSET);
+	if (test__start_subtest("argument_result_changes_address_space"))
+		subtest_selected_record(RECORD_USER_ALIAS);
+	if (test__start_subtest("percpu_as_permanent_result"))
+		subtest_selected_record(RECORD_PERCPU_RESULT);
 	if (test__start_subtest("data_as_callback"))
 		subtest_selected_record(RECORD_HOOK_DATA);
 	if (test__start_subtest("optional_callback"))
