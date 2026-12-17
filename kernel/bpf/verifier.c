@@ -9494,7 +9494,8 @@ static bool resident_owner_write(struct bpf_verifier_env *env,
 static bool resident_entry_update(struct bpf_verifier_env *env,
 				  const struct bpf_reg_state *reg, int off, int size);
 
-static bool resident_owner_clear(struct bpf_verifier_env *env, int off, int size, u8 arg);
+static bool resident_owner_clear(struct bpf_verifier_env *env, const struct bpf_reg_state *dst,
+				 int off, int size);
 
 static bool resident_record_write(struct bpf_verifier_env *env,
 				  const struct bpf_reg_state *reg, int off, int size);
@@ -9548,7 +9549,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		return false;
 	if (reg->resident_path == RESIDENT_OWNER_CPU)
 		return reg->type == PTR_TO_BTF_ID &&
-		       resident_owner_clear(env, off, size, reg->resident_arg);
+		       resident_owner_clear(env, reg, off, size);
 
 	if (reg->resident_path == RESIDENT_ENTRY && resident_entry_update(env, reg, off, size))
 		return true;
@@ -9913,10 +9914,26 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 	return requested_field(env, layout, (u64)reg->resident_record_off + off, size);
 }
 
+static bool resident_slot_matches(struct bpf_verifier_env *env, const struct bpf_reg_state *dst,
+				  int off, const struct bpf_reg_state *src,
+				  const struct ebpfos_percpu_clear *slot, bool clear)
+{
+	enum bpf_type_flag flags = 0;
+	bool nullable;
+	u32 id;
+
+	return btf_struct_store_access(&env->log, dst, off, sizeof(void *), &id,
+				       &flags, &nullable, NULL) ==
+	       PTR_TO_BTF_ID && !flags && (!clear || nullable) &&
+	       btf_struct_ids_match(&env->log, src->btf, src->btf_id, slot->member_off,
+				    btf_vmlinux, id, false);
+}
+
 /* The fallthrough must compare the same slot with the selected owner's
  * member. Neither the comparison nor the clear can be a branch target.
  */
-static bool resident_owner_clear(struct bpf_verifier_env *env, int off, int size, u8 arg)
+static bool resident_owner_clear(struct bpf_verifier_env *env, const struct bpf_reg_state *dst,
+				 int off, int size)
 {
 	int pc = env->insn_idx;
 	const struct bpf_insn *st = &env->prog->insnsi[pc], *cmp, *ld;
@@ -9936,12 +9953,14 @@ static bool resident_owner_clear(struct bpf_verifier_env *env, int off, int size
 	    cmp->dst_reg != ld->dst_reg || cmp->src_reg == ld->dst_reg)
 		return false;
 	member = &cur_regs(env)[cmp->src_reg];
-	if (member->type != (PTR_TO_BTF_ID | PTR_TRUSTED) || member->resident_arg != arg)
+	if (member->type != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
+	    member->resident_arg != dst->resident_arg)
 		return false;
 	rule = resident_rule_at(env, member, -1, true);
 	return rule && rule->live_arg && rule->clear &&
 	       (unsigned long)rule->clear->slot - (unsigned long)__per_cpu_start == off &&
-	       parse_option_str(ebpfos_safe_writes, rule->clear->grant);
+	       parse_option_str(ebpfos_safe_writes, rule->clear->grant) &&
+	       resident_slot_matches(env, dst, off, member, rule->clear, true);
 }
 
 /* This is the same embedded member used by the guarded clear. The
@@ -9954,9 +9973,6 @@ static bool resident_slot_store(struct bpf_verifier_env *env, const struct bpf_r
 	const struct bpf_prog_aux *aux = env->prog->aux;
 	const struct bpf_reg_state *src;
 	const struct ebpfos_borrow *rule;
-	enum bpf_type_flag flags = 0;
-	bool nullable;
-	u32 id;
 
 	if (dst->resident_path != RESIDENT_OWNER_CPU || dst->type != PTR_TO_BTF_ID ||
 	    dst->btf != btf_vmlinux || !tnum_is_const(dst->var_off) || off < 0 ||
@@ -9975,10 +9991,7 @@ static bool resident_slot_store(struct bpf_verifier_env *env, const struct bpf_r
 	    (unsigned long)rule->selected_slot->slot - (unsigned long)__per_cpu_start != off ||
 	    !parse_option_str(ebpfos_safe_writes, rule->selected_slot->grant))
 		return false;
-	return btf_struct_store_access(&env->log, dst, off, size, &id, &flags, &nullable, NULL) ==
-	       PTR_TO_BTF_ID && !flags &&
-	       btf_struct_ids_match(&env->log, src->btf, src->btf_id, rule->clear->member_off,
-				    btf_vmlinux, id, false);
+	return resident_slot_matches(env, dst, off, src, rule->clear, false);
 }
 
 /* A move is one guarded operation. Neither detached links nor a new
