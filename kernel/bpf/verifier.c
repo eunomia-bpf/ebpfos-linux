@@ -22005,8 +22005,8 @@ static bool resident_percpu_read(struct bpf_verifier_env *env,
 		if (resident_var_at(env, i - 3, rule->enabled) &&
 		    resident_var_at(env, pc - 7, rule->offsets) &&
 		    resident_var_at(env, pc - 3, rule->slot) &&
+		    *rule->target_id && base->btf_id == *rule->target_id &&
 		    btf_type_by_id(btf_vmlinux, base->btf_id)->size == rule->size &&
-		    !strcmp(btf_type_name(btf_vmlinux, base->btf_id), rule->target) &&
 		    btf_int_word_field(btf_vmlinux, base->btf_id, 0, sizeof(u64)))
 			return true;
 	return false;

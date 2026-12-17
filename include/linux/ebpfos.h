@@ -46,7 +46,7 @@ struct ebpfos_percpu_atomic {
 /* A positive key pins the first word of each possible CPU's record. */
 struct ebpfos_percpu_borrow {
 	const void *enabled, *slot, *offsets;
-	const char *target;
+	const u32 *target_id;
 	u32 size;
 	struct ebpfos_percpu_borrow *next;
 };
