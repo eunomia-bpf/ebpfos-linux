@@ -10,6 +10,50 @@
 #include <linux/btf.h>
 #include <linux/string.h>
 
+/* The per-CPU ABI describes the whole resident section with one variable.
+ * A same-named struct alone cannot identify the object used by the linker.
+ */
+static inline u32 ebpfos_percpu_layout(const struct btf *btf, u32 var_id)
+{
+	const struct btf_type *sec, *var, *layout;
+	const struct btf_var_secinfo *v;
+	int id;
+
+	id = btf_find_by_name_kind(btf, ".data..percpu", BTF_KIND_DATASEC);
+	if (id <= 0)
+		return 0;
+	sec = btf_type_by_id(btf, id);
+	if (btf_type_vlen(sec) != 1 || !sec->size ||
+	    sec->size != (unsigned long)__per_cpu_end - (unsigned long)__per_cpu_start)
+		return 0;
+	v = btf_type_var_secinfo(sec);
+	if (v->offset || v->size != sec->size || (var_id && v->type != var_id))
+		return 0;
+	var = btf_type_by_id(btf, v->type);
+	if (!var || !btf_type_is_var(var) ||
+	    strcmp(btf_name_by_offset(btf, var->name_off), "__percpu_area"))
+		return 0;
+	layout = btf_type_by_id(btf, var->type);
+	if (!layout || !__btf_type_is_struct(layout) || layout->size != sec->size ||
+	    strcmp(btf_name_by_offset(btf, layout->name_off), "__percpu_layout"))
+		return 0;
+	return var->type;
+}
+
+/* A grant by name cannot substitute a different word for the counter. */
+static inline bool ebpfos_counter_access(const struct btf *btf, u32 id, u32 off,
+					 const char *field, bool count)
+{
+	if (strcmp(field, "__percpu_layout.__preempt_count"))
+		return !count;
+#ifdef CONFIG_X86_64
+	return count && id && id == ebpfos_percpu_layout(btf, 0) &&
+	       off == (unsigned long)&__preempt_count - (unsigned long)__per_cpu_start;
+#else
+	return false;
+#endif
+}
+
 /* B1: classify the symbol used for native resolution, even when neither
  * the import nor the kernel provides a sleepability annotation. A tag can
  * add a blocking wrapper but cannot remove a primitive from this set.

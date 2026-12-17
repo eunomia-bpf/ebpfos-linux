@@ -4309,11 +4309,9 @@ static bool native_kop_percpu_field(const struct native_kop_object *object,
 	const Elf64_Shdr *sections = object->sections, *symbols = NULL, *strings;
 	const Elf64_Rela *relocation = NULL;
 	const Elf64_Sym *symbol;
-	const struct btf_type *variable, *type;
 	unsigned long address, start = (unsigned long)__per_cpu_start;
 	const char *name;
 	u32 i;
-	int id;
 
 	for (i = 1; i < object->elf->e_shnum; i++) {
 		const Elf64_Shdr *section = &sections[i];
@@ -4352,13 +4350,8 @@ static bool native_kop_percpu_field(const struct native_kop_object *object,
 	load->btf = bpf_get_btf_vmlinux();
 	if (IS_ERR_OR_NULL(load->btf))
 		return false;
-	id = btf_find_by_name_kind(load->btf, "__percpu_area", BTF_KIND_VAR);
-	if (id < 1)
-		return false;
-	variable = btf_type_by_id(load->btf, id);
-	type = btf_type_skip_modifiers(load->btf, variable->type, &load->type);
-	if (!type || !btf_type_is_struct(type) ||
-	    address - start > type->size || bytes > type->size - (address - start))
+	load->type = ebpfos_percpu_layout(load->btf, 0);
+	if (!load->type)
 		return false;
 	load->offset = address - start;
 	load->size = bytes == 8 ? BPF_DW : bytes == 4 ? BPF_W : bytes == 2 ? BPF_H : BPF_B;
@@ -9584,9 +9577,9 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
 		if (!field || !parse_option_str(ebpfos_safe_writes, field))
 			return false;
-		if (!strcmp(field, "__percpu_layout.__preempt_count"))
-			return count && check_native_preempt_pair(env);
-		return !count;
+		if (!ebpfos_counter_access(reg->btf, reg->btf_id, off, field, count))
+			return false;
+		return !count || check_native_preempt_pair(env);
 	}
 	if (resident_owner_write(env, reg, off, size))
 		return ebpfos_nested_write_allowed(reg, off, size, true);
@@ -9908,7 +9901,7 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 		return false;
 	if (!field->grant || !parse_option_str(ebpfos_safe_writes, field->grant))
 		return false;
-	layout = btf_find_by_name_kind(btf_vmlinux, "__percpu_layout", BTF_KIND_STRUCT);
+	layout = ebpfos_percpu_layout(btf_vmlinux, 0);
 	if (layout <= 0)
 		return false;
 	return requested_field(env, layout, (u64)reg->resident_record_off + off, size);
@@ -15394,13 +15387,15 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		if (sub->native_frame && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
 		    sub->arg_cnt == 1 && sub->args[0].arg_type == ARG_ANYTHING) {
 			const struct bpf_prog_aux *aux = env->prog->aux;
+			u32 layout = 0;
 
-			for (u32 j = 0; j < aux->ebpfos_field_access_cnt; j++) {
+			if (aux->ebpfos_field_access_cnt && aux->attach_btf == btf_vmlinux)
+				layout = ebpfos_percpu_layout(btf_vmlinux, 0);
+
+			for (u32 j = 0; layout && j < aux->ebpfos_field_access_cnt; j++) {
 				const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[j];
 
-				if (row->func_info_idx == subprog && aux->attach_btf == btf_vmlinux &&
-				    btf_type_by_id(btf_vmlinux, row->btf_id) &&
-				    !strcmp(btf_type_name(btf_vmlinux, row->btf_id), "__percpu_layout"))
+				if (row->func_info_idx == subprog && row->btf_id == layout)
 					goto check_callee;
 			}
 		}
@@ -26697,10 +26692,8 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 	    env->prog->aux->safety_policy == BPF_POLICY_SAFE && bpf_native_func_entry(env->prog))
 		aux->btf_var.resident_var = true;
 #ifdef CONFIG_SMP
-	if (aux->btf_var.resident_var && percpu && !strcmp(sym_name, "__percpu_area") &&
-	    addr == (unsigned long)__per_cpu_start && __btf_type_is_struct(t) &&
-	    t->size == (unsigned long)__per_cpu_end - addr &&
-	    !strcmp(btf_name_by_offset(btf, t->name_off), "__percpu_layout"))
+	if (aux->btf_var.resident_var && percpu && addr == (unsigned long)__per_cpu_start &&
+	    type && type == ebpfos_percpu_layout(btf, id))
 		aux->btf_var.cpu_template = true;
 #endif
 
