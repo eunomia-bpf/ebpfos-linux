@@ -15370,7 +15370,7 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	struct bpf_verifier_state *state = env->cur_state;
 	struct bpf_func_state *caller;
 	int err, subprog, target_insn;
-	bool caller_stack = false, record_pointer = false;
+	bool caller_stack = false, record_pointer = false, counted_callback = false;
 	struct resident_call_member member = {};
 
 	target_insn = *insn_idx + insn->imm + 1;
@@ -15400,6 +15400,12 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 				&sub->native_abi.args[i + sub->native_abi.result_buffer] : NULL;
 			u32 words = arg ? arg->words : 1;
 
+			/* Only the caller supplies the relation between a callback
+			 * and its counts, including arguments passed on the stack.
+			 */
+			if (sub->args[i].callback_count_mask &&
+			    env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+				counted_callback = true;
 			/* An aggregate layout says where a pointer travels, but
 			 * only the caller supplies its permissions and null state.
 			 */
@@ -15486,13 +15492,14 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			}
 		}
 
-		if (err || caller_stack || record_pointer || member.btf_id) {
+		if (err || caller_stack || record_pointer || counted_callback || member.btf_id) {
 			/* Do not use an independent summary for this call. Keep
 			 * the actual caller capabilities and verify every instruction
 			 * through the ordinary caller-context path below instead.
 			 */
 			verbose(env, "Checking func#%d ('%s') in caller context: %s\n",
 				subprog, sub_name, record_pointer ? "pointer in by-value argument" :
+				counted_callback ? "counted callback" :
 				member.btf_id ? "resident member" :
 				caller_stack ? "stack argument" :
 				"no matching argument summary");
@@ -28261,7 +28268,10 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 							  acquire_reference(env, 0) : 0;
 	}
 
-	ret = initialize_callback_counts(env, sub);
+	/* Safe calls follow the actual operands. An independently verified
+	 * entry has no caller proof for a conditional non-NULL declaration.
+	 */
+	ret = aux->safety_policy == BPF_POLICY_SAFE ? 0 : initialize_callback_counts(env, sub);
 	if (!ret)
 		ret = do_check(env);
 out:

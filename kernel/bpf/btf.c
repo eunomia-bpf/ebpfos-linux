@@ -8998,6 +8998,10 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 						goto bad_count;
 					size_arg = index;
 				} else {
+					if (safe && (btf_int_encoding(count) ||
+						     btf_int_offset(count) ||
+						     btf_int_bits(count) != count->size * 8))
+						goto bad_count;
 					sub->args[i].callback_count_mask |= BIT_ULL(index);
 					if (count->size == 4)
 						sub->args[i].callback_count32_mask |= BIT_ULL(index);
@@ -9090,6 +9094,10 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 
 		if (is_global) {
 			btf_pointer_flags(btf, t->type, &pointer_flags, NULL);
+			if (safe && sub->args[i].callback_count_mask &&
+			    (!sub->native_frame || tags || pointer_flags || read_only ||
+			     size_arg >= 0 || !btf_type_resolve_func_ptr(btf, args[i].type, NULL)))
+				goto bad_count;
 			/* An interior argument retains its complete enclosing BTF object.
 			 * Ordinary call checking must establish that object and this exact
 			 * offset; a member type or scalar address alone cannot satisfy it.

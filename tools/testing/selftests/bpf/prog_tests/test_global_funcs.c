@@ -145,6 +145,7 @@ enum record_case {
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
 	RECORD_SOURCE_CONFLICT, RECORD_OFFSET_CONFLICT, RECORD_RESULT_TYPE,
 	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_SHIFTED,
+	RECORD_SIGNED_COUNT, RECORD_DATA_COUNT,
 	RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
@@ -199,6 +200,21 @@ static void subtest_selected_record(enum record_case which)
 	skel = test_global_func_record__open();
 	if (!ASSERT_OK_PTR(skel, "open"))
 		return;
+	if (which == RECORD_SIGNED_COUNT || which == RECORD_DATA_COUNT) {
+		const struct btf_type *proto;
+		int ptr;
+
+		btf = bpf_object__btf(skel->obj);
+		ptr = btf__add_ptr(btf, 0);
+		err = btf__find_by_name_kind(btf, "counted_hook", BTF_KIND_FUNC);
+		if (!ASSERT_GT(err, 0, "counted hook") || !ASSERT_GT(ptr, 0, "void pointer"))
+			goto out;
+		proto = btf__type_by_id(btf, btf__type_by_id(btf, err)->type);
+		if (which == RECORD_SIGNED_COUNT)
+			btf_params(proto)[1].type = proto->type;
+		else
+			btf_params(proto)[0].type = ptr;
+	}
 	skel->rodata->shifted = which == RECORD_SHIFTED;
 	skel->rodata->update = which == RECORD_UPDATE;
 	skel->rodata->unguarded = which == RECORD_UNGUARDED;
@@ -206,7 +222,8 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->weighted_time = which == RECORD_WEIGHTED_TIME;
 	skel->rodata->account = which == RECORD_ACCOUNT;
 	skel->rodata->install = which == RECORD_INSTALL;
-	skel->rodata->queue = bad_request || which == RECORD_QUEUE;
+	skel->rodata->queue = bad_request || which == RECORD_QUEUE ||
+			      which == RECORD_SIGNED_COUNT || which == RECORD_DATA_COUNT;
 	skel->rodata->partial = which == RECORD_PARTIAL;
 	skel->rodata->observe = which == RECORD_OBSERVE || which == RECORD_INTERIOR;
 	skel->rodata->interior = which == RECORD_INTERIOR;
@@ -320,6 +337,9 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_SCALAR_RESULT || which == RECORD_UNION_RESULT) {
 		ASSERT_EQ(err, -EACCES, "invalid record layout");
 		ASSERT_HAS_SUBSTR(log, "invalid read-only record result contract", "record result");
+	} else if (which == RECORD_SIGNED_COUNT || which == RECORD_DATA_COUNT) {
+		ASSERT_EQ(err, -EACCES, "bad callback");
+		ASSERT_HAS_SUBSTR(log, "invalid count contract", "count contract");
 	} else if (which == RECORD_SHIFTED) {
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
@@ -337,6 +357,7 @@ static void subtest_selected_record(enum record_case which)
 		ASSERT_HAS_SUBSTR(log, "unproven guarded entry CPU", "owner");
 	} else if (which == RECORD_QUEUE) {
 		ASSERT_OK(err, "live runqueue");
+		ASSERT_HAS_SUBSTR(log, "in caller context: counted callback", "callback proof");
 	} else if (which == RECORD_PARTIAL) {
 		ASSERT_EQ(err, -EACCES, "partial unlink");
 		ASSERT_HAS_SUBSTR(log, "ptr_or_null", "nullable neighbor");
@@ -459,6 +480,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_SCALAR_RESULT);
 	if (test__start_subtest("record_pointer_on_union"))
 		subtest_selected_record(RECORD_UNION_RESULT);
+	if (test__start_subtest("signed_callback_count"))
+		subtest_selected_record(RECORD_SIGNED_COUNT);
+	if (test__start_subtest("count_on_data_pointer"))
+		subtest_selected_record(RECORD_DATA_COUNT);
 	if (test__start_subtest("shifted_record"))
 		subtest_selected_record(RECORD_SHIFTED);
 	if (test__start_subtest("unrequested_update"))

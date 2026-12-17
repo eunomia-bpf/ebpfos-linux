@@ -36,6 +36,13 @@ __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 	return q->nr_queued;
 }
 
+__noinline NATIVE int counted_hook(int (*hook)(void)
+				   __attribute__((btf_decl_tag("arg:nonnull-if-count:1"))),
+				   unsigned int count)
+{
+	return count && hook;
+}
+
 SEC("component/set_next_task_fair")
 NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 			      struct task_struct *p __arg_trusted, bool first)
@@ -43,7 +50,7 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 	struct __percpu_layout___local *area;
 
 	if (queue)
-		return rq->cpu;
+		return rq->cpu + counted_hook(NULL, 0);
 	if (partial) {
 		struct list_head *node = &p->se.group_node;
 
