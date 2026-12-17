@@ -102,6 +102,12 @@ struct ebpfos_percpu_clear {
 	const char *grant;
 };
 
+/* The entry owner keeps its embedded member live in this slot. */
+struct ebpfos_member_slot {
+	const void __percpu *slot;
+	const char *grant;
+};
+
 /* Built-in owners register live fields before the end of kernel init.
  * A private pointer requires the resident function's namespace at entry.
  */
@@ -116,6 +122,7 @@ struct ebpfos_borrow {
 	const struct ebpfos_record_lock *record_lock;
 	const struct ebpfos_member_read *member_read;
 	const struct ebpfos_record_field *entry_updates;
+	const struct ebpfos_member_slot *selected_slot;
 	const struct ebpfos_trace_contract *trace;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;

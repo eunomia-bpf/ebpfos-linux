@@ -8999,9 +8999,18 @@ static const struct ebpfos_member_read timeline_root = {
 static const struct ebpfos_record_field selected_times[] = {
 	ENTITY_FIELD(vprot),
 	ENTITY_FIELD(exec_start),
+	ENTITY_FIELD(prev_sum_exec_runtime),
 	{}
 };
 #undef ENTITY_FIELD
+
+/* Only the selected task's entity may become current. The runqueue
+ * keeps it live until put_prev_entity() clears this slot under the lock.
+ */
+static const struct ebpfos_member_slot current_entity = {
+	.slot = &runqueues.cfs.curr,
+	.grant = "__percpu_layout.runqueues.cfs.curr",
+};
 
 static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 	.slot = &runqueues.cfs.next,
@@ -9070,6 +9079,7 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	  .clear = &next_buddy,
 	  .member_read = &timeline_root,
 	  .entry_updates = selected_times,
+	  .selected_slot = &current_entity,
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 	  .record_lock = &removed_lock,
 #endif

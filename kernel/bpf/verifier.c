@@ -9831,6 +9831,43 @@ static bool resident_owner_clear(struct bpf_verifier_env *env, int off, int size
 	       parse_option_str(ebpfos_safe_writes, rule->clear->grant);
 }
 
+/* This is the same embedded member used by the guarded clear. The
+ * subsystem must separately identify where that member may remain live.
+ */
+static bool resident_slot_store(struct bpf_verifier_env *env, const struct bpf_reg_state *dst,
+				int off, int size, int value_regno)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct bpf_reg_state *src;
+	const struct ebpfos_borrow *rule;
+	enum bpf_type_flag flags = 0;
+	bool nullable;
+	u32 id;
+
+	if (dst->resident_path != RESIDENT_OWNER_CPU || dst->type != PTR_TO_BTF_ID ||
+	    dst->btf != btf_vmlinux || !tnum_is_const(dst->var_off) || off < 0 ||
+	    size != sizeof(void *) || insn->code != (BPF_STX | BPF_MEM | BPF_DW) ||
+	    insn->src_reg != value_regno || env->cur_state->curframe ||
+	    env->cur_state->active_locks || env->cur_state->speculative ||
+	    !aux->ebpfos_resident_target || aux->ebpfos_resident_target != aux->attach_btf_id ||
+	    !ebpfos_safe_writes || !requested_field(env, dst->btf_id, off, size))
+		return false;
+	src = &cur_regs(env)[value_regno];
+	if (!resident_entry_owner(env, src, dst->resident_arg) || src->ref_obj_id)
+		return false;
+	rule = resident_rule_at(env, src, -1, true);
+	if (!rule || !rule->live_arg || !rule->selected_slot || !resident_cpu_field(rule, src) ||
+	    rule->clear->entry != kallsyms_lookup_name(aux->attach_func_name) ||
+	    (unsigned long)rule->selected_slot->slot - (unsigned long)__per_cpu_start != off ||
+	    !parse_option_str(ebpfos_safe_writes, rule->selected_slot->grant))
+		return false;
+	return btf_struct_store_access(&env->log, dst, off, size, &id, &flags, &nullable, NULL) ==
+	       PTR_TO_BTF_ID && !flags &&
+	       btf_struct_ids_match(&env->log, src->btf, src->btf_id, rule->clear->member_off,
+				    btf_vmlinux, id, false);
+}
+
 static void resident_cpu_index(struct bpf_verifier_env *env, const struct bpf_reg_state *src,
 			       int off, int size, struct bpf_reg_state *dst)
 {
@@ -10262,7 +10299,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	/* Allocations retain their ordinary lifetime and field checks below. */
 	if (atype == BPF_WRITE && env->prog->aux->ebpfos_component && !type_is_alloc(reg->type)) {
 		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
-		    ((value_regno >= 0 && regs[value_regno].type != SCALAR_VALUE) ||
+		    (value_regno >= 0 && regs[value_regno].type != SCALAR_VALUE ?
+		     !resident_slot_store(env, reg, off, size, value_regno) :
 		     !ebpfos_field_write_allowed(env, reg, off, size))) {
 			verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
 				off, size);
