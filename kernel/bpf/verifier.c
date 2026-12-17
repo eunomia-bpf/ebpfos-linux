@@ -14785,10 +14785,9 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	/* The type check below compares enclosing objects at offset zero.
 	 * Prove the original displacement before normalizing the copy.
 	 */
-	if (arg->field_writer || (arg->has_btf_offset &&
-				  base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
-				  (arg->arg_type & PTR_TRUSTED))) {
-		u32 offset = arg->has_btf_offset ? arg->btf_offset : 0;
+	if (arg->has_btf_offset && base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
+	    (arg->arg_type & PTR_TRUSTED)) {
+		u32 offset = arg->btf_offset;
 
 		if (type_may_be_null(arg->arg_type) && bpf_register_is_null(reg))
 			return 0;

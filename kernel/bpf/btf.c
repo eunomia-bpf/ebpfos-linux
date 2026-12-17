@@ -8609,7 +8609,8 @@ static bool btf_field_writer_arg(struct bpf_prog *prog, int subprog,
 		arg->arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED;
 		arg->btf = btf;
 		arg->btf_id = row->btf_id;
-		arg->field_writer = true;
+		arg->has_btf_offset = true;
+		arg->btf_offset = 0;
 		aux->ebpfos_resident_target = aux->attach_btf_id;
 		return true;
 	}
@@ -9053,8 +9054,12 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 			    !pointer_flags && !sub->args[i].callback_count_mask &&
 			    sub->native_frame && !sub->is_cb && !sub->is_exception_cb &&
 			    btf_field_writer_arg(prog, subprog, btf_type_by_id(btf, t->type),
-						 &sub->args[i]))
+						 &sub->args[i])) {
+				/* A request must not choose between same-name records. */
+				if (btf_get_ptr_to_btf_id(log, i, btf, t, NULL) != sub->args[i].btf_id)
+					return -EACCES;
 				continue;
+			}
 			t = btf_type_skip_modifiers(btf, t->type, &pointee);
 			/* A callable has a prototype, not a data extent. The existing
 			 * BTF argument descriptor retains its namespace; initialization
