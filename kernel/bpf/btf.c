@@ -8514,6 +8514,57 @@ int btf_native_record_ro_size(struct btf *btf, const struct btf_type *fn,
  return 0;
 }
 
+/* Native classification only needs to know whether a pointer touches
+ * the word. A safe read-only result needs one unambiguous pointer slot.
+ */
+static bool btf_result_pointer_slot(const struct btf *btf, const struct btf_type *t, u32 off)
+{
+	while (!btf_type_is_ptr(t)) {
+		const struct btf_type *next = NULL;
+		const struct btf_member *m;
+		u32 i, size, start = 0;
+
+		if (btf_type_is_array(t)) {
+			const struct btf_array *a = btf_array(t);
+
+			t = btf_type_skip_modifiers(btf, a->type, NULL);
+			if (IS_ERR(btf_resolve_size(btf, t, &size)) || !size ||
+			    off / size >= a->nelems)
+				return false;
+			off %= size;
+			continue;
+		}
+		if (!__btf_type_is_struct(t) || (u64)off + BPF_REG_SIZE > t->size)
+			return false;
+
+		for_each_member(i, t, m) {
+			const struct btf_type *field;
+			u32 bit = __btf_member_bit_offset(t, m);
+			u64 width = __btf_member_bitfield_size(t, m);
+
+			if (bit / 8 >= off + BPF_REG_SIZE)
+				break;
+			field = btf_type_skip_modifiers(btf, m->type, NULL);
+			if (!width) {
+				if (IS_ERR(btf_resolve_size(btf, field, &size)))
+					return false;
+				width = (u64)size * 8;
+			}
+			if (!width || bit + width <= (u64)off * 8)
+				continue;
+			if (next || bit % 8 || bit / 8 > off || __btf_member_bitfield_size(t, m))
+				return false;
+			next = field;
+			start = bit / 8;
+		}
+		if (!next)
+			return false;
+		off -= start;
+		t = next;
+	}
+	return !off;
+}
+
 /* Ordinary unread pointer inputs need no memory contract. Liveness is an
  * over-approximation of every register read, including calls. Keep explicit
  * argument roles and managed/context inputs on their existing paths. A skipped
@@ -8565,14 +8616,35 @@ static bool btf_native_func_arg(const struct bpf_subprog_info *sub,
 	return sub->native_frame && btf_type_is_func_proto(type);
 }
 
+static int btf_parse_argument_result(const char *tag, u32 *argument, s32 *offset)
+{
+	char text[sizeof("4294967295:-2147483648")], *displacement;
+
+	if (IS_ERR(tag))
+		return PTR_ERR(tag);
+	/* Liveness and exit checking must agree on the exact displacement. */
+	if (strscpy(text, tag, sizeof(text)) < 0 || strpbrk(text, "+\n"))
+		return -EINVAL;
+	displacement = strchr(text, ':');
+	if (!displacement)
+		return -EINVAL;
+	*displacement++ = '\0';
+	if (kstrtou32(text, 10, argument) || kstrtos32(displacement, 10, offset))
+		return -EINVAL;
+	return 0;
+}
+
 /* Decode the same address relationship for liveness and exit verification.
  * This describes an obligation; it establishes no pointer capability.
  */
-int btf_argument_result(const struct btf *btf, const struct btf_type *fn,
+int btf_argument_result(const struct bpf_prog *prog, const struct btf_type *fn,
 			u32 *argument, s32 *offset, bool *nullable)
 {
-	const char *tag;
-	char trailing;
+	const struct btf *btf = prog->aux->btf;
+	const char *tag, *other;
+	u32 other_arg;
+	s32 other_off;
+	int err;
 
 	tag = btf_find_decl_tag_value(btf, fn, -1, "ret:arg:");
 	if (nullable)
@@ -8581,14 +8653,25 @@ int btf_argument_result(const struct btf *btf, const struct btf_type *fn,
 		if (PTR_ERR(tag) != -ENOENT)
 			return PTR_ERR(tag);
 		tag = btf_find_decl_tag_value(btf, fn, -1, "ret:arg_or_null:");
-		if (IS_ERR(tag))
-			return PTR_ERR(tag);
-		if (nullable)
+		if (nullable && !IS_ERR(tag))
 			*nullable = true;
+		return btf_parse_argument_result(tag, argument, offset);
 	}
-	if (sscanf(tag, "%u:%d%c", argument, offset, &trailing) != 2)
-		return -EINVAL;
-	return 0;
+
+	err = btf_parse_argument_result(tag, argument, offset);
+	if (err || prog->aux->safety_policy != BPF_POLICY_SAFE)
+		return err;
+
+	/* The stricter declaration subsumes a nullable one only when both
+	 * describe the same address. Neither establishes provenance.
+	 */
+	other = btf_find_decl_tag_value(btf, fn, -1, "ret:arg_or_null:");
+	if (other == ERR_PTR(-ENOENT))
+		return 0;
+	err = btf_parse_argument_result(other, &other_arg, &other_off);
+	if (err)
+		return err;
+	return other_arg == *argument && other_off == *offset ? 0 : -EINVAL;
 }
 
 /* A field request can identify the record a native callee needs, but
@@ -8643,7 +8726,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 	struct btf *btf = prog->aux->btf;
 	const struct btf_param *args;
 	const struct btf_type *t, *ref_t, *fn_t;
-	u32 i, nargs, btf_id;
+	u32 i, nargs, btf_id, ro_words = 0;
 	const char *tname;
 
 	if (sub->args_cached)
@@ -8763,9 +8846,25 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 	{
 		u32 argument;
 		s32 offset;
-		int err = btf_argument_result(btf, fn_t, &argument, &offset,
+		int err = btf_argument_result(prog, fn_t, &argument, &offset,
 					      &sub->result_argument_nullable);
 
+		if (safe && err && err != -ENOENT) {
+			bpf_log(log, "safe policy: invalid argument result declaration\n");
+			return -EACCES;
+		}
+		if (safe && !err) {
+			const struct btf_type *input, *result;
+
+			/* Only a named pointer input can supply a pointer result. */
+			input = argument < nargs ?
+				btf_type_skip_modifiers(btf, args[argument].type, NULL) : NULL;
+			result = btf_type_skip_modifiers(btf, t->type, NULL);
+			if (!input || !btf_type_is_ptr(input) || !btf_type_is_ptr(result)) {
+				bpf_log(log, "safe policy: invalid argument result prototype\n");
+				return -EACCES;
+			}
+		}
 		if (!err) {
 			sub->result_argument = argument + 1;
 			sub->result_argument_offset = offset;
@@ -8789,12 +8888,34 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				if (!sub->native_abi.result_buffer &&
 				    !(sub->native_abi.result_word_mask & BIT(word))) continue;
 				err = btf_native_record_ro_size(btf, fn_t, word, &bytes, log);
-				if (err) return err;
+				if (err)
+					return err;
+				if (bytes) {
+					if (safe && (bytes >= BPF_MAX_VAR_SIZ ||
+						     !btf_result_pointer_slot(btf, record,
+									      word * BPF_REG_SIZE)))
+						goto bad_record_result;
+					ro_words++;
+				}
 				if (sub->native_abi.result_buffer)
 					sub->readonly_stack_result |= bytes != 0;
 				else sub->readonly_record_result_size[physical++] = bytes;
 			}
 		}
+	}
+	if (safe) {
+		int id = btf_named_start_id(btf, false) - 1;
+
+		/* Each decoded pointer word consumed one unique declaration.
+		 * Reject extra tags, including those on scalar or absent words.
+		 */
+		while ((id = btf_find_next_decl_tag(btf, fn_t, -1, "ret:record-ro:", id)) > 0) {
+			if (!ro_words)
+				goto bad_record_result;
+			ro_words--;
+		}
+		if (id != -ENOENT || ro_words)
+			goto bad_record_result;
 	}
 	/* check that function is void or returns int, exception cb also requires this */
 	t = btf_type_by_id(btf, t->type);
@@ -8924,6 +9045,18 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		    (!btf_type_is_ptr(t) || user_address || has_scalar_max ||
 		     (tags & ~ARG_TAG_NULLABLE) != ARG_TAG_TRUSTED))
 			goto bad_offset;
+		/* Resolve the complete contract before selecting an argument kind.
+		 * No earlier branch may silently override a conflicting declaration.
+		 */
+		if (safe && ((has_scalar_max && !btf_type_is_int(t) && !btf_is_any_enum(t)) ||
+			     ((read_only || user_address) && !btf_type_is_ptr(t)) ||
+			     (user_address && (tags || read_only ||
+					       sub->args[i].callback_count_mask)) ||
+			     ((tags & ARG_TAG_TRUSTED) &&
+			      (tags & ~(ARG_TAG_TRUSTED | ARG_TAG_NULLABLE))))) {
+			bpf_log(log, "arg#%u has conflicting argument contracts\n", i);
+			return -EACCES;
+		}
 		if ((size_arg >= 0 || sub->args[i].callback_count_mask) && !btf_type_is_ptr(t))
 			goto bad_count;
 		if (size_arg >= 0 && (user_address || has_btf_offset ||
@@ -9158,6 +9291,9 @@ skip_pointer:
 
 	return 0;
 
+bad_record_result:
+	bpf_log(log, "safe policy: invalid read-only record result contract\n");
+	return -EACCES;
 bad_offset:
 	bpf_log(log, "arg#%u has invalid record offset contract\n", i);
 	return -EACCES;
