@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/sort.h>
 #include <linux/extable.h>
+#include <linux/bpf_native_abi.h>
 #include <linux/bpf_native_seq.h>
 #include <asm/extable.h>
 #include <asm/insn.h>
@@ -2120,6 +2121,10 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 	u64 arena_vm_start, user_vm_start;
 	void __percpu *priv_stack_ptr;
 	int i, excnt = 0;
+	const struct bpf_prog_aux *main = bpf_prog->aux->main_prog_aux ?: bpf_prog->aux;
+	bool split_probes = !ctx->aot && !bpf_prog->aux->native_image &&
+			    bpf_prog->aux->native_frame && bpf_native_func_entry(main->prog);
+	int probe_tail = 0;
 	int ilen, proglen = 0;
 	u8 *ip, *prog = temp;
 	u32 stack_depth;
@@ -2817,22 +2822,31 @@ populate_extable:
 				u64 limit = TASK_SIZE_MAX + PAGE_SIZE - VSYSCALL_ADDR;
 				u8 *end_of_jmp;
 
-				/* movabsq r10, VSYSCALL_ADDR */
-				emit_mov_imm64(&prog, BPF_REG_AX, (long)VSYSCALL_ADDR >> 32,
-					       (u32)(long)VSYSCALL_ADDR);
+				if (split_probes) {
+					/* Bias the effective address in a single LEA. */
+					BUILD_BUG_ON((long)VSYSCALL_ADDR >= 0 ||
+						     -(long)VSYSCALL_ADDR > S32_MAX - S16_MAX);
+					EMIT2(add_2mod(0x48, src_reg, AUX_REG), 0x8D);
+					emit_insn_suffix(&prog, src_reg, AUX_REG,
+							 insn->off - (long)VSYSCALL_ADDR);
+				} else {
+					/* movabsq r10, VSYSCALL_ADDR */
+					emit_mov_imm64(&prog, BPF_REG_AX, (long)VSYSCALL_ADDR >> 32,
+						       (u32)(long)VSYSCALL_ADDR);
 
-				/* mov src_reg, r11 */
-				EMIT_mov(AUX_REG, src_reg);
+					/* mov src_reg, r11 */
+					EMIT_mov(AUX_REG, src_reg);
 
-				if (insn->off) {
-					/* add r11, insn->off */
-					maybe_emit_1mod(&prog, AUX_REG, true);
-					EMIT2_off32(0x81, add_1reg(0xC0, AUX_REG), insn->off);
+					if (insn->off) {
+						/* add r11, insn->off */
+						maybe_emit_1mod(&prog, AUX_REG, true);
+						EMIT2_off32(0x81, add_1reg(0xC0, AUX_REG), insn->off);
+					}
+
+					/* sub r11, r10 */
+					maybe_emit_mod(&prog, AUX_REG, BPF_REG_AX, true);
+					EMIT2(0x29, add_2reg(0xC0, AUX_REG, BPF_REG_AX));
 				}
-
-				/* sub r11, r10 */
-				maybe_emit_mod(&prog, AUX_REG, BPF_REG_AX, true);
-				EMIT2(0x29, add_2reg(0xC0, AUX_REG, BPF_REG_AX));
 
 				/* movabsq r10, limit */
 				emit_mov_imm64(&prog, BPF_REG_AX, (long)limit >> 32,
@@ -2842,18 +2856,35 @@ populate_extable:
 				maybe_emit_mod(&prog, AUX_REG, BPF_REG_AX, true);
 				EMIT2(0x39, add_2reg(0xC0, AUX_REG, BPF_REG_AX));
 
-				/* if unsigned '>', goto load */
-				EMIT2(X86_JA, 0);
-				end_of_jmp = prog;
+				if (split_probes) {
+					/* Successful reads fall through. Pack zero-result
+					 * fixups backwards from the end of the image.
+					 * addrs[i] is the continuation after the load.
+					 */
+					u8 buf[16], *stub = buf;
+					int end = oldproglen - probe_tail;
 
-				/* xor dst_reg, dst_reg */
-				emit_mov_imm32(&prog, false, dst_reg, 0);
-				/* jmp byte_after_ldx */
-				EMIT2(0xEB, 0);
-
-				/* populate jmp_offset for JAE above to jump to start_of_ldx */
+					emit_mov_imm32(&stub, false, dst_reg, 0);
+					stub = emit_code(stub, 0xe9, 1);
+					stub = emit_code(stub, addrs[i] - end, 4);
+					probe_tail += stub - buf;
+					if (image) {
+						if (oldproglen - probe_tail < addrs[insn_cnt])
+							return -EFAULT;
+						memcpy(rw_image + oldproglen - probe_tail,
+						       buf, stub - buf);
+					}
+					jmp_offset = oldproglen - probe_tail - proglen -
+						     (prog - temp) - 6;
+					EMIT2_off32(0x0f, X86_JBE + 0x10, jmp_offset);
+				} else {
+					EMIT2(X86_JA, 0);
+					end_of_jmp = prog;
+					emit_mov_imm32(&prog, false, dst_reg, 0);
+					EMIT2(0xEB, 0);
+					end_of_jmp[-1] = prog - end_of_jmp;
+				}
 				start_of_ldx = prog;
-				end_of_jmp[-1] = start_of_ldx - end_of_jmp;
 			}
 			if (BPF_MODE(insn->code) == BPF_PROBE_MEMSX ||
 			    BPF_MODE(insn->code) == BPF_MEMSX)
@@ -2866,8 +2897,8 @@ populate_extable:
 				u8 *_insn = image + proglen + (start_of_ldx - temp);
 				s64 delta;
 
-				/* populate jmp_offset for JMP above */
-				start_of_ldx[-1] = prog - start_of_ldx;
+				if (!split_probes)
+					start_of_ldx[-1] = prog - start_of_ldx;
 
 				if (!bpf_prog->aux->extable)
 					break;
@@ -3477,7 +3508,7 @@ emit_jmp:
 		prog = temp;
 	}
 
-	err = native_layout(bpf_prog->aux->native_image, proglen);
+	err = native_layout(bpf_prog->aux->native_image, proglen + probe_tail);
 	if (err < 0)
 		return err;
 	proglen = err;
