@@ -8993,6 +8993,16 @@ static const struct ebpfos_member_read timeline_root = {
 	.word_off = offsetof(struct sched_entity, min_slice),
 };
 
+/* Only the selected task receives these timestamps in the class entry. */
+#define ENTITY_FIELD(field) { offsetof(struct task_struct, se.field), \
+			      sizeof_field(struct task_struct, se.field), "task_struct.se." #field }
+static const struct ebpfos_record_field selected_times[] = {
+	ENTITY_FIELD(vprot),
+	ENTITY_FIELD(exec_start),
+	{}
+};
+#undef ENTITY_FIELD
+
 static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 	.slot = &runqueues.cfs.next,
 	.member_off = offsetof(struct task_struct, se),
@@ -9059,6 +9069,7 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 #ifndef CONFIG_FAIR_GROUP_SCHED
 	  .clear = &next_buddy,
 	  .member_read = &timeline_root,
+	  .entry_updates = selected_times,
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 	  .record_lock = &removed_lock,
 #endif

@@ -9436,6 +9436,9 @@ static bool requested_field(struct bpf_verifier_env *env, u32 id, u64 off, int s
 	return false;
 }
 
+static bool resident_entry_update(struct bpf_verifier_env *env,
+				  const struct bpf_reg_state *reg, int off, int size);
+
 static bool resident_owner_clear(struct bpf_verifier_env *env, int off, int size, u8 arg);
 
 static bool resident_record_write(struct bpf_verifier_env *env,
@@ -9484,6 +9487,9 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	if (reg->resident_path == RESIDENT_OWNER_CPU)
 		return reg->type == PTR_TO_BTF_ID &&
 		       resident_owner_clear(env, off, size, reg->resident_arg);
+
+	if (reg->resident_path == RESIDENT_ENTRY && resident_entry_update(env, reg, off, size))
+		return true;
 
 	/* A boot grant and matching request cannot extend the subsystem's
 	 * writable region. Check the actual store for scalars and arrays.
@@ -9654,6 +9660,36 @@ static bool resident_cpu_field(const struct ebpfos_borrow *rule,
 	return !ebpfos_safe_writes ||
 	       (!parse_option_str(ebpfos_safe_writes, rule->cpu_grant) &&
 		(!rule->cpu_alias || !parse_option_str(ebpfos_safe_writes, rule->cpu_alias)));
+}
+
+/* The entry lock covers only the original live argument. A nested
+ * writer needs its own contract, even when passed the same address.
+ */
+static bool resident_entry_update(struct bpf_verifier_env *env,
+				  const struct bpf_reg_state *reg, int off, int size)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct ebpfos_record_field *field;
+	const struct ebpfos_borrow *rule;
+
+	if (env->cur_state->curframe || env->cur_state->active_locks ||
+	    env->cur_state->speculative || !aux->ebpfos_resident_target ||
+	    aux->ebpfos_resident_target != aux->attach_btf_id ||
+	    reg->type != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
+	    insn->code != (BPF_STX | BPF_MEM | BPF_DW) || size != sizeof(u64) ||
+	    cur_regs(env)[insn->src_reg].type != SCALAR_VALUE || !resident_private_chain(env))
+		return false;
+	rule = resident_rule(env, reg, -1);
+	if (!rule || !rule->entry_updates || !rule->live_arg || !rule->clear ||
+	    rule->clear->entry != kallsyms_lookup_name(aux->attach_func_name) ||
+	    !resident_cpu_field(rule, reg))
+		return false;
+	for (field = rule->entry_updates; field->grant; field++)
+		if (field->offset == off && field->size == size)
+			return parse_option_str(ebpfos_safe_writes, field->grant) &&
+			       btf_int_word_field(reg->btf, reg->btf_id, off, size);
+	return false;
 }
 
 /* A bounded CPU alone does not identify the locked instance. Require a

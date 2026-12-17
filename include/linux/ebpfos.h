@@ -115,6 +115,7 @@ struct ebpfos_borrow {
 	const struct ebpfos_percpu_clear *clear;
 	const struct ebpfos_record_lock *record_lock;
 	const struct ebpfos_member_read *member_read;
+	const struct ebpfos_record_field *entry_updates;
 	const struct ebpfos_trace_contract *trace;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;
