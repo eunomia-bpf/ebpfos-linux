@@ -142,6 +142,7 @@ enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
+	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX, RECORD_RESULT_TYPE,
 	RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
@@ -212,14 +213,18 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->other = which == RECORD_OTHER;
 	skel->rodata->unchecked = which == RECORD_UNCHECKED;
 	prog = skel->progs.set_next_task_fair;
-	if (which >= RECORD_EXTRA_FRAME && which <= RECORD_POINTER_MAX) {
+	if (which >= RECORD_EXTRA_FRAME && which <= RECORD_RESULT_TYPE) {
 		static const char * const tags[] = {
 			[RECORD_EXTRA_FRAME] = "bpf:stack-args:8:0:0:16",
 			[RECORD_MIXED_TRUST] = "arg:untrusted",
 			[RECORD_ADDRESS] = "arg:address",
 			[RECORD_POINTER_MAX] = "arg:max:1",
+			[RECORD_RESULT_INDEX] = "ret:arg:4294967296:0",
+			[RECORD_RESULT_OFFSET] = "ret:arg_or_null:1:-2147483649",
+			[RECORD_RESULT_SUFFIX] = "ret:arg:1:0\n",
+			[RECORD_RESULT_TYPE] = "ret:arg:1:0",
 		};
-		int index = which == RECORD_EXTRA_FRAME ? -1 : 1;
+		int index = which >= RECORD_MIXED_TRUST && which <= RECORD_POINTER_MAX ? 1 : -1;
 
 		btf = bpf_object__btf(skel->obj);
 		err = btf__find_by_name_kind(btf, bpf_program__name(prog), BTF_KIND_FUNC);
@@ -279,6 +284,11 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which >= RECORD_MIXED_TRUST && which <= RECORD_POINTER_MAX) {
 		ASSERT_EQ(err, -EACCES, "conflicting tags");
 		ASSERT_HAS_SUBSTR(log, "arg#1 has conflicting argument contracts", "task contract");
+	} else if (which >= RECORD_RESULT_INDEX && which <= RECORD_RESULT_TYPE) {
+		ASSERT_EQ(err, -EACCES, "invalid result");
+		ASSERT_HAS_SUBSTR(log, which == RECORD_RESULT_TYPE ?
+				  "invalid argument result prototype" :
+				  "invalid argument result declaration", "argument result");
 	} else if (which == RECORD_SHIFTED) {
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
@@ -402,6 +412,14 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_ADDRESS);
 	if (test__start_subtest("scalar_bound_on_task"))
 		subtest_selected_record(RECORD_POINTER_MAX);
+	if (test__start_subtest("overflow_result_index"))
+		subtest_selected_record(RECORD_RESULT_INDEX);
+	if (test__start_subtest("overflow_result_offset"))
+		subtest_selected_record(RECORD_RESULT_OFFSET);
+	if (test__start_subtest("trailing_result_newline"))
+		subtest_selected_record(RECORD_RESULT_SUFFIX);
+	if (test__start_subtest("argument_result_on_integer"))
+		subtest_selected_record(RECORD_RESULT_TYPE);
 	if (test__start_subtest("shifted_record"))
 		subtest_selected_record(RECORD_SHIFTED);
 	if (test__start_subtest("unrequested_update"))

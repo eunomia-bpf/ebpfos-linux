@@ -8572,7 +8572,7 @@ int btf_argument_result(const struct btf *btf, const struct btf_type *fn,
 			u32 *argument, s32 *offset, bool *nullable)
 {
 	const char *tag;
-	char trailing;
+	char text[sizeof("4294967295:-2147483648")], *displacement;
 
 	tag = btf_find_decl_tag_value(btf, fn, -1, "ret:arg:");
 	if (nullable)
@@ -8586,7 +8586,14 @@ int btf_argument_result(const struct btf *btf, const struct btf_type *fn,
 		if (nullable)
 			*nullable = true;
 	}
-	if (sscanf(tag, "%u:%d%c", argument, offset, &trailing) != 2)
+	/* Liveness and exit checking must agree on the exact displacement. */
+	if (strscpy(text, tag, sizeof(text)) < 0 || strpbrk(text, "+\n"))
+		return -EINVAL;
+	displacement = strchr(text, ':');
+	if (!displacement)
+		return -EINVAL;
+	*displacement++ = '\0';
+	if (kstrtou32(text, 10, argument) || kstrtos32(displacement, 10, offset))
 		return -EINVAL;
 	return 0;
 }
@@ -8766,6 +8773,22 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		int err = btf_argument_result(btf, fn_t, &argument, &offset,
 					      &sub->result_argument_nullable);
 
+		if (safe && err && err != -ENOENT) {
+			bpf_log(log, "safe policy: invalid argument result declaration\n");
+			return -EACCES;
+		}
+		if (safe && !err) {
+			const struct btf_type *input, *result;
+
+			/* Only a named pointer input can supply a pointer result. */
+			input = argument < nargs ?
+				btf_type_skip_modifiers(btf, args[argument].type, NULL) : NULL;
+			result = btf_type_skip_modifiers(btf, t->type, NULL);
+			if (!input || !btf_type_is_ptr(input) || !btf_type_is_ptr(result)) {
+				bpf_log(log, "safe policy: invalid argument result prototype\n");
+				return -EACCES;
+			}
+		}
 		if (!err) {
 			sub->result_argument = argument + 1;
 			sub->result_argument_offset = offset;
