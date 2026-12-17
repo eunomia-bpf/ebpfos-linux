@@ -1167,7 +1167,8 @@ void bpf_restore_insn_aux_data(struct bpf_verifier_env *env,
 static int jit_subprogs(struct bpf_verifier_env *env)
 {
 	struct bpf_prog *prog = env->prog, **func, *tmp;
-	int i, j, subprog_start, subprog_end = 0, len, subprog;
+	int i, j, subprog_start, subprog_end, len, subprog;
+	int first = INT_MAX, last = 0, entry_pos = 0;
 	struct bpf_map *map_ptr;
 	struct bpf_insn *insn;
 	void *old_bpf_func;
@@ -1185,6 +1186,10 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 		if (verifier_bug_if(subprog < 0, env, "No program to jit at insn %d",
 				    i + insn->imm + 1))
 			return -EFAULT;
+		if (i < env->subprog_info[1].start && bpf_pseudo_call(insn)) {
+			first = min(first, subprog);
+			last = max(last, subprog);
+		}
 		/* temporarily remember subprog id inside insn instead of
 		 * aux_data, since next loop will split up all insns into funcs
 		 */
@@ -1220,8 +1225,18 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 	if (!func)
 		goto out_undo_insn;
 
-	for (i = 0; i < env->subprog_cnt; i++) {
-		subprog_start = subprog_end;
+	/* Pack a replacement entry between its direct callees. Keep private
+	 * functions in order and retain the original indices for relocation.
+	 */
+	if (first < last && bpf_native_func_entry(prog) &&
+	    prog->aux->safety_policy == BPF_POLICY_SAFE && !prog->aux->trusted_kernel)
+		entry_pos = (first + last) / 2;
+
+	for (int n = 0; n < env->subprog_cnt; n++) {
+		i = n < entry_pos ? n + 1 : n;
+		if (n == entry_pos)
+			i = 0;
+		subprog_start = env->subprog_info[i].start;
 		subprog_end = env->subprog_info[i + 1].start;
 
 		len = subprog_end - subprog_start;
