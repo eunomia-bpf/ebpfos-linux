@@ -8985,6 +8985,14 @@ static bool sched_selected_task(unsigned long address, u32 index)
 /* With one CFS queue per CPU, task_rq(p)->cfs is protected by the
  * runqueue lock held across the class callback.
  */
+BTF_ID_LIST_SINGLE(timeline_entity, struct, sched_entity)
+static const struct ebpfos_member_read timeline_root = {
+	.slot = &runqueues.cfs.tasks_timeline.rb_root.rb_node,
+	.container = timeline_entity,
+	.member_off = offsetof(struct sched_entity, run_node),
+	.word_off = offsetof(struct sched_entity, min_slice),
+};
+
 static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 	.slot = &runqueues.cfs.next,
 	.member_off = offsetof(struct task_struct, se),
@@ -9050,6 +9058,7 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu",
 #ifndef CONFIG_FAIR_GROUP_SCHED
 	  .clear = &next_buddy,
+	  .member_read = &timeline_root,
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 	  .record_lock = &removed_lock,
 #endif

@@ -9898,6 +9898,40 @@ static bool resident_counted_array(struct bpf_verifier_env *env, u32 id,
 	return true;
 }
 
+/* Keep the member pointer nullable and its original extent. Only the
+ * registered slot identifies a containing object under the entry lock.
+ */
+static void resident_member_load(struct bpf_verifier_env *env,
+				 const struct bpf_reg_state *src, int off,
+				 struct bpf_reg_state *dst)
+{
+	const struct ebpfos_borrow *rule;
+	unsigned long entry;
+
+	if (src->type != PTR_TO_BTF_ID || src->btf != btf_vmlinux || off < 0 ||
+	    dst->type != (PTR_TO_BTF_ID | PTR_MAYBE_NULL) || env->cur_state->curframe ||
+	    env->cur_state->speculative || !resident_private_chain(env) ||
+	    env->prog->insnsi[env->insn_idx].code != (BPF_LDX | BPF_MEM | BPF_DW))
+		return;
+	entry = kallsyms_lookup_name(env->prog->aux->attach_func_name);
+	for (rule = resident_borrows; rule; rule = rule->next) {
+		const struct ebpfos_member_read *read = rule->member_read;
+
+		if (!read || !rule->clear || rule->clear->entry != entry || !rule->live_arg ||
+		    !rule->live_arg(entry, src->resident_arg) ||
+		    (unsigned long)read->slot - (unsigned long)__per_cpu_start != off)
+			continue;
+		if (!*read->container || read->word_off > INT_MAX || read->member_off > INT_MAX ||
+		    !btf_struct_ids_match(&env->log, btf_vmlinux, *read->container,
+					  read->member_off, btf_vmlinux, dst->btf_id, false) ||
+		    !btf_int_word_field(btf_vmlinux, *read->container, read->word_off, sizeof(u64)))
+			return;
+		dst->resident_path = RESIDENT_MEMBER_READ;
+		dst->resident_read_off = (s32)read->word_off - (s32)read->member_off;
+		return;
+	}
+}
+
 static bool resident_pointer_load(struct bpf_verifier_env *env,
 				  const struct bpf_reg_state *src, int off, int size,
 				  int kind, u32 id, enum bpf_type_flag flags,
@@ -9988,6 +10022,17 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	 */
 	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && btf_type_is_struct(t) &&
 	    (reg->smin_value < -(s64)off || reg->smax_value > (s64)t->size - size - off)) {
+		/* A checked member can supply one scalar, never a wider pointer. */
+		if (reg->resident_path == RESIDENT_MEMBER_READ && reg->type == PTR_TO_BTF_ID &&
+		    reg->btf == btf_vmlinux && env->prog->gpl_compatible &&
+		    !env->cur_state->curframe && !env->cur_state->speculative &&
+		    atype == BPF_READ && value_regno >= 0 && size == sizeof(u64) &&
+		    tnum_equals_const(reg->var_off, (s64)reg->resident_read_off - off) &&
+		    env->prog->insnsi[env->insn_idx].code == (BPF_LDX | BPF_MEM | BPF_DW) &&
+		    resident_private_chain(env)) {
+			mark_reg_unknown(env, regs, value_regno);
+			return 0;
+		}
 		verbose(env, "safe policy: access outside verified %s object (size %u)\n",
 			tname, t->size);
 		return -EACCES;
@@ -10354,6 +10399,9 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		ret = mark_btf_ld_reg(env, regs, value_regno, ret, reg->btf, btf_id, flag);
 		if (ret < 0)
 			return ret;
+		if (source.resident_path == RESIDENT_OWNER_CPU && !array_access &&
+		    size == sizeof(void *) && flag == PTR_MAYBE_NULL)
+			resident_member_load(env, &source, off, &regs[value_regno]);
 		if (source.resident_path == RESIDENT_CALLBACK_FIELD && !array_access && off >= 0 &&
 		    base_type(regs[value_regno].type) == PTR_TO_BTF_ID &&
 		    (flag & MEM_PERCPU) && !(flag & MEM_USER) && size == sizeof(void *) &&
