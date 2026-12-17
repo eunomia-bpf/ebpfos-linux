@@ -2258,11 +2258,17 @@ const struct btf_type *btf_type_id_size(const struct btf *btf,
 	return size_type;
 }
 
+enum btf_region_access {
+	BTF_SCALAR_READ,
+	BTF_SCALAR_WRITE,
+	BTF_SLOT_WRITE,
+};
+
 /* Padding is scalar storage too. Any overlapping pointer or managed field
  * keeps its ordinary typed access, including inside arrays and unions.
  */
-static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
-			       u32 size, bool write)
+static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
+			     u32 size, enum btf_region_access access)
 {
 	const struct btf_type *t = btf_type_by_id(btf, id);
 	const struct btf_array *array;
@@ -2270,7 +2276,7 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 	u32 bytes, first, last, i;
 
 	while (t && btf_type_is_modifier(t)) {
-		if (write && btf_kind(t) == BTF_KIND_CONST)
+		if (access != BTF_SCALAR_READ && btf_kind(t) == BTF_KIND_CONST)
 			return false;
 		id = t->type;
 		t = btf_type_by_id(btf, id);
@@ -2278,8 +2284,13 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 	if (!t || !size ||
 	    IS_ERR(btf_resolve_size(btf, t, &bytes)) || off > bytes || size > bytes - off)
 		return false;
+	/* Only the slot and its containing objects must be writable.
+	 * Qualifiers on the pointee describe a separate object.
+	 */
+	if (btf_type_is_ptr(t))
+		return access == BTF_SLOT_WRITE && !off && size == sizeof(void *);
 	if (btf_type_is_int(t) || btf_is_any_enum(t) || BTF_INFO_KIND(t->info) == BTF_KIND_FLOAT)
-		return true;
+		return access != BTF_SLOT_WRITE;
 	if (btf_type_is_array(t)) {
 		array = btf_type_array(t);
 		t = btf_type_by_id(btf, array->type);
@@ -2288,15 +2299,17 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 		first = off / bytes;
 		last = (off + size - 1) / bytes;
 		if (first == last)
-			return __btf_scalar_region(btf, array->type, off % bytes, size, write);
-		return __btf_scalar_region(btf, array->type, off % bytes,
-					   bytes - off % bytes, write) &&
-		       __btf_scalar_region(btf, array->type, 0,
-					   (off + size - 1) % bytes + 1, write) &&
+			return btf_check_region(btf, array->type, off % bytes, size, access);
+		if (access == BTF_SLOT_WRITE)
+			return false;
+		return btf_check_region(btf, array->type, off % bytes,
+					bytes - off % bytes, access) &&
+		       btf_check_region(btf, array->type, 0,
+					(off + size - 1) % bytes + 1, access) &&
 		       (last == first + 1 ||
-			__btf_scalar_region(btf, array->type, 0, bytes, write));
+			btf_check_region(btf, array->type, 0, bytes, access));
 	}
-	if (!btf_type_is_struct(t))
+	if (!btf_type_is_struct(t) || (access == BTF_SLOT_WRITE && btf_kind(t) == BTF_KIND_UNION))
 		return false;
 	meta = btf_find_struct_meta(btf, id);
 	if (meta && meta->record)
@@ -2316,7 +2329,7 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 		if (__btf_member_bitfield_size(t, m)) {
 			u32 bit = __btf_member_bit_offset(t, m);
 
-			if (write && begin < off + size &&
+			if (access != BTF_SCALAR_READ && begin < off + size &&
 			    (u64)bit + __btf_member_bitfield_size(t, m) > (u64)off * 8)
 				return false;
 			member = btf_type_skip_modifiers(btf, m->type, NULL);
@@ -2327,23 +2340,31 @@ static bool __btf_scalar_region(const struct btf *btf, u32 id, u32 off,
 		end = min_t(u64, (u64)begin + bytes, off + size);
 		if (begin >= off + size || (u64)begin + bytes <= off)
 			continue;
-		if (!__btf_scalar_region(btf, m->type, max(off, begin) - begin,
-					end - max(off, begin), write))
+		if (access == BTF_SLOT_WRITE)
+			return begin <= off && end == off + size &&
+			       btf_check_region(btf, m->type, off - begin, size, access);
+		if (!btf_check_region(btf, m->type, max(off, begin) - begin,
+				      end - max(off, begin), access))
 			return false;
 	}
-	return true;
+	return access != BTF_SLOT_WRITE;
 }
 
 bool btf_type_is_scalar_region(const struct btf *btf, u32 type_id,
 			      u32 off, u32 size)
 {
-	return __btf_scalar_region(btf, type_id, off, size, false);
+	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_READ);
 }
 
 bool btf_writable_scalar_region(const struct btf *btf, u32 type_id,
 				u32 off, u32 size)
 {
-	return __btf_scalar_region(btf, type_id, off, size, true);
+	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_WRITE);
+}
+
+bool btf_writable_pointer_slot(const struct btf *btf, u32 type_id, u32 off)
+{
+	return btf_check_region(btf, type_id, off, sizeof(void *), BTF_SLOT_WRITE);
 }
 
 /* True when reading `size` bytes at `off` is exactly one integer member of
