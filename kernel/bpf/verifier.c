@@ -9697,13 +9697,13 @@ static int resident_owner_arg(struct bpf_verifier_env *env)
 }
 
 static const struct ebpfos_record_lock *
-resident_record_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *reg)
+resident_lock_at(struct bpf_verifier_env *env, const struct bpf_reg_state *reg, u32 off, u32 id)
 {
 	const struct ebpfos_borrow *rule;
 	unsigned long entry;
 
-	if (reg->resident_path != RESIDENT_OWNER_RECORD || reg->type != PTR_TO_BTF_ID ||
-	    reg->btf != btf_vmlinux || env->cur_state->curframe != 1 ||
+	if (reg->type != PTR_TO_BTF_ID || reg->btf != btf_vmlinux ||
+	    env->cur_state->curframe != 1 ||
 	    env->cur_state->speculative || !resident_original_insns(env, env->insn_idx, env->insn_idx))
 		return NULL;
 	entry = kallsyms_lookup_name(env->prog->aux->attach_func_name);
@@ -9711,12 +9711,20 @@ resident_record_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *r
 		const struct ebpfos_record_lock *lock = rule->record_lock;
 
 		if (!lock || !rule->clear || rule->clear->entry != entry || !rule->live_arg ||
-		    !rule->live_arg(entry, reg->resident_arg) || *lock->type != reg->btf_id ||
-		    (unsigned long)lock->record - (unsigned long)__per_cpu_start != reg->resident_record_off)
+		    !rule->live_arg(entry, reg->resident_arg) || *lock->type != id ||
+		    (unsigned long)lock->record - (unsigned long)__per_cpu_start != off)
 			continue;
 		return lock;
 	}
 	return NULL;
+}
+
+static const struct ebpfos_record_lock *
+resident_record_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *reg)
+{
+	if (reg->resident_path != RESIDENT_OWNER_RECORD)
+		return NULL;
+	return resident_lock_at(env, reg, reg->resident_record_off, reg->btf_id);
 }
 
 /* The request names the full CPU template. The instruction addresses the
@@ -14287,6 +14295,30 @@ struct resident_call_member {
 	u32 regno, btf_id;
 };
 
+static s32 resident_member_type(struct bpf_verifier_env *env,
+				const struct bpf_reg_state *reg,
+				const struct bpf_native_arg *loc, u32 size)
+{
+	const struct btf *btf = env->prog->aux->btf;
+	const struct btf_type *ptr, *record;
+	s32 id;
+
+	ptr = btf_type_skip_modifiers(btf, loc->type_id, NULL);
+	if (!ptr || !btf_type_is_ptr(ptr))
+		return 0;
+	record = btf_type_by_id(btf, ptr->type);
+	if (!record || !__btf_type_is_struct(record) || !record->name_off ||
+	    (size && record->size != size))
+		return 0;
+	id = btf_find_by_name_kind(btf_vmlinux, btf_name_by_offset(btf, record->name_off),
+				   BTF_KIND_STRUCT);
+	if (id <= 0 || btf_type_by_id(btf_vmlinux, id)->size != record->size ||
+	    !btf_struct_ids_match(&env->log, btf_vmlinux, reg->btf_id, reg->var_off.value,
+				  btf_vmlinux, id, false))
+		return 0;
+	return id;
+}
+
 /* A selected CPU record can contain pointers and locks. A byte summary
  * cannot represent it. Resolve the exact embedded record in vmlinux and
  * inspect the body with that narrower type and no extra permissions.
@@ -14296,9 +14328,7 @@ static bool resident_call_member(struct bpf_verifier_env *env, struct bpf_subpro
 {
 	const struct bpf_reg_state *reg = &cur_regs(env)[regno];
 	const struct bpf_subprog_arg_info *arg = &sub->args[i];
-	const struct btf *btf = env->prog->aux->btf;
 	const struct bpf_native_arg *loc;
-	const struct btf_type *ptr, *record;
 	s32 id;
 
 	if (!member || member->btf_id || !sub->native_frame || sub->is_cb || sub->is_exception_cb ||
@@ -14310,18 +14340,8 @@ static bool resident_call_member(struct bpf_verifier_env *env, struct bpf_subpro
 	loc = &sub->native_abi.args[i + sub->native_abi.result_buffer];
 	if (loc->reg < 0 || loc->words != 1 || bpf_arg_regno(loc->reg) != regno)
 		return false;
-	ptr = btf_type_skip_modifiers(btf, loc->type_id, NULL);
-	if (!btf_type_is_ptr(ptr))
-		return false;
-	record = btf_type_by_id(btf, ptr->type);
-	if (!record || !__btf_type_is_struct(record) || !record->name_off ||
-	    record->size != arg->mem_size)
-		return false;
-	id = btf_find_by_name_kind(btf_vmlinux, btf_name_by_offset(btf, record->name_off),
-				   BTF_KIND_STRUCT);
-	if (id <= 0 || btf_type_by_id(btf_vmlinux, id)->size != record->size ||
-	    !btf_struct_ids_match(&env->log, btf_vmlinux, reg->btf_id, reg->var_off.value,
-				  btf_vmlinux, id, false))
+	id = resident_member_type(env, reg, loc, arg->mem_size);
+	if (!id)
 		return false;
 	member->regno = regno;
 	member->btf_id = id;
@@ -14881,6 +14901,44 @@ static int set_record_callee_state(struct bpf_verifier_env *env, struct bpf_func
 	return 0;
 }
 
+/* Private calls have no independent argument summary. Narrow the copied
+ * CPU pointer only at a registered record, using the selected owner's
+ * actual offset and the kernel's layout. Keep the caller unchanged.
+ */
+static void resident_private_record(struct bpf_verifier_env *env,
+				    const struct bpf_subprog_info *sub)
+{
+	const struct bpf_native_abi *abi = &sub->native_abi;
+	u32 i;
+
+	if (!env->prog->aux->btf || !sub->native_frame || sub->is_cb || sub->is_exception_cb ||
+	    !bpf_native_func_entry(env->prog) || env->cur_state->curframe != 1 ||
+	    env->prog->aux->safety_policy != BPF_POLICY_SAFE || !resident_private_chain(env))
+		return;
+
+	for (i = abi->result_buffer; i < abi->nr_args; i++) {
+		const struct bpf_native_arg *arg = &abi->args[i];
+		struct bpf_reg_state *reg;
+		s32 id;
+
+		if (arg->reg < 0 || arg->reg >= MAX_BPF_NATIVE_REG_ARGS ||
+		    arg->words != 1 || arg->size != sizeof(void *))
+			continue;
+		reg = &cur_regs(env)[bpf_arg_regno(arg->reg)];
+		if (reg->resident_path != RESIDENT_OWNER_CPU || reg->type != PTR_TO_BTF_ID ||
+		    reg->btf != btf_vmlinux || reg->ref_obj_id ||
+		    !tnum_is_const(reg->var_off) || reg->var_off.value > INT_MAX)
+			continue;
+		id = resident_member_type(env, reg, arg, 0);
+		if (!id || !resident_lock_at(env, reg, reg->var_off.value, id))
+			continue;
+		reg->btf_id = id;
+		reg->resident_path = RESIDENT_OWNER_RECORD;
+		reg->resident_record_off = reg->var_off.value;
+		___mark_reg_known(reg, 0);
+	}
+}
+
 static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			   int *insn_idx)
 {
@@ -15123,6 +15181,8 @@ check_callee:
 		reg->resident_path = RESIDENT_OWNER_RECORD;
 		reg->resident_record_off = reg->var_off.value;
 		___mark_reg_known(reg, 0);
+	} else if (!bpf_subprog_is_global(env, subprog)) {
+		resident_private_record(env, sub);
 	}
 
 	clear_caller_saved_regs(env, caller->regs);
