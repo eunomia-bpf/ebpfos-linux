@@ -9,10 +9,12 @@ struct __percpu_layout___local {
 } __attribute__((preserve_access_index));
 
 extern struct __percpu_layout___local __percpu_area __ksym;
-const volatile bool shifted;
+const volatile bool shifted, update, root, adjacent, other, unchecked, account, install;
 
 __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 {
+	if (update)
+		q->avg.load_avg += q->nr_queued;
 	return q->nr_queued;
 }
 
@@ -26,6 +28,28 @@ NATIVE int set_next_task_fair(void *rq, struct task_struct *p __arg_trusted, boo
 	area = bpf_per_cpu_ptr(&__percpu_area, p->thread_info.cpu);
 	if (!area)
 		return 0;
+	if (install) {
+		struct sched_entity **slot = &area->runqueues.cfs.curr;
+
+		/* The per-CPU relocation may exceed a 16-bit store offset. */
+		barrier_var(slot);
+		*slot = &p->se;
+		return 0;
+	}
+	if (account) {
+		p->se.vprot = p->se.deadline;
+		return 0;
+	}
+	if (root) {
+		struct rb_root_cached *tree = &area->runqueues.cfs.tasks_timeline;
+		struct rb_node *node = other ? tree->rb_leftmost : tree->rb_root.rb_node;
+		struct sched_entity *se;
+
+		if (!unchecked && !node)
+			return 0;
+		se = container_of(node, struct sched_entity, run_node);
+		return adjacent ? se->max_slice : se->min_slice;
+	}
 	return read_queue((void *)&area->runqueues.cfs + (shifted ? 8 : 0));
 }
 

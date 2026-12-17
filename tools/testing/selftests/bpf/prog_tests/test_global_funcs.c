@@ -138,7 +138,12 @@ out:
 	test_global_func_ctx_args__destroy(skel);
 }
 
-static void subtest_selected_record(bool shifted)
+enum record_case {
+	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
+	RECORD_ROOT, RECORD_ADJACENT, RECORD_OTHER, RECORD_UNCHECKED,
+};
+
+static void subtest_selected_record(enum record_case which)
 {
 	char log[16384] = {};
 	LIBBPF_OPTS(bpf_object_open_opts, opts,
@@ -164,16 +169,35 @@ static void subtest_selected_record(bool shifted)
 	skel = test_global_func_record__open_opts(&opts);
 	if (!ASSERT_OK_PTR(skel, "open"))
 		return;
-	skel->rodata->shifted = shifted;
+	skel->rodata->shifted = which == RECORD_SHIFTED;
+	skel->rodata->update = which == RECORD_UPDATE;
+	skel->rodata->account = which == RECORD_ACCOUNT;
+	skel->rodata->install = which == RECORD_INSTALL;
+	skel->rodata->root = which >= RECORD_ROOT;
+	skel->rodata->adjacent = which == RECORD_ADJACENT;
+	skel->rodata->other = which == RECORD_OTHER;
+	skel->rodata->unchecked = which == RECORD_UNCHECKED;
 	prog = skel->progs.set_next_task_fair;
 	if (!ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
 	    !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
 		goto out;
 	err = test_global_func_record__load(skel);
-	if (shifted) {
+	if (which == RECORD_SHIFTED) {
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
 		ASSERT_HAS_SUBSTR(log, "unsatisfied argument contract for read_queue", "extent");
+	} else if (which == RECORD_UPDATE || which == RECORD_ACCOUNT ||
+		   which == RECORD_INSTALL) {
+		ASSERT_EQ(err, -EACCES, "unrequested update");
+		ASSERT_HAS_SUBSTR(log, "write to non-allowlisted shared field", "field");
+	} else if (which == RECORD_ROOT) {
+		ASSERT_OK(err, "root scalar");
+	} else if (which == RECORD_UNCHECKED) {
+		ASSERT_EQ(err, -EACCES, "nullable root");
+		ASSERT_HAS_SUBSTR(log, "ptr_or_null", "null check");
+	} else if (which == RECORD_ADJACENT || which == RECORD_OTHER) {
+		ASSERT_EQ(err, -EACCES, "unregistered read");
+		ASSERT_HAS_SUBSTR(log, "outside verified rb_node object", "member boundary");
 	} else {
 		ASSERT_OK(err, "selected record");
 		ASSERT_HAS_SUBSTR(log, "in caller context: resident member", "caller");
@@ -205,9 +229,23 @@ void test_test_global_funcs(void)
 	RUN_TESTS(test_global_func_ctx_args);
 
 	if (test__start_subtest("selected_record"))
-		subtest_selected_record(false);
+		subtest_selected_record(RECORD_BASE);
 	if (test__start_subtest("shifted_record"))
-		subtest_selected_record(true);
+		subtest_selected_record(RECORD_SHIFTED);
+	if (test__start_subtest("unrequested_update"))
+		subtest_selected_record(RECORD_UPDATE);
+	if (test__start_subtest("unrequested_entry_store"))
+		subtest_selected_record(RECORD_ACCOUNT);
+	if (test__start_subtest("unrequested_member_store"))
+		subtest_selected_record(RECORD_INSTALL);
+	if (test__start_subtest("timeline_root"))
+		subtest_selected_record(RECORD_ROOT);
+	if (test__start_subtest("adjacent_word"))
+		subtest_selected_record(RECORD_ADJACENT);
+	if (test__start_subtest("other_slot"))
+		subtest_selected_record(RECORD_OTHER);
+	if (test__start_subtest("nullable_root"))
+		subtest_selected_record(RECORD_UNCHECKED);
 	if (test__start_subtest("ctx_arg_rewrite"))
 		subtest_ctx_arg_rewrite();
 }

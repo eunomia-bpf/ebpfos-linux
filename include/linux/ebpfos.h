@@ -73,8 +73,15 @@ struct ebpfos_trace_contract {
 	struct ebpfos_trace_contract *next;
 };
 
-/* Exact scalar fields that may be reset while the record lock is held. */
-struct ebpfos_record_clear {
+/* A selected slot names an embedded member of a live object. */
+struct ebpfos_member_read {
+	const void __percpu *slot;
+	const u32 *container;
+	u32 member_off, word_off;
+};
+
+/* Exact scalar fields with independent operator grants. */
+struct ebpfos_record_field {
 	u32 offset, size;
 	const char *grant;
 };
@@ -84,7 +91,7 @@ struct ebpfos_record_lock {
 	const u32 *type;
 	u32 offset;
 	unsigned long acquire, release;
-	const struct ebpfos_record_clear *clears;
+	const struct ebpfos_record_field *clears, *updates;
 };
 
 /* A locked owner may clear a slot equal to its embedded member. */
@@ -92,6 +99,12 @@ struct ebpfos_percpu_clear {
 	const void __percpu *slot;
 	unsigned long entry;
 	u32 member_off;
+	const char *grant;
+};
+
+/* The entry owner keeps its embedded member live in this slot. */
+struct ebpfos_member_slot {
+	const void __percpu *slot;
 	const char *grant;
 };
 
@@ -107,6 +120,9 @@ struct ebpfos_borrow {
 	const struct ebpfos_counted_array *array;
 	const struct ebpfos_percpu_clear *clear;
 	const struct ebpfos_record_lock *record_lock;
+	const struct ebpfos_member_read *member_read;
+	const struct ebpfos_record_field *entry_updates;
+	const struct ebpfos_member_slot *selected_slot;
 	const struct ebpfos_trace_contract *trace;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;

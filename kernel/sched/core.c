@@ -8985,6 +8985,33 @@ static bool sched_selected_task(unsigned long address, u32 index)
 /* With one CFS queue per CPU, task_rq(p)->cfs is protected by the
  * runqueue lock held across the class callback.
  */
+BTF_ID_LIST_SINGLE(timeline_entity, struct, sched_entity)
+static const struct ebpfos_member_read timeline_root = {
+	.slot = &runqueues.cfs.tasks_timeline.rb_root.rb_node,
+	.container = timeline_entity,
+	.member_off = offsetof(struct sched_entity, run_node),
+	.word_off = offsetof(struct sched_entity, min_slice),
+};
+
+/* Only the selected task receives these timestamps in the class entry. */
+#define ENTITY_FIELD(field) { offsetof(struct task_struct, se.field), \
+			      sizeof_field(struct task_struct, se.field), "task_struct.se." #field }
+static const struct ebpfos_record_field selected_times[] = {
+	ENTITY_FIELD(vprot),
+	ENTITY_FIELD(exec_start),
+	ENTITY_FIELD(prev_sum_exec_runtime),
+	{}
+};
+#undef ENTITY_FIELD
+
+/* Only the selected task's entity may become current. The runqueue
+ * keeps it live until put_prev_entity() clears this slot under the lock.
+ */
+static const struct ebpfos_member_slot current_entity = {
+	.slot = &runqueues.cfs.curr,
+	.grant = "__percpu_layout.runqueues.cfs.curr",
+};
+
 static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 	.slot = &runqueues.cfs.next,
 	.member_off = offsetof(struct task_struct, se),
@@ -8993,20 +9020,33 @@ static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
-#define REMOVED_CLEAR(field) { offsetof(struct cfs_rq, removed.field), \
-			       sizeof_field(struct cfs_rq, removed.field), \
-			       "__percpu_layout.runqueues.cfs.removed." #field }
-static const struct ebpfos_record_clear removed_clears[] = {
-	REMOVED_CLEAR(nr),
-	REMOVED_CLEAR(load_avg),
-	REMOVED_CLEAR(util_avg),
-	REMOVED_CLEAR(runnable_avg),
+#define CFS_FIELD(field) { offsetof(struct cfs_rq, field), sizeof_field(struct cfs_rq, field), \
+			   "__percpu_layout.runqueues.cfs." #field }
+static const struct ebpfos_record_field removed_clears[] = {
+	CFS_FIELD(removed.nr),
+	CFS_FIELD(removed.load_avg),
+	CFS_FIELD(removed.util_avg),
+	CFS_FIELD(removed.runnable_avg),
 	{}
 };
-#undef REMOVED_CLEAR
+
+/* The class entry holds the selected runqueue lock across PELT updates.
+ * The inner lock protects only the removed counters.
+ */
+static const struct ebpfos_record_field average_updates[] = {
+	CFS_FIELD(avg.load_avg),
+	CFS_FIELD(avg.load_sum),
+	CFS_FIELD(avg.util_avg),
+	CFS_FIELD(avg.util_sum),
+	CFS_FIELD(avg.runnable_avg),
+	CFS_FIELD(avg.runnable_sum),
+	{}
+};
+#undef CFS_FIELD
 
 static const struct ebpfos_record_lock removed_lock = {
 	.clears = removed_clears,
+	.updates = average_updates,
 	.record = &runqueues.cfs,
 	.type = cfs_record,
 	.offset = offsetof(struct cfs_rq, removed.lock),
@@ -9037,6 +9077,9 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu",
 #ifndef CONFIG_FAIR_GROUP_SCHED
 	  .clear = &next_buddy,
+	  .member_read = &timeline_root,
+	  .entry_updates = selected_times,
+	  .selected_slot = &current_entity,
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 	  .record_lock = &removed_lock,
 #endif
