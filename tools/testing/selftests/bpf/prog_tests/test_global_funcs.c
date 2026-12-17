@@ -139,7 +139,7 @@ out:
 }
 
 enum record_case {
-	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ROOT,
+	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_ROOT,
 	RECORD_ADJACENT, RECORD_OTHER, RECORD_UNCHECKED,
 };
 
@@ -171,6 +171,7 @@ static void subtest_selected_record(enum record_case which)
 		return;
 	skel->rodata->shifted = which == RECORD_SHIFTED;
 	skel->rodata->update = which == RECORD_UPDATE;
+	skel->rodata->account = which == RECORD_ACCOUNT;
 	skel->rodata->root = which >= RECORD_ROOT;
 	skel->rodata->adjacent = which == RECORD_ADJACENT;
 	skel->rodata->other = which == RECORD_OTHER;
@@ -184,7 +185,7 @@ static void subtest_selected_record(enum record_case which)
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
 		ASSERT_HAS_SUBSTR(log, "unsatisfied argument contract for read_queue", "extent");
-	} else if (which == RECORD_UPDATE) {
+	} else if (which == RECORD_UPDATE || which == RECORD_ACCOUNT) {
 		ASSERT_EQ(err, -EACCES, "unrequested update");
 		ASSERT_HAS_SUBSTR(log, "write to non-allowlisted shared field", "field");
 	} else if (which == RECORD_ROOT) {
@@ -231,6 +232,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_SHIFTED);
 	if (test__start_subtest("unrequested_update"))
 		subtest_selected_record(RECORD_UPDATE);
+	if (test__start_subtest("unrequested_entry_store"))
+		subtest_selected_record(RECORD_ACCOUNT);
 	if (test__start_subtest("timeline_root"))
 		subtest_selected_record(RECORD_ROOT);
 	if (test__start_subtest("adjacent_word"))

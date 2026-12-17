@@ -9,7 +9,7 @@ struct __percpu_layout___local {
 } __attribute__((preserve_access_index));
 
 extern struct __percpu_layout___local __percpu_area __ksym;
-const volatile bool shifted, update, root, adjacent, other, unchecked;
+const volatile bool shifted, update, root, adjacent, other, unchecked, account;
 
 __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 {
@@ -28,6 +28,10 @@ NATIVE int set_next_task_fair(void *rq, struct task_struct *p __arg_trusted, boo
 	area = bpf_per_cpu_ptr(&__percpu_area, p->thread_info.cpu);
 	if (!area)
 		return 0;
+	if (account) {
+		p->se.vprot = p->se.deadline;
+		return 0;
+	}
 	if (root) {
 		struct rb_root_cached *tree = &area->runqueues.cfs.tasks_timeline;
 		struct rb_node *node = other ? tree->rb_leftmost : tree->rb_root.rb_node;
