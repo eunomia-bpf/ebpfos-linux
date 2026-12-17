@@ -9439,7 +9439,7 @@ static bool check_native_preempt_pair(struct bpf_verifier_env *env)
 static int check_field_requests(struct bpf_verifier_env *env)
 {
 	const struct bpf_prog_aux *aux = env->prog->aux;
-	const struct btf *btf = aux->attach_btf ?: btf_vmlinux;
+	struct btf *btf = aux->attach_btf ?: btf_vmlinux;
 	u32 i;
 
 	if (aux->safety_policy != BPF_POLICY_SAFE || !aux->ebpfos_field_access_cnt)
@@ -9450,10 +9450,23 @@ static int check_field_requests(struct bpf_verifier_env *env)
 	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
 		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
 		const struct btf_type *t = btf_type_by_id(btf, row->btf_id);
+		struct bpf_reg_state reg = {
+			.type = PTR_TO_BTF_ID, .btf = btf, .btf_id = row->btf_id,
+		};
+		enum bpf_type_flag flag = 0;
+		int kind = -EINVAL;
+		u32 id;
 
-		if (row->func_info_idx >= aux->func_info_cnt || !t || !__btf_type_is_struct(t) ||
-		    !is_power_of_2(row->size) || row->size > BPF_REG_SIZE ||
-		    row->offset > t->size || row->size > t->size - row->offset) {
+		if (row->func_info_idx < aux->func_info_cnt && t && __btf_type_is_struct(t) &&
+		    is_power_of_2(row->size) && row->size <= BPF_REG_SIZE &&
+		    row->offset <= t->size && row->size <= t->size - row->offset &&
+		    row->offset <= INT_MAX - row->size)
+			kind = btf_struct_access(&env->log, &reg, row->offset, row->size,
+						 BPF_WRITE, &id, &flag, NULL);
+
+		/* A scalar access can cover a shared bitfield byte or const storage. */
+		if (kind < 0 || (kind == SCALAR_VALUE &&
+				 !btf_writable_scalar_region(btf, row->btf_id, row->offset, row->size))) {
 			verbose(env,
 				"safe policy: invalid field request #%u func#%u type_id=%u off=%u size=%u\n",
 				i, row->func_info_idx, row->btf_id, row->offset, row->size);
