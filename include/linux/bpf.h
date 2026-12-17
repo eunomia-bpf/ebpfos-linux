@@ -3212,7 +3212,7 @@ int btf_distill_native_func_proto(struct bpf_verifier_log *log,
 
 struct bpf_reg_state;
 int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog);
-int btf_argument_result(const struct btf *btf, const struct btf_type *fn,
+int btf_argument_result(const struct bpf_prog *prog, const struct btf_type *fn,
 			u32 *argument, s32 *offset, bool *nullable);
 int btf_check_type_match(struct bpf_verifier_log *log, const struct bpf_prog *prog,
 			 struct btf *btf, const struct btf_type *t);

@@ -142,7 +142,8 @@ enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
-	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX, RECORD_RESULT_TYPE,
+	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
+	RECORD_SOURCE_CONFLICT, RECORD_OFFSET_CONFLICT, RECORD_RESULT_TYPE,
 	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_SHIFTED,
 	RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
@@ -223,6 +224,8 @@ static void subtest_selected_record(enum record_case which)
 			[RECORD_RESULT_INDEX] = "ret:arg:4294967296:0",
 			[RECORD_RESULT_OFFSET] = "ret:arg_or_null:1:-2147483649",
 			[RECORD_RESULT_SUFFIX] = "ret:arg:1:0\n",
+			[RECORD_SOURCE_CONFLICT] = "ret:arg_or_null:0:0",
+			[RECORD_OFFSET_CONFLICT] = "ret:arg_or_null:1:8",
 			[RECORD_RESULT_TYPE] = "ret:arg:1:0",
 			[RECORD_SCALAR_RESULT] = "ret:record-ro:0:4",
 		};
@@ -232,6 +235,9 @@ static void subtest_selected_record(enum record_case which)
 		err = btf__find_by_name_kind(btf, bpf_program__name(prog), BTF_KIND_FUNC);
 		if (!ASSERT_GT(err, 0, "entry") ||
 		    !ASSERT_GT(btf__add_decl_tag(btf, tags[which], err, index), 0, "extra tag"))
+			goto out;
+		if ((which == RECORD_SOURCE_CONFLICT || which == RECORD_OFFSET_CONFLICT) &&
+		    !ASSERT_GT(btf__add_decl_tag(btf, "ret:arg:1:0", err, -1), 0, "paired tag"))
 			goto out;
 	}
 	if (which == RECORD_UNION_RESULT) {
@@ -443,6 +449,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_RESULT_OFFSET);
 	if (test__start_subtest("trailing_result_newline"))
 		subtest_selected_record(RECORD_RESULT_SUFFIX);
+	if (test__start_subtest("conflicting_result_source"))
+		subtest_selected_record(RECORD_SOURCE_CONFLICT);
+	if (test__start_subtest("conflicting_result_offset"))
+		subtest_selected_record(RECORD_OFFSET_CONFLICT);
 	if (test__start_subtest("argument_result_on_integer"))
 		subtest_selected_record(RECORD_RESULT_TYPE);
 	if (test__start_subtest("record_pointer_on_integer"))

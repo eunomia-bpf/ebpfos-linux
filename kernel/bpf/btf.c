@@ -8616,27 +8616,12 @@ static bool btf_native_func_arg(const struct bpf_subprog_info *sub,
 	return sub->native_frame && btf_type_is_func_proto(type);
 }
 
-/* Decode the same address relationship for liveness and exit verification.
- * This describes an obligation; it establishes no pointer capability.
- */
-int btf_argument_result(const struct btf *btf, const struct btf_type *fn,
-			u32 *argument, s32 *offset, bool *nullable)
+static int btf_parse_argument_result(const char *tag, u32 *argument, s32 *offset)
 {
-	const char *tag;
 	char text[sizeof("4294967295:-2147483648")], *displacement;
 
-	tag = btf_find_decl_tag_value(btf, fn, -1, "ret:arg:");
-	if (nullable)
-		*nullable = false;
-	if (IS_ERR(tag)) {
-		if (PTR_ERR(tag) != -ENOENT)
-			return PTR_ERR(tag);
-		tag = btf_find_decl_tag_value(btf, fn, -1, "ret:arg_or_null:");
-		if (IS_ERR(tag))
-			return PTR_ERR(tag);
-		if (nullable)
-			*nullable = true;
-	}
+	if (IS_ERR(tag))
+		return PTR_ERR(tag);
 	/* Liveness and exit checking must agree on the exact displacement. */
 	if (strscpy(text, tag, sizeof(text)) < 0 || strpbrk(text, "+\n"))
 		return -EINVAL;
@@ -8647,6 +8632,46 @@ int btf_argument_result(const struct btf *btf, const struct btf_type *fn,
 	if (kstrtou32(text, 10, argument) || kstrtos32(displacement, 10, offset))
 		return -EINVAL;
 	return 0;
+}
+
+/* Decode the same address relationship for liveness and exit verification.
+ * This describes an obligation; it establishes no pointer capability.
+ */
+int btf_argument_result(const struct bpf_prog *prog, const struct btf_type *fn,
+			u32 *argument, s32 *offset, bool *nullable)
+{
+	const struct btf *btf = prog->aux->btf;
+	const char *tag, *other;
+	u32 other_arg;
+	s32 other_off;
+	int err;
+
+	tag = btf_find_decl_tag_value(btf, fn, -1, "ret:arg:");
+	if (nullable)
+		*nullable = false;
+	if (IS_ERR(tag)) {
+		if (PTR_ERR(tag) != -ENOENT)
+			return PTR_ERR(tag);
+		tag = btf_find_decl_tag_value(btf, fn, -1, "ret:arg_or_null:");
+		if (nullable && !IS_ERR(tag))
+			*nullable = true;
+		return btf_parse_argument_result(tag, argument, offset);
+	}
+
+	err = btf_parse_argument_result(tag, argument, offset);
+	if (err || prog->aux->safety_policy != BPF_POLICY_SAFE)
+		return err;
+
+	/* The stricter declaration subsumes a nullable one only when both
+	 * describe the same address. Neither establishes provenance.
+	 */
+	other = btf_find_decl_tag_value(btf, fn, -1, "ret:arg_or_null:");
+	if (other == ERR_PTR(-ENOENT))
+		return 0;
+	err = btf_parse_argument_result(other, &other_arg, &other_off);
+	if (err)
+		return err;
+	return other_arg == *argument && other_off == *offset ? 0 : -EINVAL;
 }
 
 /* A field request can identify the record a native callee needs, but
@@ -8821,7 +8846,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 	{
 		u32 argument;
 		s32 offset;
-		int err = btf_argument_result(btf, fn_t, &argument, &offset,
+		int err = btf_argument_result(prog, fn_t, &argument, &offset,
 					      &sub->result_argument_nullable);
 
 		if (safe && err && err != -ENOENT) {
