@@ -36,6 +36,7 @@
 #include <linux/ebpfos.h>
 #include <crypto/sha2.h>
 #include <asm/sections.h>
+#include <asm/setup.h>
 #ifdef CONFIG_X86_64
 #include <asm/insn.h>
 #include <asm/cpufeature.h>
@@ -9309,9 +9310,15 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 /* B3: the operator selects writable vmlinux integer fields at boot as
  * comma-separated struct.member names. No policy means no shared writes.
  * A component row only requests a subset for one specific subprogram.
+ * Exact field paths can exceed the 1024-byte charp limit. Keep the
+ * complete list read-only after boot and reject oversized values intact.
  */
-static char *ebpfos_safe_writes __ro_after_init;
-core_param(ebpfos_safe_writes, ebpfos_safe_writes, charp, 0);
+static char ebpfos_safe_writes[COMMAND_LINE_SIZE] __ro_after_init;
+static const struct kparam_string safe_write_list = {
+	.maxlen = sizeof(ebpfos_safe_writes),
+	.string = ebpfos_safe_writes,
+};
+__core_param_cb(ebpfos_safe_writes, &param_ops_string, .str = &safe_write_list, 0);
 
 /* Match the full resident path of embedded callback storage. */
 static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off, int size,
@@ -9464,7 +9471,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 			     env->prog->type == BPF_PROG_TYPE_STRUCT_OPS;
 	u32 i;
 
-	if (!ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
+	if (!*ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
 	    owner >= aux->func_info_cnt || reg->type & (MEM_RDONLY | NON_OWN_REF))
 		return false;
 
@@ -9657,7 +9664,7 @@ static bool resident_cpu_field(const struct ebpfos_borrow *rule,
 	if (!rule->cpu_grant ||
 	    !btf_int_word_field(src->btf, src->btf_id, rule->offset, sizeof(u32)))
 		return false;
-	return !ebpfos_safe_writes ||
+	return !*ebpfos_safe_writes ||
 	       (!parse_option_str(ebpfos_safe_writes, rule->cpu_grant) &&
 		(!rule->cpu_alias || !parse_option_str(ebpfos_safe_writes, rule->cpu_alias)));
 }
@@ -9851,7 +9858,7 @@ static bool resident_slot_store(struct bpf_verifier_env *env, const struct bpf_r
 	    insn->src_reg != value_regno || env->cur_state->curframe ||
 	    env->cur_state->active_locks || env->cur_state->speculative ||
 	    !aux->ebpfos_resident_target || aux->ebpfos_resident_target != aux->attach_btf_id ||
-	    !ebpfos_safe_writes || !requested_field(env, dst->btf_id, off, size))
+	    !*ebpfos_safe_writes || !requested_field(env, dst->btf_id, off, size))
 		return false;
 	src = &cur_regs(env)[value_regno];
 	if (!resident_entry_owner(env, src, dst->resident_arg) || src->ref_obj_id)
@@ -9912,7 +9919,7 @@ static bool resident_move_store(struct bpf_verifier_env *env, int pc)
 	const struct ebpfos_list_move *m;
 	int start, i;
 
-	if (!ebpfos_safe_writes || !aux->ebpfos_component || aux->safety_policy != BPF_POLICY_SAFE ||
+	if (!*ebpfos_safe_writes || !aux->ebpfos_component || aux->safety_policy != BPF_POLICY_SAFE ||
 	    !bpf_native_func_entry(env->prog) || !aux->ebpfos_resident_target ||
 	    aux->ebpfos_resident_target != aux->attach_btf_id || env->cur_state->curframe ||
 	    env->cur_state->speculative || env->cur_state->active_locks ||
@@ -10128,7 +10135,7 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 		if (src->resident_path != RESIDENT_FIELD ||
 		    env->prog->insnsi[env->insn_idx].off != off ||
 		    !btf_int_word_field(src->btf, src->btf_id, a->count_off, sizeof(u32)) ||
-		    (ebpfos_safe_writes && parse_option_str(ebpfos_safe_writes, a->count_grant)) ||
+		    parse_option_str(ebpfos_safe_writes, a->count_grant) ||
 		    !resident_counted_array(env, id, a))
 			return false;
 	}
