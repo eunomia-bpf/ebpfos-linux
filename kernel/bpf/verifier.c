@@ -9422,6 +9422,30 @@ static bool check_native_preempt_pair(struct bpf_verifier_env *env)
 	return false;
 }
 
+/* A policy path names one owner. Neither the requested ID nor a local
+ * prototype may choose between same-name records in sorted vmlinux BTF.
+ */
+static s32 unique_vmlinux_record(const char *name)
+{
+	const struct btf_type *t;
+	s32 id;
+	u32 i;
+
+	if (!*name)
+		return -ENOENT;
+	id = btf_find_by_name_kind(btf_vmlinux, name, BTF_KIND_STRUCT);
+	if (id <= 0)
+		return id;
+	for (i = id + 1; i < btf_nr_types(btf_vmlinux); i++) {
+		t = btf_type_by_id(btf_vmlinux, i);
+		if (strcmp(btf_name_by_offset(btf_vmlinux, t->name_off), name))
+			break;
+		if (__btf_type_is_struct(t))
+			return -ENOTUNIQ;
+	}
+	return id;
+}
+
 /* A request can influence argument checking before the first store.
  * Bind its owner and byte range to the load and resident layout first.
  * Each store still needs its own field and policy checks.
@@ -9450,7 +9474,9 @@ static int check_field_requests(struct bpf_verifier_env *env)
 		if (row->func_info_idx < aux->func_info_cnt && t && __btf_type_is_struct(t) &&
 		    is_power_of_2(row->size) && row->size <= BPF_REG_SIZE &&
 		    row->offset <= t->size && row->size <= t->size - row->offset &&
-		    row->offset <= INT_MAX - row->size)
+		    row->offset <= INT_MAX - row->size &&
+		    (btf != btf_vmlinux ||
+		     unique_vmlinux_record(btf_name_by_offset(btf, t->name_off)) == row->btf_id))
 			kind = btf_struct_access(&env->log, &reg, row->offset, row->size,
 						 BPF_WRITE, &id, &flag, NULL);
 
@@ -14711,8 +14737,7 @@ static s32 resident_member_type(struct bpf_verifier_env *env,
 	if (!record || !__btf_type_is_struct(record) || !record->name_off ||
 	    (size && record->size != size))
 		return 0;
-	id = btf_find_by_name_kind(btf_vmlinux, btf_name_by_offset(btf, record->name_off),
-				   BTF_KIND_STRUCT);
+	id = unique_vmlinux_record(btf_name_by_offset(btf, record->name_off));
 	if (id <= 0 || btf_type_by_id(btf_vmlinux, id)->size != record->size ||
 	    !btf_struct_ids_match(&env->log, btf_vmlinux, reg->btf_id, reg->var_off.value,
 				  btf_vmlinux, id, false))
