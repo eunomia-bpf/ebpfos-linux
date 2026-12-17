@@ -335,8 +335,7 @@ static __always_inline void
 rb_erase_augmented_cached(struct rb_node *node, struct rb_root_cached *root,
 			  const struct rb_augment_callbacks *augment)
 {
-	if (root->rb_leftmost == node)
-		root->rb_leftmost = rb_next(node);
+	__rb_erase_leftmost(node, root);
 	rb_erase_augmented(node, &root->rb_root, augment);
 }
 
