@@ -51,6 +51,15 @@ struct ebpfos_percpu_borrow {
 	struct ebpfos_percpu_borrow *next;
 };
 
+/* An entry may forward its first two arguments to a guarded service. */
+struct ebpfos_guarded_pair {
+	struct btf_id_set8 *calls;
+	u32 entry_id;
+	const void *features, *active, *enabled;
+	u32 mask, cpu_off, task_cpu_off;
+	struct ebpfos_guarded_pair *next;
+};
+
 /* A resident trace wrapper owns its callback data and read-side lock. */
 struct ebpfos_trace_contract {
 	struct btf_id_set8 *calls;
@@ -100,6 +109,7 @@ static inline int ebpfos_preempt_delta(const struct bpf_kop *kop, u64 payload) {
 #endif
 
 #ifdef CONFIG_EBPFOS
+int ebpfos_register_guarded_pair(struct ebpfos_guarded_pair *rule);
 int ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule);
 void ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule);
 void ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule);

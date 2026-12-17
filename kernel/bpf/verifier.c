@@ -6024,31 +6024,67 @@ static const struct ebpfos_trace_contract *resident_trace(u32 id)
 	return NULL;
 }
 
+static struct ebpfos_guarded_pair *guarded_pairs __ro_after_init;
+
+static const struct ebpfos_guarded_pair *resident_pair(u32 id)
+{
+	const struct ebpfos_guarded_pair *rule;
+
+	for (rule = guarded_pairs; rule; rule = rule->next)
+		if (btf_id_set8_contains(rule->calls, id))
+			return rule;
+	return NULL;
+}
+
 #ifdef CONFIG_EBPFOS
-static int resident_trace_filter(const struct bpf_prog *prog, u32 id)
+static int resident_call_filter(const struct bpf_prog *prog, u32 id)
 {
 	const struct ebpfos_trace_contract *rule = resident_trace(id);
+	const struct ebpfos_guarded_pair *pair = resident_pair(id);
 	const struct bpf_prog_aux *aux = prog->aux;
 
-	if (!rule)
+	if (!rule && !pair)
 		return 0;
 	return aux->ebpfos_component && aux->safety_policy == BPF_POLICY_SAFE &&
 	       prog->expected_attach_type == BPF_TRACE_REPLACE && !aux->trusted_kernel &&
 	       !aux->dst_prog && aux->attach_btf == btf_vmlinux &&
-	       aux->attach_btf_id == rule->entry_id ? 0 : -EACCES;
+	       aux->attach_btf_id == (rule ? rule->entry_id : pair->entry_id) ? 0 : -EACCES;
+}
+
+int __init ebpfos_register_guarded_pair(struct ebpfos_guarded_pair *rule)
+{
+	const struct btf_kfunc_id_set set = {
+		.set = rule->calls,
+		.filter = resident_call_filter,
+	};
+	int err;
+
+	if (!rule->calls->cnt)
+		return 0;
+	if (!rule->entry_id || rule->calls->cnt != 1 || !rule->features || !rule->mask ||
+	    !rule->active || !rule->enabled || resident_pair(rule->calls->pairs[0].id) ||
+	    resident_trace(rule->calls->pairs[0].id))
+		return -EINVAL;
+	err = register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &set);
+	if (!err) {
+		rule->next = guarded_pairs;
+		guarded_pairs = rule;
+	}
+	return err;
 }
 
 int __init ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule)
 {
 	const struct btf_kfunc_id_set set = {
 		.set = rule->calls,
-		.filter = resident_trace_filter,
+		.filter = resident_call_filter,
 	};
 	int err;
 
 	if (!rule->calls->cnt)
 		return 0;
-	if (!rule->entry_id || rule->calls->cnt != 1 || resident_trace(rule->calls->pairs[0].id) ||
+	if (!rule->entry_id || rule->calls->cnt != 1 || resident_pair(rule->calls->pairs[0].id) ||
+	    resident_trace(rule->calls->pairs[0].id) ||
 	    (rule->owner_id && (!*rule->owner_id || rule->flag_mask || rule->cpu_member)) ||
 	    (rule->cpu_member && rule->flag_mask))
 		return -EINVAL;
@@ -20149,6 +20185,88 @@ static bool resident_trace_return(struct bpf_verifier_env *env, int target)
 	       resident_original_insns(env, target, end);
 }
 
+/* Require a single fallthrough from the feature, CPU membership and
+ * positive static key tests. The two inputs must still be the original
+ * entry arguments. No component-supplied address or bound is authoritative.
+ */
+static bool resident_pair_guard(struct bpf_verifier_env *env,
+				const struct ebpfos_guarded_pair *rule)
+{
+	struct bpf_insn *p = env->prog->insnsi;
+	const struct bpf_reg_state *regs = cur_regs(env);
+	const struct ebpfos_borrow *owner, *peer;
+	int pc = env->insn_idx, i, base;
+	u8 a, b;
+
+	if (pc < 19 || !bpf_native_func_entry(env->prog) || env->cur_state->speculative ||
+	    env->cur_state->curframe || nr_cpu_ids > 64 ||
+	    !resident_entry_owner(env, &regs[1], 0) || !resident_entry_owner(env, &regs[2], 1))
+		return false;
+	owner = resident_rule(env, &regs[1], rule->cpu_off);
+	peer = resident_rule(env, &regs[2], rule->task_cpu_off);
+	if (!owner || !peer || !peer->live_arg || !resident_cpu_field(owner, &regs[1]) ||
+	    !resident_cpu_field(peer, &regs[2]))
+		return false;
+
+	a = p[pc - 2].src_reg;
+	b = p[pc - 1].src_reg;
+	if (a < BPF_REG_6 || a > BPF_REG_9 || b < BPF_REG_6 || b > BPF_REG_9 || a == b)
+		return false;
+	base = pc - 19;
+	if (!resident_original_insns(env, base, pc) ||
+	    !resident_var_at(env, base, rule->features) || p[base].dst_reg != BPF_REG_1 ||
+	    !resident_var_at(env, base + 7, rule->active) || p[base + 7].dst_reg != BPF_REG_2 ||
+	    !resident_var_at(env, base + 13, rule->enabled) || p[base + 13].dst_reg != BPF_REG_1)
+		return false;
+	for (i = base + 1; i <= pc; i++)
+		if (bpf_is_jmp_point(env, i))
+			return false;
+	{
+		const struct bpf_insn feature[] = {
+			BPF_LDX_MEM(BPF_W, 1, 1, 0),
+			BPF_ALU32_IMM(BPF_AND, 1, rule->mask),
+			BPF_JMP32_IMM(BPF_JEQ, 1, 0, 15),
+			BPF_LDX_MEM(BPF_W, 1, a, rule->cpu_off),
+			BPF_ALU32_IMM(BPF_AND, 1, 63),
+		};
+		const struct bpf_insn active[] = {
+			BPF_LDX_MEM(BPF_DW, 2, 2, 0),
+			BPF_ALU64_REG(BPF_RSH, 2, 1),
+			BPF_ALU64_IMM(BPF_AND, 2, 1),
+			BPF_JMP_IMM(BPF_JEQ, 2, 0, 7),
+		};
+		const struct bpf_insn enabled[] = {
+			BPF_LDX_MEM(BPF_W, 1, 1, 0),
+			BPF_JMP32_IMM(BPF_JSLT, 1, 1, 3),
+			BPF_MOV64_REG(1, a),
+			BPF_MOV64_REG(2, b),
+		};
+
+		if (memcmp(p + base + 2, feature, sizeof(feature)) ||
+		    memcmp(p + base + 9, active, sizeof(active)) ||
+		    memcmp(p + base + 15, enabled, sizeof(enabled)))
+			return false;
+	}
+
+	/* A second call or a back edge across the call could repeat the effect. */
+	if (env->guarded_pair_pc)
+		return env->guarded_pair_pc == pc;
+	for (i = pc + 1; i < env->subprog_info[1].start; i++) {
+		u8 code = p[i].code;
+
+		if (BPF_CLASS(code) != BPF_JMP && BPF_CLASS(code) != BPF_JMP32)
+			continue;
+		if (BPF_OP(code) == BPF_CALL || BPF_OP(code) == BPF_EXIT)
+			continue;
+		if ((BPF_OP(code) == BPF_JA && BPF_SRC(code) == BPF_X) ||
+		    i + 1 + bpf_jmp_offset(&p[i]) <= pc)
+			return false;
+	}
+	env->guarded_pair_pc = pc;
+	env->prog->aux->ebpfos_resident_target = rule->entry_id;
+	return true;
+}
+
 /* Match the positive key test on the registered event. */
 static int check_resident_trace(struct bpf_verifier_env *env,
 				const struct ebpfos_trace_contract *rule)
@@ -20286,7 +20404,12 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 #endif
 	if (meta.btf == btf_vmlinux && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
 		const struct ebpfos_trace_contract *rule = resident_trace(meta.func_id);
+		const struct ebpfos_guarded_pair *pair = resident_pair(meta.func_id);
 
+		if (pair && (meta.native_call || insn->off || !resident_pair_guard(env, pair))) {
+			verbose(env, "safe policy: unproven guarded entry pair\n");
+			return -EACCES;
+		}
 		if (rule) {
 			if (meta.native_call || insn->off)
 				return -EACCES;

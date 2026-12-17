@@ -8883,6 +8883,34 @@ BTF_ID_FLAGS(func, __do_trace_pelt_cfs_policy_tp)
 BTF_KFUNCS_END(cfs_trace)
 #endif
 
+#if defined(CONFIG_SCHED_HRTICK) && defined(CONFIG_HIGH_RES_TIMERS) && \
+    defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_JUMP_LABEL)
+BTF_KFUNCS_START_OPTIONAL(fair_tick_call)
+BTF_ID_FLAGS(func, hrtick_start_fair)
+BTF_KFUNCS_END(fair_tick_call)
+
+/* The class callback holds the runqueue lock. Keep the delay calculation,
+ * remote notification and timer ownership inside the scheduler.
+ */
+static int __init sched_register_tick(u32 entry)
+{
+	static struct ebpfos_guarded_pair tick __ro_after_init = {
+		.calls = &fair_tick_call,
+		.features = &sysctl_sched_features,
+		.mask = BIT(__SCHED_FEAT_HRTICK),
+		.active = &__cpu_active_mask,
+		.enabled = &hrtimer_highres_enabled_key,
+		.cpu_off = offsetof(struct rq, cpu),
+		.task_cpu_off = offsetof(struct task_struct, thread_info.cpu),
+	};
+
+	tick.entry_id = entry;
+	return ebpfos_register_guarded_pair(&tick);
+}
+#else
+static int __init sched_register_tick(u32 entry) { return 0; }
+#endif
+
 static struct ebpfos_trace_contract resched_event __ro_after_init = {
 	.calls = &resched_trace,
 	.event = &__tracepoint_sched_set_need_resched_tp,
@@ -8931,7 +8959,7 @@ static int __init sched_register_trace_contract(void)
 		err = ebpfos_register_trace_contract(&queue);
 	}
 #endif
-	return err;
+	return err ?: sched_register_tick(fair_trace_entry[0]);
 }
 late_initcall(sched_register_trace_contract);
 #endif
