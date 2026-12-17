@@ -139,7 +139,7 @@ out:
 }
 
 enum record_case {
-	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH,
+	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
@@ -161,7 +161,7 @@ static void subtest_selected_record(enum record_case which)
 		return;
 	err = btf__find_by_name_kind(btf, "ebpfos_record_lock", BTF_KIND_STRUCT);
 	if (err > 0 && bad_request)
-		err = btf__find_by_name_kind(btf, "rq", BTF_KIND_STRUCT);
+		err = btf__find_by_name_kind(btf, "list_head", BTF_KIND_STRUCT);
 	if (err > 0 && (which == RECORD_OBSERVE || which == RECORD_INTERIOR))
 		err = btf__find_by_name_kind(btf, "__do_trace_pelt_cfs_policy_tp", BTF_KIND_FUNC);
 	if (err > 0 && which == RECORD_UNGUARDED)
@@ -215,7 +215,7 @@ static void subtest_selected_record(enum record_case which)
 	if (bad_request) {
 		/* A read-only entry still has to supply well-formed requests. */
 		rows[0].btf_id = err;
-		rows[0].size = sizeof(__u32);
+		rows[0].size = sizeof(void *);
 		rows[1] = rows[0];
 		if (which == RECORD_BAD_OWNER)
 			rows[1].func_info_idx = ~0U;
@@ -225,6 +225,8 @@ static void subtest_selected_record(enum record_case which)
 			rows[1].offset = ~0U - 1;
 		if (which == RECORD_BAD_WIDTH)
 			rows[1].size = 3;
+		if (which == RECORD_SPLIT_PTR)
+			rows[1].offset = sizeof(void *) / 2;
 		if (!ASSERT_OK(bpf_program__set_ebpfos_field_accesses(prog, rows, 2), "requests"))
 			goto out;
 	}
@@ -303,6 +305,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_BAD_SPAN);
 	if (test__start_subtest("bad_field_width"))
 		subtest_selected_record(RECORD_BAD_WIDTH);
+	if (test__start_subtest("split_pointer_request"))
+		subtest_selected_record(RECORD_SPLIT_PTR);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
 	if (test__start_subtest("shifted_record"))
