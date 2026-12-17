@@ -14774,6 +14774,12 @@ static bool resident_call_member(struct bpf_verifier_env *env, struct bpf_subpro
 	return true;
 }
 
+static bool native_callback_arg(const struct bpf_subprog_arg_info *arg)
+{
+	return base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID && arg->btf &&
+	       btf_type_is_func_proto(btf_type_by_id(arg->btf, arg->btf_id));
+}
+
 /* Independent entry verification grants the declared span and permissions.
  * Prove those facts from the caller before using the global summary.
  */
@@ -14799,6 +14805,17 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	if (!type_may_be_null(arg->arg_type) &&
 	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
 		return -EACCES;
+	/* A callback prototype cannot turn data into a function pointer.
+	 * Keep the actual target and its null state for the callee body.
+	 */
+	if (native_callback_arg(arg)) {
+		if (bpf_register_is_null(reg))
+			return mark_chain_precision(env, regno);
+		if (base_type(reg->type) != PTR_TO_BTF_FUNC ||
+		    reg->type & (PTR_UNTRUSTED | MEM_USER | MEM_PERCPU) ||
+		    !tnum_equals_const(reg->var_off, 0))
+			return -EACCES;
+	}
 	/* Global BTF matching compares the underlying types after removing
 	 * address spaces. Prove the qualifiers before using that summary.
 	 * A literal NULL has no address space.
@@ -15108,9 +15125,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				continue;
 			}
 
-			if (arg->btf && btf_type_is_func_proto(btf_type_by_id(arg->btf, arg->btf_id))) {
+			if (native_callback_arg(arg))
 				continue;
-			}
 
 			/* The nullable register-type set includes SCALAR_VALUE for
 			 * literal NULL. A global call must not accept any other scalar
@@ -15303,21 +15319,22 @@ static int set_native_callee_state(struct bpf_verifier_env *env, struct bpf_func
 	for (u32 i = 0; i < sub->arg_cnt; i++) {
 		const struct bpf_native_arg *arg = &sub->native_abi.args[i + sub->native_abi.result_buffer];
 		struct bpf_native_arg word = *arg;
+		bool callback = native_callback_arg(&sub->args[i]);
 
-		if (arg->reg >= 0 || (!(counts & BIT_ULL(i)) &&
+		if (arg->reg >= 0 || (!callback && !(counts & BIT_ULL(i)) &&
 				      !native_pointer_record(env->prog->aux->btf, arg)))
 			continue;
 		if (end > BPF_TRACKED_STACK || !IS_ALIGNED(end, BPF_REG_SIZE) ||
 		    (u64)arg->stack_offset + arg->size > sub->native_arg_in)
 			return -EACCES;
-		if (counts & BIT_ULL(i)) {
+		if (callback || (counts & BIT_ULL(i))) {
 			struct native_arg_scope tmp __free(native_arg) = {};
 			struct bpf_stack_state *slot;
 
-			/* A zero count can make an indirect call unreachable.
-			 * Prove every incoming byte, excluding narrow padding.
+			/* Preserve a literal NULL callback or zero count only
+			 * after checking every byte, excluding narrow padding.
 			 */
-			if (arg->size != 4 && arg->size != BPF_REG_SIZE)
+			if (arg->size != BPF_REG_SIZE && (callback || arg->size != 4))
 				return -EACCES;
 			err = native_stack_arg_at(env, arg, &tmp, 13, arg->size);
 			if (err)
@@ -15398,7 +15415,7 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	struct bpf_verifier_state *state = env->cur_state;
 	struct bpf_func_state *caller;
 	int err, subprog, target_insn;
-	bool caller_stack = false, record_pointer = false, counted_callback = false;
+	bool caller_stack = false, record_pointer = false, callback_arg = false;
 	struct resident_call_member member = {};
 
 	target_insn = *insn_idx + insn->imm + 1;
@@ -15428,12 +15445,12 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 				&sub->native_abi.args[i + sub->native_abi.result_buffer] : NULL;
 			u32 words = arg ? arg->words : 1;
 
-			/* Only the caller supplies the relation between a callback
-			 * and its counts, including arguments passed on the stack.
+			/* A count hint is optional. Always verify the actual
+			 * callback argument in the caller's context under safe.
 			 */
-			if (sub->args[i].callback_count_mask &&
-			    env->prog->aux->safety_policy == BPF_POLICY_SAFE)
-				counted_callback = true;
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    native_callback_arg(&sub->args[i]))
+				callback_arg = true;
 			/* An aggregate layout says where a pointer travels, but
 			 * only the caller supplies its permissions and null state.
 			 */
@@ -15520,14 +15537,14 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			}
 		}
 
-		if (err || caller_stack || record_pointer || counted_callback || member.btf_id) {
+		if (err || caller_stack || record_pointer || callback_arg || member.btf_id) {
 			/* Do not use an independent summary for this call. Keep
 			 * the actual caller capabilities and verify every instruction
 			 * through the ordinary caller-context path below instead.
 			 */
 			verbose(env, "Checking func#%d ('%s') in caller context: %s\n",
 				subprog, sub_name, record_pointer ? "pointer in by-value argument" :
-				counted_callback ? "counted callback" :
+				callback_arg ? "callback argument" :
 				member.btf_id ? "resident member" :
 				caller_stack ? "stack argument" :
 				"no matching argument summary");
@@ -15633,7 +15650,7 @@ check_callee:
 	 * from that frame.
 	 */
 	err = setup_func_entry(env, subprog, *insn_idx,
-			       (record_pointer || counted_callback) ? set_native_callee_state :
+			       (record_pointer || callback_arg) ? set_native_callee_state :
 			       set_callee_state, state);
 	if (err)
 		return err;
