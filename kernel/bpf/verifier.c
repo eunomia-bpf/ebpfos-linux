@@ -11449,12 +11449,39 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type type,
 			     bool allow_trust_mismatch);
 
-/* Record the source before a load can overwrite it. Only the selected
- * template and its verified embedded records have a permanent CPU extent.
- * A pointer read from that storage does not inherit this property.
+/* Require the resolved address immediately before the read. A branch
+ * into the load, another register or an indirect read loses the proof.
  */
-static bool resident_cpu_load(const struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
-			      const struct bpf_insn *insn)
+static bool resident_data_load(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+			       const struct bpf_insn *insn)
+{
+	int pc = env->insn_idx;
+	const struct btf_type *type;
+	u64 addr;
+
+	if (insn != env->prog->insnsi + pc ||
+	    pc < env->subprog_info[cur_func(env)->subprogno].start + 2 ||
+	    bpf_is_jmp_point(env, pc) || reg->var_off.value || insn->off < 0 ||
+	    insn[-2].dst_reg != insn->src_reg ||
+	    insn[-2].code != (BPF_LD | BPF_IMM | BPF_DW) ||
+	    insn[-2].src_reg != BPF_PSEUDO_BTF_ID ||
+	    !env->insn_aux_data[pc - 2].btf_var.resident_var ||
+	    env->insn_aux_data[pc - 2].btf_var.reg_type != reg->type ||
+	    env->insn_aux_data[pc - 2].btf_var.btf_id != reg->btf_id)
+		return false;
+
+	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
+	addr = ((u64)(u32)insn[-1].imm << 32) | (u32)insn[-2].imm;
+	return type && btf_type_is_struct(type) && addr >= (unsigned long)_sdata &&
+	       addr < (unsigned long)_edata && type->size <= (unsigned long)_edata - addr &&
+	       insn->off + BPF_LDST_BYTES(insn) <= type->size;
+}
+
+/* Record the source before a load can overwrite it. A pointer read
+ * from resident storage does not inherit the address proof.
+ */
+static bool resident_probe_load(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+				const struct bpf_insn *insn)
 {
 	unsigned long span = (unsigned long)__per_cpu_end - (unsigned long)__per_cpu_start;
 	s64 off;
@@ -11470,7 +11497,7 @@ static bool resident_cpu_load(const struct bpf_verifier_env *env, const struct b
 		off += reg->resident_record_off;
 	else if (reg->resident_path != RESIDENT_OWNER_CPU &&
 		 reg->resident_path != RESIDENT_INSTANCE && reg->resident_path != RESIDENT_PINNED)
-		return false;
+		return resident_data_load(env, reg, insn);
 
 	return off >= 0 && off + BPF_LDST_BYTES(insn) <= span;
 }
@@ -11496,10 +11523,10 @@ static int check_load_mem(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		return err;
 
 	src_reg_type = regs[insn->src_reg].type;
-	if (resident_cpu_load(env, &regs[insn->src_reg], insn))
-		aux->percpu_load = true;
+	if (resident_probe_load(env, &regs[insn->src_reg], insn))
+		aux->resident_load = true;
 	else
-		aux->non_percpu_load = true;
+		aux->nonresident_load = true;
 
 	/* Check if (src_reg + off) is readable. The state of dst_reg will be
 	 * updated by this call.

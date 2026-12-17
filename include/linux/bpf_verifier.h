@@ -744,9 +744,9 @@ struct bpf_insn_aux_data {
 	 * needs the JIT's fault-handled mode. Set while checking the load.
 	 */
 	u32 probe_load:1;
-	/* One nonresident visit rules out a static per-CPU address proof. */
-	u32 percpu_load:1;
-	u32 non_percpu_load:1;
+	/* One nonresident visit rules out a static address proof. */
+	u32 resident_load:1;
+	u32 nonresident_load:1;
 	/* Native-entry bookkeeping only: all visits must supply explicit RCU.
 	 * These bits never change a verifier state or a verification decision.
 	 */
