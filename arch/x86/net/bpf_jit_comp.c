@@ -2108,6 +2108,28 @@ static int emit_spectre_bhb_barrier(u8 **pprog, u8 *ip,
 	return 0;
 }
 
+/* Check the entire static section against the probe interval for every
+ * possible CPU, including offline CPUs. The offsets are fixed at boot.
+ */
+static bool percpu_probe_range(void)
+{
+#ifdef CONFIG_SMP
+	unsigned long start = (unsigned long)__per_cpu_start;
+	unsigned long span = (unsigned long)__per_cpu_end - start;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long base = start + per_cpu_offset(cpu);
+
+		if (base <= TASK_SIZE_MAX + PAGE_SIZE || base > VSYSCALL_ADDR - span)
+			return false;
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
 static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *addrs, u8 *image,
 		    u8 *rw_image, int oldproglen, struct jit_context *ctx, bool jmp_padding,
 		    u8 *temp, u32 temp_size)
@@ -2124,6 +2146,8 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 	const struct bpf_prog_aux *main = bpf_prog->aux->main_prog_aux ?: bpf_prog->aux;
 	bool split_probes = !ctx->aot && !bpf_prog->aux->native_image &&
 			    bpf_prog->aux->native_frame && bpf_native_func_entry(main->prog);
+	bool fixed_cpu_range = split_probes && env && !main->trusted_kernel && !bpf_prog->blinded &&
+			       main->safety_policy == BPF_POLICY_SAFE && percpu_probe_range();
 	int probe_tail = 0;
 	int ilen, proglen = 0;
 	u8 *ip, *prog = temp;
@@ -2822,6 +2846,15 @@ populate_extable:
 				u64 limit = TASK_SIZE_MAX + PAGE_SIZE - VSYSCALL_ADDR;
 				u8 *end_of_jmp;
 
+				if (fixed_cpu_range) {
+					const struct bpf_insn_aux_data *aux;
+
+					aux = &env->insn_aux_data[bpf_prog->aux->subprog_start + i - 1];
+					if (aux->percpu_load && !aux->non_percpu_load && !aux->probe_load &&
+					    aux->ptr_type == PTR_TO_BTF_ID)
+						goto emit_load;
+				}
+
 				if (split_probes) {
 					/* Bias the effective address in a single LEA. */
 					BUILD_BUG_ON((long)VSYSCALL_ADDR >= 0 ||
@@ -2884,6 +2917,8 @@ populate_extable:
 					EMIT2(0xEB, 0);
 					end_of_jmp[-1] = prog - end_of_jmp;
 				}
+emit_load:
+				/* Keep the exception entry even for a proven range. */
 				start_of_ldx = prog;
 			}
 			if (BPF_MODE(insn->code) == BPF_PROBE_MEMSX ||
