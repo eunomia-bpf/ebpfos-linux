@@ -9430,6 +9430,37 @@ static bool check_native_preempt_pair(struct bpf_verifier_env *env)
 	return false;
 }
 
+/* A request can influence argument checking before the first store.
+ * Bind its owner and byte range to the load and resident layout first.
+ * Each store still needs its own field and policy checks.
+ */
+static int check_field_requests(struct bpf_verifier_env *env)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct btf *btf = aux->attach_btf ?: btf_vmlinux;
+	u32 i;
+
+	if (aux->safety_policy != BPF_POLICY_SAFE || !aux->ebpfos_field_access_cnt)
+		return 0;
+	if (!btf || !btf_is_kernel(btf))
+		return -EINVAL;
+
+	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
+		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
+		const struct btf_type *t = btf_type_by_id(btf, row->btf_id);
+
+		if (row->func_info_idx >= aux->func_info_cnt || !t || !__btf_type_is_struct(t) ||
+		    !is_power_of_2(row->size) || row->size > BPF_REG_SIZE ||
+		    row->offset > t->size || row->size > t->size - row->offset) {
+			verbose(env,
+				"safe policy: invalid field request #%u func#%u type_id=%u off=%u size=%u\n",
+				i, row->func_info_idx, row->btf_id, row->offset, row->size);
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 static bool requested_field(struct bpf_verifier_env *env, u32 id, u64 off, int size)
 {
 	const struct bpf_prog_aux *aux = env->prog->aux;
@@ -29440,6 +29471,7 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr, __u3
 	env->test_reg_invariants = attr->prog_flags & BPF_F_TEST_REG_INVARIANTS;
 
 	ret = bpf_check_btf_info_early(env, attr, uattr);
+	ret = ret ?: check_field_requests(env);
 	if (ret < 0)
 		goto skip_full_check;
 
