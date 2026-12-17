@@ -143,7 +143,8 @@ enum record_case {
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX, RECORD_RESULT_TYPE,
-	RECORD_SCALAR_RESULT, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
+	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_SHIFTED,
+	RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
 	RECORD_ROOT, RECORD_ADJACENT, RECORD_OTHER, RECORD_UNCHECKED,
@@ -233,6 +234,26 @@ static void subtest_selected_record(enum record_case which)
 		    !ASSERT_GT(btf__add_decl_tag(btf, tags[which], err, index), 0, "extra tag"))
 			goto out;
 	}
+	if (which == RECORD_UNION_RESULT) {
+		struct btf_type *proto;
+		int func, ptr, result, id;
+
+		btf = bpf_object__btf(skel->obj);
+		func = btf__find_by_name_kind(btf, "read_queue", BTF_KIND_FUNC);
+		ptr = btf__add_ptr(btf, 0);
+		result = btf__add_union(btf, "mixed_result", 8);
+		if (!ASSERT_GT(func, 0, "callee") || !ASSERT_GT(ptr, 0, "pointer") ||
+		    !ASSERT_GT(result, 0, "union") ||
+		    !ASSERT_OK(btf__add_field(btf, "p", ptr, 0, 0), "pointer field"))
+			goto out;
+		id = btf__type_by_id(btf, func)->type;
+		err = btf__add_field(btf, "value", btf__type_by_id(btf, id)->type, 0, 0);
+		if (!ASSERT_OK(err, "integer field") ||
+		    !ASSERT_GT(btf__add_decl_tag(btf, "ret:record-ro:0:4", func, -1), 0, "tag"))
+			goto out;
+		proto = (struct btf_type *)btf__type_by_id(btf, id);
+		proto->type = result;
+	}
 	if (which == RECORD_FIXED_CPU) {
 		bpf_program__set_autoload(prog, false);
 		prog = skel->progs.update_rq_clock;
@@ -290,8 +311,8 @@ static void subtest_selected_record(enum record_case which)
 		ASSERT_HAS_SUBSTR(log, which == RECORD_RESULT_TYPE ?
 				  "invalid argument result prototype" :
 				  "invalid argument result declaration", "argument result");
-	} else if (which == RECORD_SCALAR_RESULT) {
-		ASSERT_EQ(err, -EACCES, "integer result");
+	} else if (which == RECORD_SCALAR_RESULT || which == RECORD_UNION_RESULT) {
+		ASSERT_EQ(err, -EACCES, "invalid record layout");
 		ASSERT_HAS_SUBSTR(log, "invalid read-only record result contract", "record result");
 	} else if (which == RECORD_SHIFTED) {
 		ASSERT_EQ(err, -EACCES, "interior pointer");
@@ -426,6 +447,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_RESULT_TYPE);
 	if (test__start_subtest("record_pointer_on_integer"))
 		subtest_selected_record(RECORD_SCALAR_RESULT);
+	if (test__start_subtest("record_pointer_on_union"))
+		subtest_selected_record(RECORD_UNION_RESULT);
 	if (test__start_subtest("shifted_record"))
 		subtest_selected_record(RECORD_SHIFTED);
 	if (test__start_subtest("unrequested_update"))

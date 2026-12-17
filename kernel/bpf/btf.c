@@ -8514,6 +8514,57 @@ int btf_native_record_ro_size(struct btf *btf, const struct btf_type *fn,
  return 0;
 }
 
+/* Native classification only needs to know whether a pointer touches
+ * the word. A safe read-only result needs one unambiguous pointer slot.
+ */
+static bool btf_result_pointer_slot(const struct btf *btf, const struct btf_type *t, u32 off)
+{
+	while (!btf_type_is_ptr(t)) {
+		const struct btf_type *next = NULL;
+		const struct btf_member *m;
+		u32 i, size, start = 0;
+
+		if (btf_type_is_array(t)) {
+			const struct btf_array *a = btf_array(t);
+
+			t = btf_type_skip_modifiers(btf, a->type, NULL);
+			if (IS_ERR(btf_resolve_size(btf, t, &size)) || !size ||
+			    off / size >= a->nelems)
+				return false;
+			off %= size;
+			continue;
+		}
+		if (!__btf_type_is_struct(t) || (u64)off + BPF_REG_SIZE > t->size)
+			return false;
+
+		for_each_member(i, t, m) {
+			const struct btf_type *field;
+			u32 bit = __btf_member_bit_offset(t, m);
+			u64 width = __btf_member_bitfield_size(t, m);
+
+			if (bit / 8 >= off + BPF_REG_SIZE)
+				break;
+			field = btf_type_skip_modifiers(btf, m->type, NULL);
+			if (!width) {
+				if (IS_ERR(btf_resolve_size(btf, field, &size)))
+					return false;
+				width = (u64)size * 8;
+			}
+			if (!width || bit + width <= (u64)off * 8)
+				continue;
+			if (next || bit % 8 || bit / 8 > off || __btf_member_bitfield_size(t, m))
+				return false;
+			next = field;
+			start = bit / 8;
+		}
+		if (!next)
+			return false;
+		off -= start;
+		t = next;
+	}
+	return !off;
+}
+
 /* Ordinary unread pointer inputs need no memory contract. Liveness is an
  * over-approximation of every register read, including calls. Keep explicit
  * argument roles and managed/context inputs on their existing paths. A skipped
@@ -8816,7 +8867,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 					return err;
 				if (bytes) {
 					if (safe && (bytes >= BPF_MAX_VAR_SIZ ||
-						     word >= record->size / BPF_REG_SIZE))
+						     !btf_result_pointer_slot(btf, record,
+									      word * BPF_REG_SIZE)))
 						goto bad_record_result;
 					ro_words++;
 				}
