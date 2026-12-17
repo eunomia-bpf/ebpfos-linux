@@ -140,7 +140,7 @@ out:
 
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
-	RECORD_BITFIELD, RECORD_CALLBACK,
+	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
@@ -173,6 +173,17 @@ static void subtest_selected_record(enum record_case which)
 		err = btf__find_by_name_kind(btf, "__dequeue_entity", BTF_KIND_FUNC);
 	if (err > 0 && which == RECORD_FIXED_CPU)
 		err = btf__find_by_name_kind(btf, "sched_clock_cpu", BTF_KIND_FUNC);
+	if (err > 0 && which == RECORD_CONST_SLOT) {
+		int id = btf__find_by_name_kind(btf, "cpu_attr", BTF_KIND_STRUCT);
+		const struct btf_type *t = id > 0 ? btf__type_by_id(btf, id) : NULL;
+
+		if (!t || btf_vlen(t) != 2)
+			err = -ENOENT;
+		else {
+			rows[1].btf_id = id;
+			rows[1].offset = btf_member_bit_offset(t, 1) / 8; /* map */
+		}
+	}
 	btf__free(btf);
 	if (err == -ENOENT) {
 		test__skip();
@@ -221,7 +232,10 @@ static void subtest_selected_record(enum record_case which)
 		/* A read-only entry still has to supply well-formed requests. */
 		rows[0].btf_id = err;
 		rows[0].size = which == RECORD_BITFIELD ? 1 : sizeof(void *);
-		rows[1] = rows[0];
+		if (which == RECORD_CONST_SLOT)
+			rows[1].size = sizeof(void *);
+		else
+			rows[1] = rows[0];
 		if (which == RECORD_BAD_OWNER)
 			rows[1].func_info_idx = ~0U;
 		if (which == RECORD_BAD_TYPE)
@@ -320,6 +334,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_BITFIELD);
 	if (test__start_subtest("callback_field_request"))
 		subtest_selected_record(RECORD_CALLBACK);
+	if (test__start_subtest("const_pointer_request"))
+		subtest_selected_record(RECORD_CONST_SLOT);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
 	if (test__start_subtest("shifted_record"))

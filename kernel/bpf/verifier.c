@@ -9460,7 +9460,8 @@ static int check_field_requests(struct bpf_verifier_env *env)
 		if (kind == SCALAR_VALUE) {
 			if (btf_writable_scalar_region(btf, row->btf_id, row->offset, row->size))
 				continue;
-		} else if (kind == PTR_TO_BTF_ID && !flag) {
+		} else if (kind == PTR_TO_BTF_ID && !flag &&
+			   btf_writable_pointer_slot(btf, row->btf_id, row->offset)) {
 			continue;
 		}
 
