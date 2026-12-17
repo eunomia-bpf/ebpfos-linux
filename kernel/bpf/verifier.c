@@ -20710,10 +20710,17 @@ static int check_resident_trace(struct bpf_verifier_env *env,
 		const struct bpf_reg_state *arg = &regs[BPF_REG_1];
 		unsigned long off = (unsigned long)rule->cpu_member - (unsigned long)__per_cpu_start;
 
+		/* A private call can narrow the CPU template to its locked
+		 * record. Only the record base denotes the same trace argument.
+		 */
+		bool record = arg->resident_path == RESIDENT_OWNER_RECORD &&
+			      arg->resident_record_off == off && !arg->var_off.value &&
+			      !arg->ref_obj_id && !env->cur_state->active_locks;
+
 		if (arg->type != PTR_TO_BTF_ID || arg->btf != btf_vmlinux ||
-		    arg->resident_path != RESIDENT_OWNER_CPU || arg->resident_arg != rule->owner_arg ||
-		    !tnum_is_const(arg->var_off) || arg->var_off.value != off ||
-		    !resident_private_chain(env)) {
+		    arg->resident_arg != rule->owner_arg || !tnum_is_const(arg->var_off) ||
+		    (!record && (arg->resident_path != RESIDENT_OWNER_CPU ||
+				 arg->var_off.value != off)) || !resident_private_chain(env)) {
 			verbose(env, "safe policy: unproven per-CPU trace member\n");
 			return -EACCES;
 		}
