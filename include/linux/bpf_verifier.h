@@ -1088,6 +1088,7 @@ struct bpf_verifier_env {
 	struct bpf_iarray *gotox_tmp_buf;
 	struct bpf_kop_region *kop_regions;
 	u32 kop_call_cnt;
+	u32 guarded_pair_pc; /* unique direct call in the entry */
 	u32 kop_region_cnt;
 	u32 kop_region_cap;
 };
