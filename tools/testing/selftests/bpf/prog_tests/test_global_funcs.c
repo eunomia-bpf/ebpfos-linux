@@ -140,6 +140,7 @@ out:
 
 enum record_case {
 	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
+	RECORD_QUEUE, RECORD_PARTIAL, RECORD_OBSERVE, RECORD_INTERIOR,
 	RECORD_ROOT, RECORD_ADJACENT, RECORD_OTHER, RECORD_UNCHECKED,
 };
 
@@ -158,6 +159,8 @@ static void subtest_selected_record(enum record_case which)
 	if (!ASSERT_OK_PTR(btf, "vmlinux"))
 		return;
 	err = btf__find_by_name_kind(btf, "ebpfos_record_lock", BTF_KIND_STRUCT);
+	if (err > 0 && (which == RECORD_OBSERVE || which == RECORD_INTERIOR))
+		err = btf__find_by_name_kind(btf, "__do_trace_pelt_cfs_policy_tp", BTF_KIND_FUNC);
 	btf__free(btf);
 	if (err == -ENOENT) {
 		test__skip();
@@ -173,6 +176,10 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->update = which == RECORD_UPDATE;
 	skel->rodata->account = which == RECORD_ACCOUNT;
 	skel->rodata->install = which == RECORD_INSTALL;
+	skel->rodata->queue = which == RECORD_QUEUE;
+	skel->rodata->partial = which == RECORD_PARTIAL;
+	skel->rodata->observe = which == RECORD_OBSERVE || which == RECORD_INTERIOR;
+	skel->rodata->interior = which == RECORD_INTERIOR;
 	skel->rodata->root = which >= RECORD_ROOT;
 	skel->rodata->adjacent = which == RECORD_ADJACENT;
 	skel->rodata->other = which == RECORD_OTHER;
@@ -190,6 +197,16 @@ static void subtest_selected_record(enum record_case which)
 		   which == RECORD_INSTALL) {
 		ASSERT_EQ(err, -EACCES, "unrequested update");
 		ASSERT_HAS_SUBSTR(log, "write to non-allowlisted shared field", "field");
+	} else if (which == RECORD_QUEUE) {
+		ASSERT_OK(err, "live runqueue");
+	} else if (which == RECORD_PARTIAL) {
+		ASSERT_EQ(err, -EACCES, "partial unlink");
+		ASSERT_HAS_SUBSTR(log, "ptr_or_null", "nullable neighbor");
+	} else if (which == RECORD_OBSERVE) {
+		ASSERT_OK(err, "selected trace record");
+	} else if (which == RECORD_INTERIOR) {
+		ASSERT_EQ(err, -EACCES, "interior trace argument");
+		ASSERT_HAS_SUBSTR(log, "unproven per-CPU trace member", "record base");
 	} else if (which == RECORD_ROOT) {
 		ASSERT_OK(err, "root scalar");
 	} else if (which == RECORD_UNCHECKED) {
@@ -238,6 +255,14 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_ACCOUNT);
 	if (test__start_subtest("unrequested_member_store"))
 		subtest_selected_record(RECORD_INSTALL);
+	if (test__start_subtest("selected_queue"))
+		subtest_selected_record(RECORD_QUEUE);
+	if (test__start_subtest("partial_unlink"))
+		subtest_selected_record(RECORD_PARTIAL);
+	if (test__start_subtest("selected_trace_record"))
+		subtest_selected_record(RECORD_OBSERVE);
+	if (test__start_subtest("interior_trace_argument"))
+		subtest_selected_record(RECORD_INTERIOR);
 	if (test__start_subtest("timeline_root"))
 		subtest_selected_record(RECORD_ROOT);
 	if (test__start_subtest("adjacent_word"))
