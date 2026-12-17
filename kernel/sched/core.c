@@ -8865,6 +8865,9 @@ void __init sched_init_smp(void)
 }
 
 #ifdef CONFIG_EBPFOS
+EBPFOS_BORROW_TYPE(rq)
+EBPFOS_BORROW_TYPE(task_struct)
+
 #if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
 BTF_ID_LIST_SINGLE(fair_trace_entry, func, set_next_task_fair)
 BTF_KFUNCS_START_OPTIONAL(idle_wake_trace)
@@ -8873,7 +8876,6 @@ BTF_KFUNCS_END(idle_wake_trace)
 BTF_KFUNCS_START_OPTIONAL(resched_trace)
 BTF_ID_FLAGS(func, __do_trace_sched_set_need_resched_tp, KF_RCU)
 BTF_KFUNCS_END(resched_trace)
-BTF_ID_LIST_SINGLE(entity_owner, struct, task_struct)
 BTF_KFUNCS_START_OPTIONAL(entity_trace)
 BTF_ID_FLAGS(func, __do_trace_pelt_se_tp)
 BTF_KFUNCS_END(entity_trace)
@@ -8943,7 +8945,7 @@ static int __init sched_register_trace_contract(void)
 	static struct ebpfos_trace_contract entity __ro_after_init = {
 		.calls = &entity_trace,
 		.event = &__tracepoint_pelt_se_tp,
-		.owner_id = entity_owner,
+		.owner_id = ebpfos_task_struct,
 		.owner_arg = 1,
 		.member_off = offsetof(struct task_struct, se),
 	};
@@ -9124,13 +9126,13 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 #if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
 	{ EBPFOS_FIELD(rq, cfs_tasks), .live_arg = sched_selected_rq, .move = &fair_move },
 #endif
-	{ EBPFOS_FIELD(rq, curr), .target = "task_struct",
+	{ EBPFOS_FIELD(rq, curr), .target_id = ebpfos_task_struct,
 #if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
 	  .trace = &resched_event,
 #endif
 	},
 #ifdef CONFIG_SCHED_PROXY_EXEC
-	{ EBPFOS_FIELD(rq, donor), .target = "task_struct" },
+	{ EBPFOS_FIELD(rq, donor), .target_id = ebpfos_task_struct },
 #endif
 #ifdef CONFIG_SMP
 	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu",

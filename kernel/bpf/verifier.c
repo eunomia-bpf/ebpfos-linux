@@ -9607,6 +9607,8 @@ void __init ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule)
 void __init ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count)
 {
 	while (count--) {
+		if (!*rules[count].owner_id || (rules[count].target_id && !*rules[count].target_id))
+			continue;
 		rules[count].next = resident_borrows;
 		resident_borrows = &rules[count];
 	}
@@ -9690,8 +9692,7 @@ resident_rule_at(struct bpf_verifier_env *env, const struct bpf_reg_state *src,
 	record = btf_type_by_id(btf_vmlinux, src->btf_id);
 	for (rule = resident_borrows; rule; rule = rule->next) {
 		if (rule->callback != callback || (off >= 0 && rule->offset != off) ||
-		    rule->owner_size != record->size ||
-		    strcmp(rule->owner, btf_name_by_offset(btf_vmlinux, record->name_off)))
+		    *rule->owner_id != src->btf_id || rule->owner_size != record->size)
 			continue;
 		if (cur_func(env)->subprogno &&
 		    (off < 0 || embedded || !resident_trace_owner(env, src, rule->trace)))
@@ -9742,8 +9743,7 @@ static bool resident_owner_write(struct bpf_verifier_env *env,
 	for (rule = resident_borrows; rule; rule = rule->next)
 		if (rule->owner_write && rule->live_arg && !rule->callback &&
 		    (!rule->entry_prefix || str_has_prefix(aux->attach_func_name, rule->entry_prefix)) &&
-		    rule->owner_size == type->size &&
-		    !strcmp(rule->owner, btf_name_by_offset(btf_vmlinux, type->name_off)) &&
+		    *rule->owner_id == reg->btf_id && rule->owner_size == type->size &&
 		    rule->live_arg(entry, reg->resident_arg) && rule->owner_write(entry, off, size))
 			return true;
 	return false;
@@ -10234,18 +10234,15 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	    env->prog->insnsi[env->insn_idx].code != (BPF_LDX | BPF_MEM | BPF_DW))
 		return false;
 	rule = resident_rule(env, src, off);
-	if (!rule || !rule->target || rule->percpu)
+	if (!rule || !rule->target_id || rule->percpu)
 		return false;
 	if (rule->entry_prefix) {
-		int type;
-
 		if (kind != PTR_TO_MEM)
 			return false;
-		type = btf_find_by_name_kind(btf_vmlinux, rule->target, BTF_KIND_STRUCT);
-		if (type <= 0 || !btf_type_by_id(btf_vmlinux, type)->size)
+		id = *rule->target_id;
+		if (!btf_type_by_id(btf_vmlinux, id)->size)
 			return false;
-		id = type;
-	} else if (kind != PTR_TO_BTF_ID || strcmp(btf_type_name(btf_vmlinux, id), rule->target)) {
+	} else if (kind != PTR_TO_BTF_ID || id != *rule->target_id) {
 		return false;
 	}
 	if (rule->array) {
@@ -10700,7 +10697,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		    env->prog->insnsi[env->insn_idx].code == (BPF_LDX | BPF_MEM | BPF_DW)) {
 			const struct ebpfos_borrow *rule = resident_rule(env, &source, off);
 
-			if (rule && rule->percpu && !strcmp(btf_type_name(btf_vmlinux, btf_id), rule->target))
+			if (rule && rule->percpu && rule->target_id && btf_id == *rule->target_id)
 				regs[value_regno].resident_path = RESIDENT_PERCPU;
 		}
 		if (regs[value_regno].type == SCALAR_VALUE) {

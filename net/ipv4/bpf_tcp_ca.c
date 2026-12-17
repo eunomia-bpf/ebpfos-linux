@@ -364,10 +364,14 @@ static struct bpf_struct_ops bpf_tcp_congestion_ops = {
 };
 
 #if defined(CONFIG_EBPFOS) && defined(CONFIG_NET_NS)
+EBPFOS_BORROW_TYPE(tcp_sock)
+EBPFOS_BORROW_TYPE(net)
+EBPFOS_BORROW_TYPE(linux_mib)
+
 /* The full socket pins its namespace and the per-CPU MIB allocation. */
 static struct ebpfos_borrow ack_borrows[] __ro_after_init = {
-	{ EBPFOS_FIELD(tcp_sock, inet_conn.icsk_inet.sk.sk_net), .target = "net", .callback = true },
-	{ EBPFOS_FIELD(net, mib.net_statistics), .target = "linux_mib", .callback = true, .percpu = true },
+	{ EBPFOS_FIELD(tcp_sock, inet_conn.icsk_inet.sk.sk_net), .target_id = ebpfos_net, .callback = true },
+	{ EBPFOS_FIELD(net, mib.net_statistics), .target_id = ebpfos_linux_mib, .callback = true, .percpu = true },
 };
 #endif
 
