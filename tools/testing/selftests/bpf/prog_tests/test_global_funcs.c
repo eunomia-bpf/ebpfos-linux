@@ -139,6 +139,7 @@ out:
 }
 
 enum record_case {
+	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH,
 	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
@@ -147,11 +148,10 @@ enum record_case {
 
 static void subtest_selected_record(enum record_case which)
 {
-	char log[16384] = {};
-	LIBBPF_OPTS(bpf_object_open_opts, opts,
-		    .kernel_log_buf = log, .kernel_log_size = sizeof(log),
-		    .kernel_log_level = 2);
+	char log[65536] = {};
 	struct test_global_func_record *skel;
+	struct bpf_ebpfos_field_access rows[2] = {};
+	bool bad_request = which < RECORD_BASE;
 	struct bpf_program *prog;
 	struct btf *btf;
 	int err;
@@ -160,6 +160,8 @@ static void subtest_selected_record(enum record_case which)
 	if (!ASSERT_OK_PTR(btf, "vmlinux"))
 		return;
 	err = btf__find_by_name_kind(btf, "ebpfos_record_lock", BTF_KIND_STRUCT);
+	if (err > 0 && bad_request)
+		err = btf__find_by_name_kind(btf, "rq", BTF_KIND_STRUCT);
 	if (err > 0 && (which == RECORD_OBSERVE || which == RECORD_INTERIOR))
 		err = btf__find_by_name_kind(btf, "__do_trace_pelt_cfs_policy_tp", BTF_KIND_FUNC);
 	if (err > 0 && which == RECORD_UNGUARDED)
@@ -174,7 +176,7 @@ static void subtest_selected_record(enum record_case which)
 	if (!ASSERT_GT(err, 0, "record support"))
 		return;
 
-	skel = test_global_func_record__open_opts(&opts);
+	skel = test_global_func_record__open();
 	if (!ASSERT_OK_PTR(skel, "open"))
 		return;
 	skel->rodata->shifted = which == RECORD_SHIFTED;
@@ -184,7 +186,7 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->weighted_time = which == RECORD_WEIGHTED_TIME;
 	skel->rodata->account = which == RECORD_ACCOUNT;
 	skel->rodata->install = which == RECORD_INSTALL;
-	skel->rodata->queue = which == RECORD_QUEUE;
+	skel->rodata->queue = bad_request || which == RECORD_QUEUE;
 	skel->rodata->partial = which == RECORD_PARTIAL;
 	skel->rodata->observe = which == RECORD_OBSERVE || which == RECORD_INTERIOR;
 	skel->rodata->interior = which == RECORD_INTERIOR;
@@ -204,8 +206,33 @@ static void subtest_selected_record(enum record_case which)
 	if (!ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
 	    !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
 		goto out;
+	if (!ASSERT_OK(bpf_program__set_attach_target(prog, 0, bpf_program__name(prog)), "target"))
+		goto out;
+	/* Keep verbose program logs separate from the object's BTF load. */
+	if (!ASSERT_OK(bpf_program__set_log_buf(prog, log, sizeof(log)), "log") ||
+	    !ASSERT_OK(bpf_program__set_log_level(prog, 2), "log level"))
+		goto out;
+	if (bad_request) {
+		/* A read-only entry still has to supply well-formed requests. */
+		rows[0].btf_id = err;
+		rows[0].size = sizeof(__u32);
+		rows[1] = rows[0];
+		if (which == RECORD_BAD_OWNER)
+			rows[1].func_info_idx = ~0U;
+		if (which == RECORD_BAD_TYPE)
+			rows[1].btf_id = 0;
+		if (which == RECORD_BAD_SPAN)
+			rows[1].offset = ~0U - 1;
+		if (which == RECORD_BAD_WIDTH)
+			rows[1].size = 3;
+		if (!ASSERT_OK(bpf_program__set_ebpfos_field_accesses(prog, rows, 2), "requests"))
+			goto out;
+	}
 	err = test_global_func_record__load(skel);
-	if (which == RECORD_SHIFTED) {
+	if (bad_request) {
+		ASSERT_EQ(err, -EINVAL, "malformed request");
+		ASSERT_HAS_SUBSTR(log, "invalid field request #1", "second request");
+	} else if (which == RECORD_SHIFTED) {
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
 		ASSERT_HAS_SUBSTR(log, "unsatisfied argument contract for read_queue", "extent");
@@ -268,6 +295,14 @@ void test_test_global_funcs(void)
 	RUN_TESTS(test_global_func_deep_stack);
 	RUN_TESTS(test_global_func_ctx_args);
 
+	if (test__start_subtest("bad_field_owner"))
+		subtest_selected_record(RECORD_BAD_OWNER);
+	if (test__start_subtest("bad_field_type"))
+		subtest_selected_record(RECORD_BAD_TYPE);
+	if (test__start_subtest("bad_field_span"))
+		subtest_selected_record(RECORD_BAD_SPAN);
+	if (test__start_subtest("bad_field_width"))
+		subtest_selected_record(RECORD_BAD_WIDTH);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
 	if (test__start_subtest("shifted_record"))
