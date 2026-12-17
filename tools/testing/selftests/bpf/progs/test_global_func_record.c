@@ -98,4 +98,12 @@ NATIVE int update_rq_clock(struct rq *rq __arg_trusted)
 	return 0;
 }
 
+SEC("?fentry/bpf_fentry_test9")
+__attribute__((btf_decl_tag("ctx:scalar_rw:0:4")))
+int scalar_output(__u64 *ctx)
+{
+	*(__u32 *)ctx[0] = 1;
+	return 0;
+}
+
 char _license[] SEC("license") = "GPL";

@@ -12,6 +12,9 @@ static u32 btf_scalar_context_size(const struct bpf_prog *prog,
 	char key[64];
 	u32 bytes;
 
+	/* A scalar prototype establishes width, not permission to write. */
+	if (aux->safety_policy != BPF_POLICY_LIVEPATCH)
+		return 0;
 	if (!aux->btf || !aux->func_info || !aux->func_info_cnt)
 		return 0;
 	/* Qualifiers on either the address or its object remain significant.

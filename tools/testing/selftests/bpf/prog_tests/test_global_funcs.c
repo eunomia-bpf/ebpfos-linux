@@ -320,6 +320,36 @@ out:
 	test_global_func_record__destroy(skel);
 }
 
+static void subtest_scalar_output(bool safe)
+{
+	struct test_global_func_record *skel;
+	struct bpf_program *prog;
+	char log[65536] = {};
+	int err;
+
+	skel = test_global_func_record__open();
+	if (!ASSERT_OK_PTR(skel, "open"))
+		return;
+	bpf_program__set_autoload(skel->progs.set_next_task_fair, false);
+	prog = skel->progs.scalar_output;
+	bpf_program__set_autoload(prog, true);
+	if (!ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
+	    !ASSERT_OK(bpf_program__set_log_buf(prog, log, sizeof(log)), "log") ||
+	    !ASSERT_OK(bpf_program__set_log_level(prog, 2), "log level"))
+		goto out;
+	if (safe && !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
+		goto out;
+	err = test_global_func_record__load(skel);
+	if (safe) {
+		ASSERT_ERR(err, "scalar output denied");
+		ASSERT_HAS_SUBSTR(log, "invalid mem access 'scalar'", "scalar context");
+	} else {
+		ASSERT_OK(err, "livepatch scalar output");
+	}
+out:
+	test_global_func_record__destroy(skel);
+}
+
 void test_test_global_funcs(void)
 {
 	RUN_TESTS(test_global_func1);
@@ -342,6 +372,10 @@ void test_test_global_funcs(void)
 	RUN_TESTS(test_global_func_deep_stack);
 	RUN_TESTS(test_global_func_ctx_args);
 
+	if (test__start_subtest("safe_scalar_output"))
+		subtest_scalar_output(true);
+	if (test__start_subtest("livepatch_scalar_output"))
+		subtest_scalar_output(false);
 	if (test__start_subtest("bad_field_owner"))
 		subtest_selected_record(RECORD_BAD_OWNER);
 	if (test__start_subtest("bad_field_type"))
