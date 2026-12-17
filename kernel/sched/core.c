@@ -8990,6 +8990,17 @@ static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 	.member_off = offsetof(struct task_struct, se),
 	.grant = "__percpu_layout.runqueues.cfs.next",
 };
+
+#if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
+BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
+static const struct ebpfos_record_lock removed_lock = {
+	.record = &runqueues.cfs,
+	.type = cfs_record,
+	.offset = offsetof(struct cfs_rq, removed.lock),
+	.acquire = (unsigned long)_raw_spin_lock,
+	.release = (unsigned long)_raw_spin_unlock,
+};
+#endif
 #endif
 
 /* Without proxy execution curr and donor occupy the same slot. */
@@ -9013,6 +9024,9 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu",
 #ifndef CONFIG_FAIR_GROUP_SCHED
 	  .clear = &next_buddy,
+#if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
+	  .record_lock = &removed_lock,
+#endif
 #endif
 	},
 #endif

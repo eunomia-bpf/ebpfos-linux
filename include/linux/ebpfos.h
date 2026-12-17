@@ -74,6 +74,13 @@ struct ebpfos_trace_contract {
 };
 
 /* A locked owner may clear a slot equal to its embedded member. */
+struct ebpfos_record_lock {
+	const void __percpu *record;
+	const u32 *type;
+	u32 offset;
+	unsigned long acquire, release;
+};
+
 struct ebpfos_percpu_clear {
 	const void __percpu *slot;
 	unsigned long entry;
@@ -92,6 +99,7 @@ struct ebpfos_borrow {
 	bool (*live_arg)(unsigned long address, u32 index);
 	const struct ebpfos_counted_array *array;
 	const struct ebpfos_percpu_clear *clear;
+	const struct ebpfos_record_lock *record_lock;
 	const struct ebpfos_trace_contract *trace;
 	bool callback, percpu;
 	struct ebpfos_borrow *next;
