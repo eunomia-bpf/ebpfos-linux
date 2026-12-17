@@ -8881,6 +8881,23 @@ BTF_KFUNCS_END(entity_trace)
 BTF_KFUNCS_START_OPTIONAL(cfs_trace)
 BTF_ID_FLAGS(func, __do_trace_pelt_cfs_policy_tp)
 BTF_KFUNCS_END(cfs_trace)
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+BTF_KFUNCS_START_OPTIONAL(fair_dequeue_call)
+BTF_ID_FLAGS(func, __dequeue_entity)
+BTF_KFUNCS_END(fair_dequeue_call)
+
+/* Without groups the selected entity belongs to the task CPU's CFS
+ * queue. At class entry se.on_rq means it is still in the locked tree.
+ * Leave cached minimum, rebalance and weighted totals together.
+ */
+static const struct ebpfos_guarded_member fair_dequeue = {
+	.record = &runqueues.cfs,
+	.guard_off = offsetof(struct task_struct, se.on_rq),
+	.guard_grant = "task_struct.se.on_rq",
+	.guard_alias = "sched_entity.on_rq",
+	.grant = "rq.cfs.dequeue",
+};
+#endif
 #endif
 
 #if defined(CONFIG_SCHED_HRTICK) && defined(CONFIG_HIGH_RES_TIMERS) && \
@@ -8931,6 +8948,12 @@ static int __init sched_register_trace_contract(void)
 		.member_off = offsetof(struct task_struct, se),
 	};
 #ifndef CONFIG_FAIR_GROUP_SCHED
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	static struct ebpfos_guarded_pair dequeue __ro_after_init = {
+		.calls = &fair_dequeue_call,
+		.member = &fair_dequeue,
+	};
+#endif
 	static struct ebpfos_trace_contract queue __ro_after_init = {
 		.calls = &cfs_trace,
 		.event = &__tracepoint_pelt_cfs_tp,
@@ -8958,6 +8981,12 @@ static int __init sched_register_trace_contract(void)
 		queue.entry_id = fair_trace_entry[0];
 		err = ebpfos_register_trace_contract(&queue);
 	}
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	static_assert(sizeof_field(struct task_struct, se.on_rq) == 1);
+	dequeue.entry_id = fair_trace_entry[0];
+	if (!err)
+		err = ebpfos_register_guarded_pair(&dequeue);
+#endif
 #endif
 	return err ?: sched_register_tick(fair_trace_entry[0]);
 }
@@ -9049,8 +9078,8 @@ static bool sched_entity_avg_write(unsigned long address, u32 offset, u32 size)
 
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
-#define CFS_FIELD(field) { offsetof(struct cfs_rq, field), sizeof_field(struct cfs_rq, field), \
-			   "__percpu_layout.runqueues.cfs." #field }
+#define CFS_FIELD(f, ...) { offsetof(struct cfs_rq, f), sizeof_field(struct cfs_rq, f), \
+			   "__percpu_layout.runqueues.cfs." #f, __VA_ARGS__ }
 static const struct ebpfos_record_field removed_clears[] = {
 	CFS_FIELD(removed.nr),
 	CFS_FIELD(removed.load_avg),
@@ -9059,10 +9088,13 @@ static const struct ebpfos_record_field removed_clears[] = {
 	{}
 };
 
-/* The class entry holds the selected runqueue lock across PELT updates.
- * The inner lock protects only the removed counters.
+/* The class entry holds the runqueue lock across dequeue and PELT.
+ * Only the direct dequeue frame needs the weighted totals. The inner
+ * lock protects the removed counters separately.
  */
-static const struct ebpfos_record_field average_updates[] = {
+static const struct ebpfos_record_field accounting_updates[] = {
+	CFS_FIELD(sum_weight, .direct_only = true),
+	CFS_FIELD(sum_w_vruntime, .direct_only = true),
 	CFS_FIELD(avg.last_update_time),
 	CFS_FIELD(avg.period_contrib),
 	CFS_FIELD(avg.load_avg),
@@ -9077,7 +9109,7 @@ static const struct ebpfos_record_field average_updates[] = {
 
 static const struct ebpfos_record_lock removed_lock = {
 	.clears = removed_clears,
-	.updates = average_updates,
+	.updates = accounting_updates,
 	.record = &runqueues.cfs,
 	.type = cfs_record,
 	.offset = offsetof(struct cfs_rq, removed.lock),
