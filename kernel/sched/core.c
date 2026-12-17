@@ -8881,6 +8881,23 @@ BTF_KFUNCS_END(entity_trace)
 BTF_KFUNCS_START_OPTIONAL(cfs_trace)
 BTF_ID_FLAGS(func, __do_trace_pelt_cfs_policy_tp)
 BTF_KFUNCS_END(cfs_trace)
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+BTF_KFUNCS_START_OPTIONAL(fair_dequeue_call)
+BTF_ID_FLAGS(func, __dequeue_entity)
+BTF_KFUNCS_END(fair_dequeue_call)
+
+/* Without groups the selected entity belongs to the task CPU's CFS
+ * queue. At class entry se.on_rq means it is still in the locked tree.
+ * Leave cached minimum, rebalance and weighted totals together.
+ */
+static const struct ebpfos_guarded_member fair_dequeue = {
+	.record = &runqueues.cfs,
+	.guard_off = offsetof(struct task_struct, se.on_rq),
+	.guard_grant = "task_struct.se.on_rq",
+	.guard_alias = "sched_entity.on_rq",
+	.grant = "rq.cfs.dequeue",
+};
+#endif
 #endif
 
 #if defined(CONFIG_SCHED_HRTICK) && defined(CONFIG_HIGH_RES_TIMERS) && \
@@ -8931,6 +8948,12 @@ static int __init sched_register_trace_contract(void)
 		.member_off = offsetof(struct task_struct, se),
 	};
 #ifndef CONFIG_FAIR_GROUP_SCHED
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	static struct ebpfos_guarded_pair dequeue __ro_after_init = {
+		.calls = &fair_dequeue_call,
+		.member = &fair_dequeue,
+	};
+#endif
 	static struct ebpfos_trace_contract queue __ro_after_init = {
 		.calls = &cfs_trace,
 		.event = &__tracepoint_pelt_cfs_tp,
@@ -8958,6 +8981,12 @@ static int __init sched_register_trace_contract(void)
 		queue.entry_id = fair_trace_entry[0];
 		err = ebpfos_register_trace_contract(&queue);
 	}
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	static_assert(sizeof_field(struct task_struct, se.on_rq) == 1);
+	dequeue.entry_id = fair_trace_entry[0];
+	if (!err)
+		err = ebpfos_register_guarded_pair(&dequeue);
+#endif
 #endif
 	return err ?: sched_register_tick(fair_trace_entry[0]);
 }

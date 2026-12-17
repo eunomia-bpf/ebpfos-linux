@@ -10,7 +10,8 @@ struct __percpu_layout___local {
 
 extern struct __percpu_layout___local __percpu_area __ksym;
 const volatile bool shifted, update, root, adjacent, other, unchecked, account, install;
-const volatile bool queue, partial, observe, interior, weight, weighted_time;
+const volatile bool queue, partial, observe, interior, weight, weighted_time, unguarded;
+extern void __dequeue_entity(struct cfs_rq *q, struct sched_entity *se) __ksym __weak;
 extern struct tracepoint __tracepoint_pelt_cfs_tp __ksym __weak;
 extern void __do_trace_pelt_cfs_policy_tp(struct cfs_rq *q) __ksym __weak;
 
@@ -56,6 +57,10 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 	area = bpf_per_cpu_ptr(&__percpu_area, p->thread_info.cpu);
 	if (!area)
 		return 0;
+	if (unguarded) {
+		__dequeue_entity(&area->runqueues.cfs, &p->se);
+		return 0;
+	}
 	if (observe || weight || weighted_time)
 		return private_queue(&area->runqueues.cfs);
 	if (install) {

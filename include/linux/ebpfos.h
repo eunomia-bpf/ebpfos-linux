@@ -51,10 +51,20 @@ struct ebpfos_percpu_borrow {
 	struct ebpfos_percpu_borrow *next;
 };
 
-/* An entry may forward its first two arguments to a guarded service. */
+/* A positive byte on the live owner guards a single call with its
+ * CPU record and embedded member, both protected by the entry lock.
+ */
+struct ebpfos_guarded_member {
+	const void __percpu *record;
+	u32 guard_off;
+	const char *guard_grant, *guard_alias, *grant;
+};
+
+/* An entry may forward its arguments or a locked record/member pair. */
 struct ebpfos_guarded_pair {
 	struct btf_id_set8 *calls;
 	u32 entry_id;
+	const struct ebpfos_guarded_member *member;
 	const void *features, *active, *enabled;
 	u32 mask, cpu_off, task_cpu_off;
 	struct ebpfos_guarded_pair *next;
