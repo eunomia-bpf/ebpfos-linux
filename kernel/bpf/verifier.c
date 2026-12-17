@@ -9454,14 +9454,20 @@ static int check_field_requests(struct bpf_verifier_env *env)
 			kind = btf_struct_access(&env->log, &reg, row->offset, row->size,
 						 BPF_WRITE, &id, &flag, NULL);
 
-		/* A scalar access can cover a shared bitfield byte or const storage. */
-		if (kind < 0 || (kind == SCALAR_VALUE &&
-				 !btf_writable_scalar_region(btf, row->btf_id, row->offset, row->size))) {
-			verbose(env,
-				"safe policy: invalid field request #%u func#%u type_id=%u off=%u size=%u\n",
-				i, row->func_info_idx, row->btf_id, row->offset, row->size);
-			return -EINVAL;
+		/* Only plain record pointers can participate in guarded slot
+		 * updates. A callback or an opaque address is not a data slot.
+		 */
+		if (kind == SCALAR_VALUE) {
+			if (btf_writable_scalar_region(btf, row->btf_id, row->offset, row->size))
+				continue;
+		} else if (kind == PTR_TO_BTF_ID && !flag) {
+			continue;
 		}
+
+		verbose(env,
+			"safe policy: invalid field request #%u func#%u type_id=%u off=%u size=%u\n",
+			i, row->func_info_idx, row->btf_id, row->offset, row->size);
+		return -EINVAL;
 	}
 	return 0;
 }

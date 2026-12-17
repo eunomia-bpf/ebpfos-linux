@@ -140,7 +140,7 @@ out:
 
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
-	RECORD_BITFIELD,
+	RECORD_BITFIELD, RECORD_CALLBACK,
 	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
@@ -163,6 +163,8 @@ static void subtest_selected_record(enum record_case which)
 	err = btf__find_by_name_kind(btf, "ebpfos_record_lock", BTF_KIND_STRUCT);
 	if (err > 0 && which == RECORD_BITFIELD)
 		err = btf__find_by_name_kind(btf, "bpf_insn", BTF_KIND_STRUCT);
+	else if (err > 0 && which == RECORD_CALLBACK)
+		err = btf__find_by_name_kind(btf, "callback_head", BTF_KIND_STRUCT);
 	else if (err > 0 && bad_request)
 		err = btf__find_by_name_kind(btf, "list_head", BTF_KIND_STRUCT);
 	if (err > 0 && (which == RECORD_OBSERVE || which == RECORD_INTERIOR))
@@ -232,6 +234,8 @@ static void subtest_selected_record(enum record_case which)
 			rows[1].offset = sizeof(void *) / 2;
 		if (which == RECORD_BITFIELD)
 			rows[1].offset = 1; /* dst_reg and src_reg share this byte. */
+		if (which == RECORD_CALLBACK)
+			rows[1].offset = sizeof(void *); /* next is data, func is callable. */
 		if (!ASSERT_OK(bpf_program__set_ebpfos_field_accesses(prog, rows, 2), "requests"))
 			goto out;
 	}
@@ -314,6 +318,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_SPLIT_PTR);
 	if (test__start_subtest("bitfield_request"))
 		subtest_selected_record(RECORD_BITFIELD);
+	if (test__start_subtest("callback_field_request"))
+		subtest_selected_record(RECORD_CALLBACK);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
 	if (test__start_subtest("shifted_record"))
