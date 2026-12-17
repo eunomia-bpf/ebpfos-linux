@@ -20,6 +20,7 @@
 #include "test_global_func17.skel.h"
 #include "test_global_func_deep_stack.skel.h"
 #include "test_global_func_ctx_args.skel.h"
+#include "test_global_func_record.skel.h"
 
 #include "bpf/libbpf_internal.h"
 #include "btf_helpers.h"
@@ -137,6 +138,50 @@ out:
 	test_global_func_ctx_args__destroy(skel);
 }
 
+static void subtest_selected_record(bool shifted)
+{
+	char log[16384] = {};
+	LIBBPF_OPTS(bpf_object_open_opts, opts,
+		    .kernel_log_buf = log, .kernel_log_size = sizeof(log),
+		    .kernel_log_level = 2);
+	struct test_global_func_record *skel;
+	struct bpf_program *prog;
+	struct btf *btf;
+	int err;
+
+	btf = btf__load_vmlinux_btf();
+	if (!ASSERT_OK_PTR(btf, "vmlinux"))
+		return;
+	err = btf__find_by_name_kind(btf, "ebpfos_record_lock", BTF_KIND_STRUCT);
+	btf__free(btf);
+	if (err == -ENOENT) {
+		test__skip();
+		return;
+	}
+	if (!ASSERT_GT(err, 0, "record support"))
+		return;
+
+	skel = test_global_func_record__open_opts(&opts);
+	if (!ASSERT_OK_PTR(skel, "open"))
+		return;
+	skel->rodata->shifted = shifted;
+	prog = skel->progs.set_next_task_fair;
+	if (!ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
+	    !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
+		goto out;
+	err = test_global_func_record__load(skel);
+	if (shifted) {
+		ASSERT_EQ(err, -EACCES, "interior pointer");
+		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
+		ASSERT_HAS_SUBSTR(log, "unsatisfied argument contract for read_queue", "extent");
+	} else {
+		ASSERT_OK(err, "selected record");
+		ASSERT_HAS_SUBSTR(log, "in caller context: resident member", "caller");
+	}
+out:
+	test_global_func_record__destroy(skel);
+}
+
 void test_test_global_funcs(void)
 {
 	RUN_TESTS(test_global_func1);
@@ -159,6 +204,10 @@ void test_test_global_funcs(void)
 	RUN_TESTS(test_global_func_deep_stack);
 	RUN_TESTS(test_global_func_ctx_args);
 
+	if (test__start_subtest("selected_record"))
+		subtest_selected_record(false);
+	if (test__start_subtest("shifted_record"))
+		subtest_selected_record(true);
 	if (test__start_subtest("ctx_arg_rewrite"))
 		subtest_ctx_arg_rewrite();
 }
