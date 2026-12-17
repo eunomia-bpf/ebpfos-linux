@@ -14210,11 +14210,56 @@ static const struct btf_type *native_callable_proto(struct btf *btf, u32 id,
 	return type && btf_type_is_func_proto(type) ? type : NULL;
 }
 
+struct resident_call_member {
+	u32 regno, btf_id;
+};
+
+/* A selected CPU record can contain pointers and locks. A byte summary
+ * cannot represent it. Resolve the exact embedded record in vmlinux and
+ * inspect the body with that narrower type and no extra permissions.
+ */
+static bool resident_call_member(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
+				 u32 i, u32 regno, struct resident_call_member *member)
+{
+	const struct bpf_reg_state *reg = &cur_regs(env)[regno];
+	const struct bpf_subprog_arg_info *arg = &sub->args[i];
+	const struct btf *btf = env->prog->aux->btf;
+	const struct bpf_native_arg *loc;
+	const struct btf_type *ptr, *record;
+	s32 id;
+
+	if (!member || member->btf_id || !sub->native_frame || sub->is_cb || sub->is_exception_cb ||
+	    arg->arg_type != ARG_PTR_TO_MEM || !arg->mem_size || arg->mem_size_arg ||
+	    reg->resident_path != RESIDENT_OWNER_CPU || reg->type != PTR_TO_BTF_ID ||
+	    reg->btf != btf_vmlinux || reg->ref_obj_id || !tnum_is_const(reg->var_off) ||
+	    reg->var_off.value > INT_MAX || !resident_private_chain(env))
+		return false;
+	loc = &sub->native_abi.args[i + sub->native_abi.result_buffer];
+	if (loc->reg < 0 || loc->words != 1 || bpf_arg_regno(loc->reg) != regno)
+		return false;
+	ptr = btf_type_skip_modifiers(btf, loc->type_id, NULL);
+	if (!btf_type_is_ptr(ptr))
+		return false;
+	record = btf_type_by_id(btf, ptr->type);
+	if (!record || !__btf_type_is_struct(record) || !record->name_off ||
+	    record->size != arg->mem_size)
+		return false;
+	id = btf_find_by_name_kind(btf_vmlinux, btf_name_by_offset(btf, record->name_off),
+				   BTF_KIND_STRUCT);
+	if (id <= 0 || btf_type_by_id(btf_vmlinux, id)->size != record->size ||
+	    !btf_struct_ids_match(&env->log, btf_vmlinux, reg->btf_id, reg->var_off.value,
+				  btf_vmlinux, id, false))
+		return false;
+	member->regno = regno;
+	member->btf_id = id;
+	return true;
+}
+
 /* Independent entry verification grants the declared span and permissions.
  * Prove those facts from the caller before using the global summary.
  */
 static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
-				 u32 i, u32 regno)
+				 u32 i, u32 regno, struct resident_call_member *member)
 {
 	const struct bpf_subprog_arg_info *arg = &sub->args[i];
 	struct bpf_reg_state *reg = &cur_regs(env)[regno];
@@ -14271,6 +14316,8 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	if (!arg->mem_size_arg) {
 		if (arg->mem_size >= BPF_MAX_VAR_SIZ)
 			return -EACCES;
+		if (resident_call_member(env, sub, i, regno, member))
+			return 0;
 		return check_mem_reg(env, reg, regno, arg->mem_size, read_only);
 	}
 
@@ -14354,7 +14401,8 @@ static void native_result_buffer_word(struct bpf_verifier_env *env,
 
 static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				    const struct btf *btf,
-				    struct bpf_reg_state *regs)
+				    struct bpf_reg_state *regs,
+				    struct resident_call_member *member)
 {
 	struct bpf_subprog_info *sub = subprog_info(env, subprog);
 	struct bpf_verifier_log *log = &env->log;
@@ -14447,7 +14495,7 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 					ret = mark_chain_precision(env, regno);
 			}
 			if (!ret)
-				ret = check_safe_global_arg(env, sub, i, regno);
+				ret = check_safe_global_arg(env, sub, i, regno, member);
 			if (ret) {
 				verbose(env, "safe policy: unsatisfied argument contract for %s arg#%u\n",
 					subprog_name(env, subprog), i);
@@ -14611,7 +14659,8 @@ static void native_result_buffer_state(struct bpf_verifier_env *env, int subprog
  * Only PTR_TO_CTX and SCALAR_VALUE states are recognized.
  */
 static int btf_check_subprog_call(struct bpf_verifier_env *env, int subprog,
-				  struct bpf_reg_state *regs)
+				  struct bpf_reg_state *regs,
+				  struct resident_call_member *member)
 {
 	struct bpf_prog *prog = env->prog;
 	struct btf *btf = prog->aux->btf;
@@ -14628,7 +14677,7 @@ static int btf_check_subprog_call(struct bpf_verifier_env *env, int subprog,
 	if (prog->aux->func_info_aux[subprog].unreliable)
 		return -EINVAL;
 
-	err = btf_check_func_arg_match(env, subprog, btf, regs);
+	err = btf_check_func_arg_match(env, subprog, btf, regs, member);
 	/* Compiler optimizations can remove arguments from static functions
 	 * or mismatched type can be passed into a global function.
 	 * In such cases mark the function as unreliable from BTF point of view.
@@ -14647,7 +14696,7 @@ static int push_callback_call(struct bpf_verifier_env *env, struct bpf_insn *ins
 	int err;
 
 	caller = state->frame[state->curframe];
-	err = btf_check_subprog_call(env, subprog, caller->regs);
+	err = btf_check_subprog_call(env, subprog, caller->regs, NULL);
 	if (err == -EFAULT)
 		return err;
 
@@ -14766,6 +14815,7 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	struct bpf_func_state *caller;
 	int err, subprog, target_insn;
 	bool caller_stack = false, record_pointer = false;
+	struct resident_call_member member = {};
 
 	target_insn = *insn_idx + insn->imm + 1;
 	subprog = bpf_find_subprog(env, target_insn);
@@ -14823,7 +14873,7 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			}
 		}
 	}
-	err = caller_stack ? 0 : btf_check_subprog_call(env, subprog, caller->regs);
+	err = caller_stack ? 0 : btf_check_subprog_call(env, subprog, caller->regs, &member);
 	if (err == -EACCES && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
 	    bpf_subprog_is_global(env, subprog))
 		return err;
@@ -14878,13 +14928,14 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			}
 		}
 
-		if (err || caller_stack || record_pointer) {
+		if (err || caller_stack || record_pointer || member.btf_id) {
 			/* Do not use an independent summary for this call. Keep
 			 * the actual caller capabilities and verify every instruction
 			 * through the ordinary caller-context path below instead.
 			 */
 			verbose(env, "Checking func#%d ('%s') in caller context: %s\n",
 				subprog, sub_name, record_pointer ? "pointer in by-value argument" :
+				member.btf_id ? "resident member" :
 				caller_stack ? "stack argument" :
 				"no matching argument summary");
 			goto check_callee;
@@ -14992,6 +15043,14 @@ check_callee:
 			       record_pointer ? set_record_callee_state : set_callee_state, state);
 	if (err)
 		return err;
+	if (member.btf_id) {
+		struct bpf_reg_state *reg = &cur_regs(env)[member.regno];
+
+		reg->btf_id = member.btf_id;
+		reg->resident_path = RESIDENT_NONE;
+		reg->resident_arg = 0;
+		___mark_reg_known(reg, 0);
+	}
 
 	clear_caller_saved_regs(env, caller->regs);
 
