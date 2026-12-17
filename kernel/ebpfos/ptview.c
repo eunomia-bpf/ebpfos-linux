@@ -179,7 +179,7 @@ struct ebpfos_ptview *ebpfos_ptview_prepare(const struct ebpfos_ptview_change *c
    pte_t *pte;
    for (j = 0; j < view->count; ++j) if (view->pages[j].address == address) break;
    if (j == view->count) {
-    /* Split only this mapping; unchanged neighbours retain their global bit. */
+    /* Only the selected shared mapping needs to become nonglobal. */
     error = set_memory_4k(address, 1);
     if (error) goto fail;
     error = set_memory_nonglobal(address, 1);
@@ -260,15 +260,26 @@ static void free_mapping(struct ptview_mm *binding)
  kfree(binding);module_put(owner);
 }
 
-static void *copy_table(struct ptview_mm *binding, void *source)
+static void *copy_table(struct ptview_mm *binding, void *source, bool ptes)
 {
  struct page *table;
+ unsigned long *entries;
+ unsigned int i;
  /* Private copies are ordinary, non-LRU pages owned by this binding. */
  list_for_each_entry(table, &binding->tables, lru)
   if (page_address(table) == source) return source;
  table = alloc_page(GFP_KERNEL);
  if (!table) return NULL;
- copy_page(page_address(table), source);
+ entries = page_address(table);
+ copy_page(entries, source);
+ /* A later publication can clear GLOBAL in the shared tree, but cannot
+  * update this snapshot. Never let a copied leaf refill a global TLB
+  * entry over another mm's replacement. At upper levels only large
+  * mappings are leaves. Leave shared child tables and nonpresent bits alone.
+  */
+ for (i = 0; i < PAGE_SIZE / sizeof(*entries); ++i)
+  if ((entries[i] & _PAGE_PRESENT) && (ptes || (entries[i] & _PAGE_PSE)))
+   entries[i] &= ~_PAGE_GLOBAL;
  list_add(&table->lru, &binding->tables);
  return page_address(table);
 }
@@ -299,18 +310,18 @@ static int map_page(struct ptview_mm *binding, struct mm_struct *mm,
   slot = &binding->slots[binding->count++];
   slot->index = index;
   slot->original = old ? old->original : mm->pgd[index];
-  copy = copy_table(binding, (void *)pgd_page_vaddr(slot->original));
+  copy = copy_table(binding, (void *)pgd_page_vaddr(slot->original), false);
   if (!copy) return -ENOMEM;
   slot->selected = __pgd(__pa(copy) | (pgd_val(slot->original) & ~PTE_PFN_MASK));
  } else {
   copy = (void *)pgd_page_vaddr(slot->selected);
  }
  pud = (pud_t *)copy + pud_index(address);
- copy = copy_table(binding, (void *)pud_pgtable(*pud));
+ copy = copy_table(binding, (void *)pud_pgtable(*pud), false);
  if (!copy) return -ENOMEM;
  set_pud(pud, __pud(__pa(copy) | (pud_val(*pud) & ~PTE_PFN_MASK)));
  pmd = (pmd_t *)copy + pmd_index(address);
- copy = copy_table(binding, (void *)pmd_page_vaddr(*pmd));
+ copy = copy_table(binding, (void *)pmd_page_vaddr(*pmd), true);
  if (!copy) return -ENOMEM;
  set_pmd(pmd, __pmd(__pa(copy) | (pmd_val(*pmd) & ~PTE_PFN_MASK)));
  pte = (pte_t *)copy + pte_index(address);
