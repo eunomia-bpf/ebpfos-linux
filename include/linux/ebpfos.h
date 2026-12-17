@@ -84,6 +84,7 @@ struct ebpfos_member_read {
 struct ebpfos_record_field {
 	u32 offset, size;
 	const char *grant;
+	bool direct_only; /* only the entry's immediate private callee */
 };
 
 struct ebpfos_record_lock {

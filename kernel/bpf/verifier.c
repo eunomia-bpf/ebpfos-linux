@@ -9851,6 +9851,8 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 	for (; field->grant; field++)
 		if (field->offset == off && field->size == size)
 			break;
+	if (field->direct_only && (state->curframe != 1 || !resident_private_chain(env)))
+		return false;
 	if (!field->grant || !parse_option_str(ebpfos_safe_writes, field->grant) ||
 	    !btf_type_is_scalar_region(reg->btf, reg->btf_id, off, size))
 		return false;

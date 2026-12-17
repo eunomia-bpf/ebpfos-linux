@@ -140,7 +140,8 @@ out:
 
 enum record_case {
 	RECORD_BASE, RECORD_SHIFTED, RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
-	RECORD_QUEUE, RECORD_PARTIAL, RECORD_OBSERVE, RECORD_INTERIOR,
+	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
+	RECORD_OBSERVE, RECORD_INTERIOR,
 	RECORD_ROOT, RECORD_ADJACENT, RECORD_OTHER, RECORD_UNCHECKED,
 };
 
@@ -174,6 +175,8 @@ static void subtest_selected_record(enum record_case which)
 		return;
 	skel->rodata->shifted = which == RECORD_SHIFTED;
 	skel->rodata->update = which == RECORD_UPDATE;
+	skel->rodata->weight = which == RECORD_WEIGHT;
+	skel->rodata->weighted_time = which == RECORD_WEIGHTED_TIME;
 	skel->rodata->account = which == RECORD_ACCOUNT;
 	skel->rodata->install = which == RECORD_INSTALL;
 	skel->rodata->queue = which == RECORD_QUEUE;
@@ -194,7 +197,8 @@ static void subtest_selected_record(enum record_case which)
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
 		ASSERT_HAS_SUBSTR(log, "unsatisfied argument contract for read_queue", "extent");
 	} else if (which == RECORD_UPDATE || which == RECORD_ACCOUNT ||
-		   which == RECORD_INSTALL) {
+		   which == RECORD_INSTALL || which == RECORD_WEIGHT ||
+		   which == RECORD_WEIGHTED_TIME) {
 		ASSERT_EQ(err, -EACCES, "unrequested update");
 		ASSERT_HAS_SUBSTR(log, "write to non-allowlisted shared field", "field");
 	} else if (which == RECORD_QUEUE) {
@@ -255,6 +259,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_ACCOUNT);
 	if (test__start_subtest("unrequested_member_store"))
 		subtest_selected_record(RECORD_INSTALL);
+	if (test__start_subtest("unrequested_weight"))
+		subtest_selected_record(RECORD_WEIGHT);
+	if (test__start_subtest("unrequested_weighted_time"))
+		subtest_selected_record(RECORD_WEIGHTED_TIME);
 	if (test__start_subtest("selected_queue"))
 		subtest_selected_record(RECORD_QUEUE);
 	if (test__start_subtest("partial_unlink"))

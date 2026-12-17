@@ -9049,8 +9049,8 @@ static bool sched_entity_avg_write(unsigned long address, u32 offset, u32 size)
 
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
-#define CFS_FIELD(field) { offsetof(struct cfs_rq, field), sizeof_field(struct cfs_rq, field), \
-			   "__percpu_layout.runqueues.cfs." #field }
+#define CFS_FIELD(f, ...) { offsetof(struct cfs_rq, f), sizeof_field(struct cfs_rq, f), \
+			   "__percpu_layout.runqueues.cfs." #f, __VA_ARGS__ }
 static const struct ebpfos_record_field removed_clears[] = {
 	CFS_FIELD(removed.nr),
 	CFS_FIELD(removed.load_avg),
@@ -9059,10 +9059,13 @@ static const struct ebpfos_record_field removed_clears[] = {
 	{}
 };
 
-/* The class entry holds the selected runqueue lock across PELT updates.
- * The inner lock protects only the removed counters.
+/* The class entry holds the runqueue lock across dequeue and PELT.
+ * Only the direct dequeue frame needs the weighted totals. The inner
+ * lock protects the removed counters separately.
  */
-static const struct ebpfos_record_field average_updates[] = {
+static const struct ebpfos_record_field accounting_updates[] = {
+	CFS_FIELD(sum_weight, .direct_only = true),
+	CFS_FIELD(sum_w_vruntime, .direct_only = true),
 	CFS_FIELD(avg.last_update_time),
 	CFS_FIELD(avg.period_contrib),
 	CFS_FIELD(avg.load_avg),
@@ -9077,7 +9080,7 @@ static const struct ebpfos_record_field average_updates[] = {
 
 static const struct ebpfos_record_lock removed_lock = {
 	.clears = removed_clears,
-	.updates = average_updates,
+	.updates = accounting_updates,
 	.record = &runqueues.cfs,
 	.type = cfs_record,
 	.offset = offsetof(struct cfs_rq, removed.lock),
