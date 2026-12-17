@@ -9333,9 +9333,6 @@ static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off
 	char *path __free(kfree) = NULL;
 	u32 pos = off;
 
-	if (!btf_type_is_scalar_region(btf, reg->btf_id, off, size))
-		return false;
-
 	while (__btf_type_is_struct(t)) {
 		const struct btf_member *m;
 		const struct btf_type *child;
@@ -9524,6 +9521,13 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 
 	if (!*ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
 	    owner >= aux->func_info_cnt || reg->type & (MEM_RDONLY | NON_OWN_REF))
+		return false;
+
+	/* The guarded null store targets a pointer slot. All other scalar
+	 * stores need writable storage throughout the resident layout.
+	 */
+	if (reg->resident_path != RESIDENT_OWNER_CPU &&
+	    !btf_writable_scalar_region(reg->btf, reg->btf_id, off, size))
 		return false;
 
 	if (reg->resident_path == RESIDENT_OWNER_RECORD)
@@ -9901,8 +9905,7 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 			break;
 	if (field->direct_only && (state->curframe != 1 || !resident_private_chain(env)))
 		return false;
-	if (!field->grant || !parse_option_str(ebpfos_safe_writes, field->grant) ||
-	    !btf_type_is_scalar_region(reg->btf, reg->btf_id, off, size))
+	if (!field->grant || !parse_option_str(ebpfos_safe_writes, field->grant))
 		return false;
 	layout = btf_find_by_name_kind(btf_vmlinux, "__percpu_layout", BTF_KIND_STRUCT);
 	if (layout <= 0)
