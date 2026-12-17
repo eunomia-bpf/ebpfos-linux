@@ -15284,28 +15284,56 @@ static bool native_pointer_record(struct btf *btf, const struct bpf_native_arg *
 	       !btf_native_scalar_storage(btf, arg->type_id, 0);
 }
 
-/* Keep a complete pointer spill at the same physical argument offset.
- * The prototype selects words to inspect, never their pointer state.
+/* Transfer only facts checked at the same physical argument offset.
+ * The prototype selects words to inspect, never their contents.
  */
-static int set_record_callee_state(struct bpf_verifier_env *env, struct bpf_func_state *caller,
+static int set_native_callee_state(struct bpf_verifier_env *env, struct bpf_func_state *caller,
 				   struct bpf_func_state *callee, int insn_idx)
 {
 	const struct bpf_subprog_info *sub = &env->subprog_info[callee->subprogno];
 	u32 end = sub->native_local_stack + round_up(sub->native_arg_out, 8) +
 		  round_up(sub->native_arg_in, 8);
+	u64 counts = 0;
 	int err = set_callee_state(env, caller, callee, insn_idx);
 
 	if (err || !sub->native_arg_in)
 		return err;
+	for (u32 i = 0; i < sub->arg_cnt; i++)
+		counts |= sub->args[i].callback_count_mask;
 	for (u32 i = 0; i < sub->arg_cnt; i++) {
 		const struct bpf_native_arg *arg = &sub->native_abi.args[i + sub->native_abi.result_buffer];
 		struct bpf_native_arg word = *arg;
 
-		if (arg->reg >= 0 || !native_pointer_record(env->prog->aux->btf, arg))
+		if (arg->reg >= 0 || (!(counts & BIT_ULL(i)) &&
+				      !native_pointer_record(env->prog->aux->btf, arg)))
 			continue;
 		if (end > BPF_TRACKED_STACK || !IS_ALIGNED(end, BPF_REG_SIZE) ||
 		    (u64)arg->stack_offset + arg->size > sub->native_arg_in)
 			return -EACCES;
+		if (counts & BIT_ULL(i)) {
+			struct native_arg_scope tmp __free(native_arg) = {};
+			struct bpf_stack_state *slot;
+
+			/* A zero count can make an indirect call unreachable.
+			 * Prove every incoming byte, excluding narrow padding.
+			 */
+			if (arg->size != 4 && arg->size != BPF_REG_SIZE)
+				return -EACCES;
+			err = native_stack_arg_at(env, arg, &tmp, 13, arg->size);
+			if (err)
+				return err;
+			if (!bpf_register_is_null(tmp.reg))
+				continue;
+			err = mark_chain_precision(env, tmp.regno);
+			if (err)
+				return err;
+			err = grow_stack_state(env, callee, end);
+			if (err)
+				return err;
+			slot = &callee->stack[bpf_get_spi(-(s64)end + arg->stack_offset)];
+			memset(slot->slot_type + BPF_REG_SIZE - arg->size, STACK_ZERO, arg->size);
+			continue;
+		}
 		for (u32 off = 0; off + BPF_REG_SIZE <= arg->size; off += BPF_REG_SIZE) {
 			struct native_arg_scope tmp __free(native_arg) = {};
 
@@ -15605,7 +15633,8 @@ check_callee:
 	 * from that frame.
 	 */
 	err = setup_func_entry(env, subprog, *insn_idx,
-			       record_pointer ? set_record_callee_state : set_callee_state, state);
+			       (record_pointer || counted_callback) ? set_native_callee_state :
+			       set_callee_state, state);
 	if (err)
 		return err;
 	if (member.btf_id) {
