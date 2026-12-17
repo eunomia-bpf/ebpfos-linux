@@ -9018,6 +9018,13 @@ static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 	.grant = "__percpu_layout.runqueues.cfs.next",
 };
 
+static bool sched_entity_avg_write(unsigned long address, u32 offset, u32 size)
+{
+	return address == (unsigned long)fair_sched_class.set_next_task &&
+	       offset >= offsetof(struct task_struct, se.avg) &&
+	       (u64)offset + size <= offsetofend(struct task_struct, se.avg);
+}
+
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
 #define CFS_FIELD(field) { offsetof(struct cfs_rq, field), sizeof_field(struct cfs_rq, field), \
@@ -9034,6 +9041,8 @@ static const struct ebpfos_record_field removed_clears[] = {
  * The inner lock protects only the removed counters.
  */
 static const struct ebpfos_record_field average_updates[] = {
+	CFS_FIELD(avg.last_update_time),
+	CFS_FIELD(avg.period_contrib),
 	CFS_FIELD(avg.load_avg),
 	CFS_FIELD(avg.load_sum),
 	CFS_FIELD(avg.util_avg),
@@ -9076,6 +9085,7 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	{ EBPFOS_FIELD(task_struct, thread_info.cpu), .live_arg = sched_selected_task,
 	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu",
 #ifndef CONFIG_FAIR_GROUP_SCHED
+	  .owner_write = sched_entity_avg_write,
 	  .clear = &next_buddy,
 	  .member_read = &timeline_root,
 	  .entry_updates = selected_times,

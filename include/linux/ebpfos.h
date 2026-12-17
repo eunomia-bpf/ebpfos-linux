@@ -117,6 +117,8 @@ struct ebpfos_borrow {
 	const char *entry_prefix, *cpu_grant, *cpu_alias;
 	/* A built-in caller can guarantee a live argument at a specific slot. */
 	bool (*live_arg)(unsigned long address, u32 index);
+	/* A live entry owner can expose a scalar subrecord under its lock. */
+	bool (*owner_write)(unsigned long address, u32 offset, u32 size);
 	const struct ebpfos_counted_array *array;
 	const struct ebpfos_percpu_clear *clear;
 	const struct ebpfos_record_lock *record_lock;
