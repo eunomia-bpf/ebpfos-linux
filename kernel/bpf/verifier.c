@@ -9484,7 +9484,7 @@ static int check_field_requests(struct bpf_verifier_env *env)
 		 * updates. A callback or an opaque address is not a data slot.
 		 */
 		if (kind == SCALAR_VALUE) {
-			if (btf_writable_scalar_region(btf, row->btf_id, row->offset, row->size))
+			if (btf_writable_scalar_field(btf, row->btf_id, row->offset, row->size))
 				continue;
 		} else if (kind == PTR_TO_BTF_ID && !flag &&
 			   btf_writable_pointer_slot(btf, row->btf_id, row->offset)) {

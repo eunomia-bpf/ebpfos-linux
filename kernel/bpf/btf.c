@@ -2261,6 +2261,7 @@ const struct btf_type *btf_type_id_size(const struct btf *btf,
 enum btf_region_access {
 	BTF_SCALAR_READ,
 	BTF_SCALAR_WRITE,
+	BTF_FIELD_WRITE,
 	BTF_SLOT_WRITE,
 };
 
@@ -2324,7 +2325,10 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 		const struct btf_type *member = btf_type_by_id(btf, m->type);
 		u32 begin = __btf_member_bit_offset(t, m) / 8, end;
 
-		if (!member || IS_ERR(btf_resolve_size(btf, member, &bytes)))
+		if (!member)
+			return false;
+		member = btf_resolve_size(btf, member, &bytes);
+		if (IS_ERR(member))
 			return false;
 		if (__btf_member_bitfield_size(t, m)) {
 			u32 bit = __btf_member_bit_offset(t, m);
@@ -2332,14 +2336,19 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 			if (access != BTF_SCALAR_READ && begin < off + size &&
 			    (u64)bit + __btf_member_bitfield_size(t, m) > (u64)off * 8)
 				return false;
-			member = btf_type_skip_modifiers(btf, m->type, NULL);
-			if (!member || (!btf_type_is_int(member) && !btf_is_any_enum(member)))
+			if (!btf_type_is_int(member) && !btf_is_any_enum(member))
 				return false;
 			continue;
 		}
 		end = min_t(u64, (u64)begin + bytes, off + size);
 		if (begin >= off + size || (u64)begin + bytes <= off)
 			continue;
+		/* Field requests name a whole scalar. Arrays retain byte ranges,
+		 * and nested records check their own members below.
+		 */
+		if (access == BTF_FIELD_WRITE && !btf_type_is_struct(member) &&
+		    !btf_type_is_array(member) && (begin != off || size != bytes))
+			return false;
 		if (access == BTF_SLOT_WRITE)
 			return begin <= off && end == off + size &&
 			       btf_check_region(btf, m->type, off - begin, size, access);
@@ -2360,6 +2369,12 @@ bool btf_writable_scalar_region(const struct btf *btf, u32 type_id,
 				u32 off, u32 size)
 {
 	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_WRITE);
+}
+
+bool btf_writable_scalar_field(const struct btf *btf, u32 type_id,
+			       u32 off, u32 size)
+{
+	return btf_check_region(btf, type_id, off, size, BTF_FIELD_WRITE);
 }
 
 bool btf_writable_pointer_slot(const struct btf *btf, u32 type_id, u32 off)
