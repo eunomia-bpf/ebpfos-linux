@@ -10,7 +10,19 @@ struct __percpu_layout___local {
 
 extern struct __percpu_layout___local __percpu_area __ksym;
 const volatile bool shifted, update, root, adjacent, other, unchecked, account, install;
-const volatile bool queue, partial;
+const volatile bool queue, partial, observe, interior;
+extern struct tracepoint __tracepoint_pelt_cfs_tp __ksym __weak;
+extern void __do_trace_pelt_cfs_policy_tp(struct cfs_rq *q) __ksym __weak;
+
+static __noinline NATIVE int observe_queue(struct cfs_rq *q)
+{
+	if (interior)
+		q = (void *)q + 8;
+	asm volatile("" : "+r"(q) :: "r1");
+	if (__tracepoint_pelt_cfs_tp.key.key.enabled.counter > 0)
+		__do_trace_pelt_cfs_policy_tp(q);
+	return 0;
+}
 
 __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 {
@@ -40,6 +52,8 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 	area = bpf_per_cpu_ptr(&__percpu_area, p->thread_info.cpu);
 	if (!area)
 		return 0;
+	if (observe)
+		return observe_queue(&area->runqueues.cfs);
 	if (install) {
 		struct sched_entity **slot = &area->runqueues.cfs.curr;
 
