@@ -74,7 +74,7 @@ struct ebpfos_trace_contract {
 };
 
 /* Exact scalar fields that may be reset while the record lock is held. */
-struct ebpfos_record_clear {
+struct ebpfos_record_field {
 	u32 offset, size;
 	const char *grant;
 };
@@ -84,7 +84,7 @@ struct ebpfos_record_lock {
 	const u32 *type;
 	u32 offset;
 	unsigned long acquire, release;
-	const struct ebpfos_record_clear *clears;
+	const struct ebpfos_record_field *clears, *updates;
 };
 
 /* A locked owner may clear a slot equal to its embedded member. */

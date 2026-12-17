@@ -8993,20 +8993,33 @@ static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
-#define REMOVED_CLEAR(field) { offsetof(struct cfs_rq, removed.field), \
-			       sizeof_field(struct cfs_rq, removed.field), \
-			       "__percpu_layout.runqueues.cfs.removed." #field }
-static const struct ebpfos_record_clear removed_clears[] = {
-	REMOVED_CLEAR(nr),
-	REMOVED_CLEAR(load_avg),
-	REMOVED_CLEAR(util_avg),
-	REMOVED_CLEAR(runnable_avg),
+#define CFS_FIELD(field) { offsetof(struct cfs_rq, field), sizeof_field(struct cfs_rq, field), \
+			   "__percpu_layout.runqueues.cfs." #field }
+static const struct ebpfos_record_field removed_clears[] = {
+	CFS_FIELD(removed.nr),
+	CFS_FIELD(removed.load_avg),
+	CFS_FIELD(removed.util_avg),
+	CFS_FIELD(removed.runnable_avg),
 	{}
 };
-#undef REMOVED_CLEAR
+
+/* The class entry holds the selected runqueue lock across PELT updates.
+ * The inner lock protects only the removed counters.
+ */
+static const struct ebpfos_record_field average_updates[] = {
+	CFS_FIELD(avg.load_avg),
+	CFS_FIELD(avg.load_sum),
+	CFS_FIELD(avg.util_avg),
+	CFS_FIELD(avg.util_sum),
+	CFS_FIELD(avg.runnable_avg),
+	CFS_FIELD(avg.runnable_sum),
+	{}
+};
+#undef CFS_FIELD
 
 static const struct ebpfos_record_lock removed_lock = {
 	.clears = removed_clears,
+	.updates = average_updates,
 	.record = &runqueues.cfs,
 	.type = cfs_record,
 	.offset = offsetof(struct cfs_rq, removed.lock),

@@ -9438,7 +9438,7 @@ static bool requested_field(struct bpf_verifier_env *env, u32 id, u64 off, int s
 
 static bool resident_owner_clear(struct bpf_verifier_env *env, int off, int size, u8 arg);
 
-static bool resident_record_clear(struct bpf_verifier_env *env,
+static bool resident_record_write(struct bpf_verifier_env *env,
 				  const struct bpf_reg_state *reg, int off, int size);
 
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
@@ -9466,7 +9466,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		return false;
 
 	if (reg->resident_path == RESIDENT_OWNER_RECORD)
-		return resident_record_clear(env, reg, off, size);
+		return resident_record_write(env, reg, off, size);
 
 	/* Only the frame holding the native pair may update a CPU slot.
 	 * A field grant cannot borrow the caller's preemption protection.
@@ -9722,28 +9722,37 @@ resident_record_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *r
 /* The request names the full CPU template. The instruction addresses the
  * narrower record, and only the acquiring frame may reset its counters.
  */
-static bool resident_record_clear(struct bpf_verifier_env *env,
+static bool resident_record_write(struct bpf_verifier_env *env,
 				  const struct bpf_reg_state *reg, int off, int size)
 {
 	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
 	struct bpf_verifier_state *state = env->cur_state;
-	const struct ebpfos_record_clear *field;
+	const struct ebpfos_record_field *field;
 	const struct ebpfos_record_lock *lock;
 	struct bpf_reference_state *held;
 	int layout;
 
-	if (BPF_CLASS(insn->code) != BPF_ST || BPF_MODE(insn->code) != BPF_MEM ||
-	    insn->imm || !tnum_is_const(reg->var_off))
+	if (BPF_MODE(insn->code) != BPF_MEM || !tnum_is_const(reg->var_off))
 		return false;
 	lock = resident_record_rule(env, reg);
-	if (!lock || !lock->clears)
+	if (!lock)
 		return false;
-	held = find_lock_state(state, REF_TYPE_NATIVE_LOCK,
-			       reg->resident_record_off + lock->offset + 1, state->active_lock_ptr);
-	if (!held || held->lock_frameno != state->curframe ||
-	    kallsyms_lookup_name(held->ptr) != lock->acquire)
+	if (BPF_CLASS(insn->code) == BPF_ST && !insn->imm && lock->clears) {
+		held = find_lock_state(state, REF_TYPE_NATIVE_LOCK,
+				       reg->resident_record_off + lock->offset + 1,
+				       state->active_lock_ptr);
+		if (!held || held->lock_frameno != state->curframe ||
+		    kallsyms_lookup_name(held->ptr) != lock->acquire)
+			return false;
+		field = lock->clears;
+	} else if (BPF_CLASS(insn->code) == BPF_STX && !state->active_locks &&
+		   lock->updates && cur_regs(env)[insn->src_reg].type == SCALAR_VALUE) {
+		/* Only the entry lock covers these separate scalar fields. */
+		field = lock->updates;
+	} else {
 		return false;
-	for (field = lock->clears; field->grant; field++)
+	}
+	for (; field->grant; field++)
 		if (field->offset == off && field->size == size)
 			break;
 	if (!field->grant || !parse_option_str(ebpfos_safe_writes, field->grant) ||

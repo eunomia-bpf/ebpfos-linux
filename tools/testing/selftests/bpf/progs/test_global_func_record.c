@@ -9,10 +9,12 @@ struct __percpu_layout___local {
 } __attribute__((preserve_access_index));
 
 extern struct __percpu_layout___local __percpu_area __ksym;
-const volatile bool shifted;
+const volatile bool shifted, update;
 
 __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 {
+	if (update)
+		q->avg.load_avg += q->nr_queued;
 	return q->nr_queued;
 }
 

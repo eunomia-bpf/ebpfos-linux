@@ -138,7 +138,7 @@ out:
 	test_global_func_ctx_args__destroy(skel);
 }
 
-static void subtest_selected_record(bool shifted)
+static void subtest_selected_record(bool shifted, bool update)
 {
 	char log[16384] = {};
 	LIBBPF_OPTS(bpf_object_open_opts, opts,
@@ -165,6 +165,7 @@ static void subtest_selected_record(bool shifted)
 	if (!ASSERT_OK_PTR(skel, "open"))
 		return;
 	skel->rodata->shifted = shifted;
+	skel->rodata->update = update;
 	prog = skel->progs.set_next_task_fair;
 	if (!ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
 	    !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
@@ -174,6 +175,9 @@ static void subtest_selected_record(bool shifted)
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
 		ASSERT_HAS_SUBSTR(log, "unsatisfied argument contract for read_queue", "extent");
+	} else if (update) {
+		ASSERT_EQ(err, -EACCES, "unrequested update");
+		ASSERT_HAS_SUBSTR(log, "write to non-allowlisted shared field", "field");
 	} else {
 		ASSERT_OK(err, "selected record");
 		ASSERT_HAS_SUBSTR(log, "in caller context: resident member", "caller");
@@ -205,9 +209,11 @@ void test_test_global_funcs(void)
 	RUN_TESTS(test_global_func_ctx_args);
 
 	if (test__start_subtest("selected_record"))
-		subtest_selected_record(false);
+		subtest_selected_record(false, false);
 	if (test__start_subtest("shifted_record"))
-		subtest_selected_record(true);
+		subtest_selected_record(true, false);
+	if (test__start_subtest("unrequested_update"))
+		subtest_selected_record(false, true);
 	if (test__start_subtest("ctx_arg_rewrite"))
 		subtest_ctx_arg_rewrite();
 }
