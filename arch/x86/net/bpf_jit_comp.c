@@ -2172,17 +2172,19 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 	if (err)
 		return err;
 
-	u32 native_depth = stack_depth;
+	u32 native_depth = stack_depth, saved_bytes = 0;
 	struct bpf_native_image *native = bpf_prog->aux->native_image;
 	u32 native_alignment = bpf_native_stack_alignment(bpf_prog, 0, bpf_prog->len,
 							bpf_prog->aux->native_stack_align);
-	bool native_realign;
+	bool native_realign, push_saves;
 	u32 native_fp;
 	u32 spill_size = native ? native->spill_size : 0;
 	s32 spill_offset = -(s32)round_up(stack_depth, 8) - 8;
 
 	native_realign = bpf_prog->aux->native_frame && native_alignment > 8;
 	native_fp = native_realign ? X86_REG_R12 : BPF_REG_FP;
+	push_saves = split_probes && !native_realign && !bpf_prog->aux->native_arg_out &&
+		     !main->trusted_kernel && main->safety_policy == BPF_POLICY_SAFE;
 
 	if (native_realign) {
 		spill_offset = -16;
@@ -2198,13 +2200,19 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 	if (bpf_prog->aux->native_frame) {
 		native_depth = round_up(stack_depth, 8) + round_up(bpf_prog->aux->native_arg_out, 8);
 		for (int reg = 0; reg < 4; reg++)
-			native_depth += callee_regs_used[reg] ? 8 : 0;
+			saved_bytes += callee_regs_used[reg] ? 8 : 0;
+		native_depth += saved_bytes;
 		if (native_realign)
 			native_depth += spill_size;
 		/* Keep an aligned outgoing area with either parity of saved GPRs.
 		 * The prologue also handles a merely 8-byte-aligned native caller.
 		 */
 		native_depth = round_up(native_depth, 16);
+		/* With no outgoing arguments the saves can end at RSP. Keep
+		 * alignment padding below the locals and above the pushes.
+		 */
+		if (push_saves)
+			native_depth -= saved_bytes;
 	}
 	emit_prologue(&prog, image, native_depth + (native_realign ? 8 : 0),
 		      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
@@ -2229,6 +2237,8 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 			EMIT_mov(X86_REG_R12, BPF_REG_ARG_SP);
 			if (private_depth)
 				EMIT3_off32(0x49, 0x81, 0xC4, private_depth);
+		} else if (push_saves) {
+			push_callee_regs(&prog, callee_regs_used);
 		} else {
 			emit_native_frame_regs(&prog, callee_regs_used, stack_depth, native_fp, false);
 		}
@@ -3465,6 +3475,8 @@ emit_jmp:
 				if (native_realign) {
 					emit_native_frame_regs(&prog, callee_regs_used, 8, BPF_REG_ARG_FP, true);
 					emit_ldx(&prog, BPF_DW, X86_REG_R12, BPF_REG_ARG_FP, -8);
+				} else if (push_saves) {
+					pop_callee_regs(&prog, callee_regs_used);
 				} else {
 					emit_native_frame_regs(&prog, callee_regs_used, stack_depth, native_fp, true);
 				}
@@ -3476,7 +3488,11 @@ emit_jmp:
 				if (arena_vm_start)
 					pop_r12(&prog);
 			}
-			EMIT1(0xC9);         /* leave */
+			/* With no locals or padding, the pops already restored RSP. */
+			if (push_saves && !native_depth)
+				EMIT1(0x5D); /* pop rbp */
+			else
+				EMIT1(0xC9); /* leave */
 			bpf_prog->aux->ksym.fp_end = prog - temp;
 
 			emit_return_ctx(&prog, image + addrs[i - 1] + (prog - temp), ctx);
