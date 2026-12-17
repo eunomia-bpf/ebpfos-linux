@@ -2108,15 +2108,19 @@ static int emit_spectre_bhb_barrier(u8 **pprog, u8 *ip,
 	return 0;
 }
 
-/* Check the entire static section against the probe interval for every
- * possible CPU, including offline CPUs. The offsets are fixed at boot.
+/* Check core data and all static per-CPU areas against the probe interval.
+ * Include offline CPUs. The offsets are fixed at boot.
  */
-static bool percpu_probe_range(void)
+static bool resident_probe_range(void)
 {
 #ifdef CONFIG_SMP
 	unsigned long start = (unsigned long)__per_cpu_start;
 	unsigned long span = (unsigned long)__per_cpu_end - start;
 	int cpu;
+
+	if ((unsigned long)_sdata <= TASK_SIZE_MAX + PAGE_SIZE ||
+	    (unsigned long)_edata > VSYSCALL_ADDR)
+		return false;
 
 	for_each_possible_cpu(cpu) {
 		unsigned long base = start + per_cpu_offset(cpu);
@@ -2146,8 +2150,8 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 	const struct bpf_prog_aux *main = bpf_prog->aux->main_prog_aux ?: bpf_prog->aux;
 	bool split_probes = !ctx->aot && !bpf_prog->aux->native_image &&
 			    bpf_prog->aux->native_frame && bpf_native_func_entry(main->prog);
-	bool fixed_cpu_range = split_probes && env && !main->trusted_kernel && !bpf_prog->blinded &&
-			       main->safety_policy == BPF_POLICY_SAFE && percpu_probe_range();
+	bool fixed_range = split_probes && env && !main->trusted_kernel && !bpf_prog->blinded &&
+			   main->safety_policy == BPF_POLICY_SAFE && resident_probe_range();
 	int probe_tail = 0;
 	int ilen, proglen = 0;
 	u8 *ip, *prog = temp;
@@ -2846,12 +2850,13 @@ populate_extable:
 				u64 limit = TASK_SIZE_MAX + PAGE_SIZE - VSYSCALL_ADDR;
 				u8 *end_of_jmp;
 
-				if (fixed_cpu_range) {
+				if (fixed_range) {
+					u32 idx = bpf_prog->aux->subprog_start + i - 1;
 					const struct bpf_insn_aux_data *aux;
 
-					aux = &env->insn_aux_data[bpf_prog->aux->subprog_start + i - 1];
-					if (aux->percpu_load && !aux->non_percpu_load && !aux->probe_load &&
-					    aux->ptr_type == PTR_TO_BTF_ID)
+					aux = &env->insn_aux_data[idx];
+					if (aux->resident_load && !aux->nonresident_load &&
+					    !aux->probe_load && aux->ptr_type == PTR_TO_BTF_ID)
 						goto emit_load;
 				}
 
