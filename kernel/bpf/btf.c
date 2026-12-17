@@ -8514,6 +8514,19 @@ int btf_native_record_ro_size(struct btf *btf, const struct btf_type *fn,
  return 0;
 }
 
+/* Byte bounds describe ordinary data. They cannot establish a callable
+ * prototype, a different address space or an RCU lifetime.
+ */
+static bool btf_byte_span_ptr(const struct btf *btf, const struct btf_type *ptr)
+{
+	enum bpf_type_flag flags = 0;
+
+	if (!btf_type_is_ptr(ptr))
+		return false;
+	btf_pointer_flags(btf, ptr->type, &flags, NULL);
+	return !flags && !btf_type_is_func_proto(btf_type_skip_modifiers(btf, ptr->type, NULL));
+}
+
 /* Native classification only needs to know whether a pointer touches
  * the word. A safe read-only result needs one unambiguous pointer slot.
  */
@@ -8562,7 +8575,7 @@ static bool btf_result_pointer_slot(const struct btf *btf, const struct btf_type
 		off -= start;
 		t = next;
 	}
-	return !off;
+	return !off && btf_byte_span_ptr(btf, t);
 }
 
 /* Ordinary unread pointer inputs need no memory contract. Liveness is an
@@ -8797,7 +8810,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 
 		if (safe && (tag != ERR_PTR(-ENOENT) || kernel != ERR_PTR(-ENOENT)) &&
 		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
-		     !btf_type_is_ptr(btf_type_skip_modifiers(btf, t->type, NULL)))) {
+		     !btf_byte_span_ptr(btf, btf_type_skip_modifiers(btf, t->type, NULL)))) {
 			bpf_log(log, "safe policy: conflicting read-only result contract\n");
 			return -EACCES;
 		}
@@ -9093,10 +9106,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		}
 
 		if (is_global) {
-			btf_pointer_flags(btf, t->type, &pointer_flags, NULL);
-			if (safe && size_arg >= 0 &&
-			    (pointer_flags || btf_type_resolve_func_ptr(btf, args[i].type, NULL)))
-				goto bad_count;
+			if (size_arg < 0)
+				btf_pointer_flags(btf, t->type, &pointer_flags, NULL);
 			if (safe && sub->args[i].callback_count_mask &&
 			    (!sub->native_frame || tags || pointer_flags || read_only ||
 			     size_arg >= 0 || !btf_type_resolve_func_ptr(btf, args[i].type, NULL)))
@@ -9116,6 +9127,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				continue;
 			}
 			if (size_arg >= 0) {
+				if (safe && !btf_byte_span_ptr(btf, t))
+					goto bad_count;
 				sub->args[i].arg_type = ARG_PTR_TO_MEM | PTR_MAYBE_NULL;
 				if (tags & ARG_TAG_NONNULL)
 					sub->args[i].arg_type &= ~PTR_MAYBE_NULL;
