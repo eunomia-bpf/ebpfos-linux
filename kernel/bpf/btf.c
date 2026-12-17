@@ -8622,6 +8622,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				     struct bpf_verifier_log *log,
 				     struct bpf_verifier_env *env)
 {
+	bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
 	bool is_global = prog->aux->func_info_aux[subprog].linkage == BTF_FUNC_GLOBAL;
 	enum bpf_prog_type prog_type = prog->type;
 	struct btf *btf = prog->aux->btf;
@@ -8695,7 +8696,6 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 	{
 		const char *tag = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_mem:");
 		const char *kernel = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_mem:");
-		bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
 
 		if (safe && (tag != ERR_PTR(-ENOENT) || kernel != ERR_PTR(-ENOENT)) &&
 		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
@@ -8722,7 +8722,6 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		const char *null = btf_find_decl_tag_value(btf, fn_t, -1, "ret:null");
 		const char *tag = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_btf");
 		const struct btf_type *result = btf_type_skip_modifiers(btf, t->type, NULL);
-		bool safe = prog->aux->safety_policy == BPF_POLICY_SAFE;
 
 		if (safe && (null != ERR_PTR(-ENOENT) || tag != ERR_PTR(-ENOENT)) &&
 		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
@@ -8872,6 +8871,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 					goto bad_count;
 				has_scalar_max = true;
 			} else if (strncmp(tag, "offset:", 7) == 0) {
+				if (safe && has_btf_offset)
+					goto bad_offset;
 				if (kstrtou32(tag + 7, 10, &btf_offset))
 					return -EINVAL;
 				has_btf_offset = true;
@@ -8904,6 +8905,10 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		t = btf_type_by_id(btf, args[i].type);
 		while (btf_type_is_modifier(t))
 			t = btf_type_by_id(btf, t->type);
+		if (safe && has_btf_offset &&
+		    (!btf_type_is_ptr(t) || user_address || has_scalar_max ||
+		     (tags & ~ARG_TAG_NULLABLE) != ARG_TAG_TRUSTED))
+			goto bad_offset;
 		if ((size_arg >= 0 || sub->args[i].callback_count_mask) && !btf_type_is_ptr(t))
 			goto bad_count;
 		if (size_arg >= 0 && (user_address || has_btf_offset ||
@@ -8994,6 +8999,12 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 			kern_type_id = btf_global_arg_type(env, log, i, btf, t, &sub->args[i]);
 			if (kern_type_id < 0)
 				return kern_type_id;
+			/* Validate the contract even when a caller passes NULL. */
+			if (safe && has_btf_offset) {
+				ref_t = btf_type_by_id(sub->args[i].btf, kern_type_id);
+				if (!btf_type_is_struct(ref_t) || btf_offset >= ref_t->size)
+					goto bad_offset;
+			}
 			sub->args[i].arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED | pointer_flags;
 			if (tags & ARG_TAG_NULLABLE)
 				sub->args[i].arg_type |= PTR_MAYBE_NULL;
@@ -9132,6 +9143,9 @@ skip_pointer:
 
 	return 0;
 
+bad_offset:
+	bpf_log(log, "arg#%u has invalid record offset contract\n", i);
+	return -EACCES;
 bad_count:
 	bpf_log(log, "arg#%u has invalid count contract\n", i);
 	return -EACCES;
