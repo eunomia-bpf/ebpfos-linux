@@ -147,7 +147,7 @@ enum record_case {
 	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS,
 	RECORD_BOOL_RESULT, RECORD_WIDE_RESULT, RECORD_POINTER_RESULT,
 	RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
-	RECORD_READONLY_TASK, RECORD_READONLY_STORE,
+	RECORD_READONLY_TASK, RECORD_FORWARD_STORE, RECORD_READONLY_STORE,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
 	RECORD_SOURCE_CONFLICT, RECORD_OFFSET_CONFLICT, RECORD_RESULT_TYPE,
 	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_USER_FIELD, RECORD_HOOK_RESULT,
@@ -275,6 +275,11 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->partial = which == RECORD_PARTIAL || which == RECORD_HOOK_DATA;
 	skel->rodata->observe = which == RECORD_OBSERVE || which == RECORD_INTERIOR ||
 				which == RECORD_READONLY_TASK || which == RECORD_FIELD_READ;
+	if (which == RECORD_FORWARD_STORE) {
+		skel->rodata->account = true;
+		skel->rodata->observe = true;
+		skel->rodata->update = true;
+	}
 	skel->rodata->interior = which == RECORD_INTERIOR;
 	skel->rodata->root = which >= RECORD_ROOT;
 	skel->rodata->adjacent = which == RECORD_ADJACENT;
@@ -307,6 +312,7 @@ static void subtest_selected_record(enum record_case which)
 			[RECORD_ADDRESS] = "arg:address",
 			[RECORD_POINTER_MAX] = "arg:max:1",
 			[RECORD_READONLY_TASK] = "arg:readonly",
+			[RECORD_FORWARD_STORE] = "arg:readonly",
 			[RECORD_READONLY_STORE] = "arg:readonly",
 			[RECORD_RESULT_INDEX] = "ret:arg:4294967296:0",
 			[RECORD_RESULT_OFFSET] = "ret:arg_or_null:1:-2147483649",
@@ -476,6 +482,9 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_FIELD_READ) {
 		ASSERT_OK(err, "read-only field read");
 		ASSERT_HAS_SUBSTR(log, "in caller context: callback argument", "field reader");
+	} else if (which == RECORD_FORWARD_STORE) {
+		ASSERT_EQ(err, -EACCES, "forwarded read-only store");
+		ASSERT_HAS_SUBSTR(log, "write through a read-only BTF pointer", "forwarded permission");
 	} else if (which == RECORD_READONLY_STORE || which == RECORD_CALLEE_STORE ||
 		   which == RECORD_FIELD_STORE) {
 		ASSERT_EQ(err, -EACCES, "read-only store");
@@ -660,6 +669,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_POINTER_MAX);
 	if (test__start_subtest("read_only_trusted_task"))
 		subtest_selected_record(RECORD_READONLY_TASK);
+	if (test__start_subtest("store_to_forwarded_read_only_task"))
+		subtest_selected_record(RECORD_FORWARD_STORE);
 	if (test__start_subtest("store_to_read_only_task"))
 		subtest_selected_record(RECORD_READONLY_STORE);
 	if (test__start_subtest("store_to_read_only_callee_argument"))

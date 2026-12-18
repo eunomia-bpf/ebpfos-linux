@@ -39,6 +39,13 @@ __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 	return q->nr_queued;
 }
 
+__noinline NATIVE int read_deadline(struct task_struct *p __arg_trusted READ_ONLY)
+{
+	if (update)
+		p->se.vprot = p->se.deadline;
+	return p->se.deadline;
+}
+
 __noinline NATIVE int counted_hook(int (*hook)(void), unsigned int count,
 				   struct task_struct *p __arg_trusted READ_ONLY,
 				   u64 *field __arg_nonnull READ_ONLY)
@@ -86,7 +93,7 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 		return copy;
 	}
 	if (account && observe)
-		return p->se.vprot;
+		return p->se.vprot + read_deadline(p);
 
 	/* Keep the task live across the CPU selection. */
 	asm volatile("" : "+r"(p) :: "r0", "r1", "r2", "r3", "r4", "r5", "memory");
