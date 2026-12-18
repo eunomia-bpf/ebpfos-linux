@@ -38,6 +38,7 @@ struct ebpfos_counted_array {
 /* The resident entry and per-CPU word jointly authorize compare-exchange. */
 struct ebpfos_percpu_atomic {
 	const u64 __percpu *field;
+	const char *grant;
 	u32 entry_id;
 	struct ebpfos_percpu_atomic *next;
 };
@@ -136,13 +137,11 @@ struct ebpfos_borrow {
 	const char *entry_prefix;
 	/* A built-in caller can guarantee a live argument at a specific slot. */
 	bool (*live_arg)(unsigned long address, u32 index);
-	/* A live entry owner can expose a scalar subrecord under its lock. */
-	bool (*owner_write)(unsigned long address, u32 offset, u32 size);
 	const struct ebpfos_counted_array *array;
 	const struct ebpfos_percpu_clear *clear;
 	const struct ebpfos_record_lock *record_lock;
 	const struct ebpfos_member_read *member_read;
-	const struct ebpfos_record_field *entry_updates;
+	const struct ebpfos_record_field *entry_updates, *private_updates;
 	const struct ebpfos_member_slot *selected_slot;
 	const struct ebpfos_list_move *move;
 	const struct ebpfos_trace_contract *trace;

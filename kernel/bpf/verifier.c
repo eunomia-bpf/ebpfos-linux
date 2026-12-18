@@ -9421,37 +9421,66 @@ static const struct btf_type *resident_field_step(const struct btf_type *t, u64 
 /* A guard must stay immutable through every enclosing record. Derive
  * each spelling from the same resident offset, including embedded roots.
  */
-static bool resident_guard_field(u32 id, u32 offset, u32 size)
+static const struct btf_type *resident_guard_leaf(u32 id, u32 offset, u32 size)
 {
 	const struct btf_type *t = btf_type_by_id(btf_vmlinux, id);
 	u64 off = offset;
 
 	if (!t || !__btf_type_is_struct(t) || off + size > t->size)
-		return false;
+		return NULL;
 	while (__btf_type_is_struct(t)) {
 		char *path __free(kfree) = NULL;
 		const struct btf_type *leaf;
 		u64 pos;
 
 		if (!t->name_off)
-			return false;
+			return NULL;
 		t = resident_field_step(t, &off, size, &path);
 		if (!t)
-			return false;
+			return NULL;
 		pos = off;
 		leaf = t;
 		while (__btf_type_is_struct(leaf)) {
 			leaf = resident_field_step(leaf, &pos, size, &path);
 			if (!leaf)
-				return false;
+				return NULL;
 		}
 		if (parse_option_str(ebpfos_safe_writes, path))
-			return false;
+			return NULL;
 	}
 	while (btf_type_is_typedef(t))
 		t = btf_type_by_id(btf_vmlinux, t->type);
-	return !off && btf_type_is_int(t) && t->size == size && !btf_int_offset(t) &&
+	return off ? NULL : t;
+}
+
+static bool resident_guard_field(u32 id, u32 offset, u32 size)
+{
+	const struct btf_type *t = resident_guard_leaf(id, offset, size);
+
+	return t && btf_type_is_int(t) && t->size == size && !btf_int_offset(t) &&
 	       btf_int_bits(t) == size * BITS_PER_BYTE;
+}
+
+/* A borrowed pointer must still designate the registered object type. */
+static bool resident_guard_slot(u32 id, u32 offset, u32 target)
+{
+	const struct btf_type *slot = resident_guard_leaf(id, offset, sizeof(void *));
+
+	return slot && btf_type_is_ptr(slot) && slot->type == target;
+}
+
+/* The callback pins the allocation, not a replacement pointer. */
+static bool resident_percpu_slot(u32 id, u32 offset, u32 target)
+{
+	const struct btf_type *slot = resident_guard_leaf(id, offset, sizeof(void *));
+	enum bpf_type_flag flags = 0;
+	u32 pointee;
+
+	if (!slot || !btf_type_is_ptr(slot) || !target)
+		return false;
+	btf_pointer_flags(btf_vmlinux, slot->type, &flags, NULL);
+	return flags == MEM_PERCPU &&
+	       btf_type_skip_modifiers(btf_vmlinux, slot->type, &pointee) && pointee == target;
 }
 
 /* A registered grant must name the same leaf as the store. */
@@ -9495,17 +9524,20 @@ void __init ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule)
 }
 #endif
 
-static bool resident_percpu_atomic(struct bpf_prog *prog, int off)
+static bool resident_percpu_atomic(struct bpf_prog *prog, u32 layout, int off)
 {
 	struct bpf_prog_aux *aux = prog->aux;
 	const struct ebpfos_percpu_atomic *rule;
 
 	if (!bpf_native_func_entry(prog) || aux->attach_btf != btf_vmlinux ||
-	    !aux->attach_btf_id || aux->dst_prog || aux->trusted_kernel)
+	    !aux->attach_btf_id || aux->dst_prog || aux->trusted_kernel ||
+	    !layout || layout != ebpfos_percpu_layout(btf_vmlinux, 0))
 		return false;
 	for (rule = percpu_atomics; rule; rule = rule->next)
-		if (rule->entry_id == aux->attach_btf_id &&
-		    (unsigned long)rule->field - (unsigned long)__per_cpu_start == off) {
+		if (rule->entry_id == aux->attach_btf_id && rule->grant &&
+		    (unsigned long)rule->field - (unsigned long)__per_cpu_start == off &&
+		    ebpfos_nested_write_allowed(layout, off, sizeof(*rule->field),
+					    BTF_KIND_INT, rule->grant)) {
 			aux->ebpfos_resident_target = aux->attach_btf_id;
 			return true;
 		}
@@ -9697,8 +9729,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	 * A field grant cannot borrow the caller's preemption protection.
 	 */
 	if (cpu) {
-		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1 ||
-			       !resident_percpu_atomic(env->prog, off)))
+		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1))
 			return false;
 	} else if (reg->resident_path != RESIDENT_OWNER_CPU && !is_trusted_reg(reg) && !local_counter) {
 		return false;
@@ -9720,6 +9751,9 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	    (!env->ops->btf_struct_access ||
 	     env->ops->btf_struct_access(env->prog, &env->log, reg, off, size)))
 		return false;
+
+	if (cpu_atomic)
+		return resident_percpu_atomic(env->prog, reg->btf_id, off);
 
 	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
 	if (!type || !__btf_type_is_struct(type) || !type->name_off)
@@ -9748,10 +9782,9 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		return !count || check_native_preempt_pair(env);
 	}
 	if (resident_owner_write(env, reg, off, size))
-		return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT, NULL);
-	return (cpu_atomic || env->prog->type == BPF_PROG_TYPE_STRUCT_OPS) &&
-	       ebpfos_nested_write_allowed(reg->btf_id, off, size,
-					   cpu_atomic ? BTF_KIND_INT : BTF_KIND_ARRAY, NULL);
+		return true;
+	return env->prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
+	       ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_ARRAY, NULL);
 }
 
 static struct ebpfos_borrow *resident_borrows __ro_after_init;
@@ -9877,6 +9910,16 @@ resident_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *src, int
 	return resident_rule_at(env, src, off, false);
 }
 
+static bool resident_update_allowed(const struct ebpfos_record_field *field,
+				    u32 id, int off, int size)
+{
+	for (; field->grant; field++)
+		if (field->offset == off && field->size == size)
+			return ebpfos_nested_write_allowed(id, off, size, BTF_KIND_INT,
+							    field->grant);
+	return false;
+}
+
 /* A field request identifies the writer. Only the entry's subsystem
  * can identify a locked owner. Retain its exact argument and BTF root
  * through a direct private call, and check the full field path separately.
@@ -9901,11 +9944,13 @@ static bool resident_owner_write(struct bpf_verifier_env *env,
 	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
 	entry = kallsyms_lookup_name(aux->attach_func_name);
 	for (rule = resident_borrows; rule; rule = rule->next)
-		if (rule->owner_write && rule->live_arg && !rule->callback &&
+		if (rule->private_updates && rule->live_arg && !rule->callback &&
+		    rule->clear && rule->clear->entry == entry &&
 		    (!rule->entry_prefix || str_has_prefix(aux->attach_func_name, rule->entry_prefix)) &&
 		    *rule->owner_id == reg->btf_id && rule->owner_size == type->size &&
-		    rule->live_arg(entry, reg->resident_arg) && rule->owner_write(entry, off, size))
-			return true;
+		    rule->live_arg(entry, reg->resident_arg))
+			return resident_update_allowed(rule->private_updates, reg->btf_id,
+						       off, size);
 	return false;
 }
 
@@ -9924,7 +9969,6 @@ static bool resident_entry_update(struct bpf_verifier_env *env,
 {
 	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
 	const struct bpf_prog_aux *aux = env->prog->aux;
-	const struct ebpfos_record_field *field;
 	const struct ebpfos_borrow *rule;
 
 	if (env->cur_state->curframe || env->cur_state->active_locks ||
@@ -9939,11 +9983,7 @@ static bool resident_entry_update(struct bpf_verifier_env *env,
 	    rule->clear->entry != kallsyms_lookup_name(aux->attach_func_name) ||
 	    !resident_cpu_field(rule, reg))
 		return false;
-	for (field = rule->entry_updates; field->grant; field++)
-		if (field->offset == off && field->size == size)
-			return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT,
-							    field->grant);
-	return false;
+	return resident_update_allowed(rule->entry_updates, reg->btf_id, off, size);
 }
 
 /* A bounded CPU alone does not identify the locked instance. Require a
@@ -10379,7 +10419,9 @@ static void resident_member_load(struct bpf_verifier_env *env,
 		    !rule->live_arg(entry, src->resident_arg) ||
 		    (unsigned long)read->slot - (unsigned long)__per_cpu_start != off)
 			continue;
-		if (!*read->container || read->word_off > INT_MAX || read->member_off > INT_MAX ||
+		if (src->btf_id != ebpfos_percpu_layout(btf_vmlinux, 0) ||
+		    !resident_guard_slot(src->btf_id, off, dst->btf_id) ||
+		    !*read->container || read->word_off > INT_MAX || read->member_off > INT_MAX ||
 		    !btf_struct_ids_match(&env->log, btf_vmlinux, *read->container,
 					  read->member_off, btf_vmlinux, dst->btf_id, false) ||
 		    !btf_int_word_field(btf_vmlinux, *read->container, read->word_off, sizeof(u64)))
@@ -10416,7 +10458,10 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 		const struct ebpfos_counted_array *a = rule->array;
 
 		if (src->resident_path != RESIDENT_FIELD ||
-		    env->prog->insnsi[env->insn_idx].off != off ||
+		    env->prog->insnsi[env->insn_idx].off != off)
+			return false;
+		/* A positive count covers only the array published with it. */
+		if (!resident_guard_slot(src->btf_id, off, id) ||
 		    !resident_guard_field(src->btf_id, a->count_off, sizeof(u32)) ||
 		    !resident_counted_array(env, id, a))
 			return false;
@@ -10863,7 +10908,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		    env->prog->insnsi[env->insn_idx].code == (BPF_LDX | BPF_MEM | BPF_DW)) {
 			const struct ebpfos_borrow *rule = resident_rule(env, &source, off);
 
-			if (rule && rule->percpu && rule->target_id && btf_id == *rule->target_id)
+			if (rule && rule->percpu && rule->target_id && btf_id == *rule->target_id &&
+			    resident_percpu_slot(source.btf_id, off, btf_id))
 				regs[value_regno].resident_path = RESIDENT_PERCPU;
 		}
 		if (regs[value_regno].type == SCALAR_VALUE) {
