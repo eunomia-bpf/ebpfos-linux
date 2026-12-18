@@ -10463,12 +10463,19 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	if (!rule || !rule->target_id || rule->percpu)
 		return false;
 	if (rule->entry_prefix) {
-		if (kind != PTR_TO_MEM)
+		/* Only an immutable void pointer can take its concrete
+		 * type from the registered entry.
+		 */
+		if (kind != PTR_TO_MEM || rule->array || !resident_guard_slot(src->btf_id, off, 0))
 			return false;
 		id = *rule->target_id;
 		if (!btf_type_by_id(btf_vmlinux, id)->size)
 			return false;
 	} else if (kind != PTR_TO_BTF_ID || id != *rule->target_id) {
+		return false;
+	} else if (src->resident_path == RESIDENT_FIELD &&
+		   !resident_guard_slot(src->btf_id, off, id)) {
+		/* A borrowed parent cannot pin a replaceable child. */
 		return false;
 	}
 	if (rule->callback && !resident_callback_slot(src->btf_id, off, id, flags))
@@ -10480,8 +10487,7 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 		    env->prog->insnsi[env->insn_idx].off != off)
 			return false;
 		/* A positive count covers only the array published with it. */
-		if (!resident_guard_slot(src->btf_id, off, id) ||
-		    !resident_guard_field(src->btf_id, a->count_off, sizeof(u32)) ||
+		if (!resident_guard_field(src->btf_id, a->count_off, sizeof(u32)) ||
 		    !resident_counted_array(env, id, a))
 			return false;
 	}
