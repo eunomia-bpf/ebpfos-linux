@@ -14650,11 +14650,10 @@ static int native_record_arg(struct bpf_verifier_env *env, struct btf *btf,
 	bool safe = env->prog->aux->safety_policy == BPF_POLICY_SAFE;
 	u32 reg_index = 0;
 
-	/* Scalar aggregates may contain padding. A wide integer has a
-	 * defined high word even when the entire argument is on the stack.
+	/* Under safe, a record declaration cannot supply the caller's
+	 * stack contents. Check each occupied word just as for registers.
 	 */
-	if (scalar && arg->reg < 0 &&
-	    (!safe || !btf_type_is_scalar(btf_type_skip_modifiers(btf, arg->type_id, NULL))))
+	if (!safe && scalar && arg->reg < 0)
 		return 0;
 
 	for (u32 offset = 0; offset < arg->size; offset += BPF_REG_SIZE) {
@@ -14680,7 +14679,8 @@ static int native_record_arg(struct bpf_verifier_env *env, struct btf *btf,
 		}
 		if (err)
 			return err;
-		if (!safe || !scalar)
+		if (!safe || (!scalar && !btf_type_is_scalar_region(btf, arg->type_id,
+								 offset, bytes)))
 			continue;
 		reg = &cur_regs(env)[regno];
 		if (reg->type != SCALAR_VALUE) {
@@ -14689,8 +14689,11 @@ static int native_record_arg(struct bpf_verifier_env *env, struct btf *btf,
 		}
 		/* The declared maximum fits in the low word. */
 		if (info && info->has_scalar_max) {
-			if (reg->umax_value > (offset ? 0 : info->scalar_max))
+			if (reg->umax_value > (offset ? 0 : info->scalar_max)) {
+				verbose(env, "safe policy: native argument exceeds maximum at byte %u\n",
+					offset);
 				return -EACCES;
+			}
 			err = mark_chain_precision(env, regno);
 			if (err)
 				return err;

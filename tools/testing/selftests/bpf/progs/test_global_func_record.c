@@ -10,6 +10,7 @@ struct __percpu_layout___local {
 } __attribute__((preserve_access_index));
 
 extern struct __percpu_layout___local __percpu_area __ksym;
+const volatile unsigned int wide;
 const volatile bool shifted, update, root, adjacent, other, unchecked, account, install;
 const volatile bool local_slot, queue, partial, observe, interior, weight, weighted_time, unguarded;
 extern void __dequeue_entity(struct cfs_rq *q, struct sched_entity *se) __ksym __weak;
@@ -50,12 +51,19 @@ __noinline NATIVE int counted_hook(int (*hook)(void), unsigned int count,
 	return count && hook;
 }
 
+__noinline NATIVE int bounded_wide(unsigned __int128 value __attribute__((btf_decl_tag("arg:max:4"))))
+{
+	return (int)value + (int)(value >> 64);
+}
+
 SEC("component/set_next_task_fair")
 NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 			      struct task_struct *p __arg_trusted, bool first)
 {
 	struct __percpu_layout___local *area;
 
+	if (wide)
+		return bounded_wide(((unsigned __int128)(wide - 1) << 64) | 3);
 	if (queue)
 		return rq->cpu + counted_hook(partial ? (void *)p : NULL, 0, p, &p->se.vprot);
 	if (partial) {
