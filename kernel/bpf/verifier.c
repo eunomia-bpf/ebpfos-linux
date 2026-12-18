@@ -21141,7 +21141,7 @@ static bool resident_cpu_guard(struct bpf_verifier_env *env,
 	return rule && resident_cpu_field(rule, owner);
 }
 
-/* A second call or a back edge across the call could repeat the effect. */
+/* A guarded effect must have one call site and cannot be repeated. */
 static bool resident_call_guard(struct bpf_verifier_env *env,
 				const struct ebpfos_guarded_call *rule)
 {
@@ -21162,15 +21162,16 @@ static bool resident_call_guard(struct bpf_verifier_env *env,
 	}
 	if (*site)
 		return *site == pc;
+	/* A cold block can jump back over the call without reaching it.
+	 * Require the verifier's acyclic singleton, including no self-edge.
+	 */
+	if (!env->scc_info || env->insn_aux_data[pc].scc)
+		return false;
 	for (i = pc + 1; i < env->subprog_info[1].start; i++) {
 		u8 code = p[i].code;
 
-		if (BPF_CLASS(code) != BPF_JMP && BPF_CLASS(code) != BPF_JMP32)
-			continue;
-		if (BPF_OP(code) == BPF_CALL || BPF_OP(code) == BPF_EXIT)
-			continue;
-		if ((BPF_OP(code) == BPF_JA && BPF_SRC(code) == BPF_X) ||
-		    i + 1 + bpf_jmp_offset(&p[i]) <= pc)
+		if ((BPF_CLASS(code) == BPF_JMP || BPF_CLASS(code) == BPF_JMP32) &&
+		    BPF_OP(code) == BPF_JA && BPF_SRC(code) == BPF_X)
 			return false;
 	}
 	*site = pc;
