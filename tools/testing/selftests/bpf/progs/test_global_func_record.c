@@ -11,6 +11,7 @@ struct __percpu_layout___local {
 
 extern struct __percpu_layout___local __percpu_area __ksym;
 const volatile unsigned int wide;
+const volatile bool pointer_result;
 const volatile bool shifted, update, root, adjacent, other, unchecked, account, install;
 const volatile bool local_slot, queue, partial, observe, interior, weight, weighted_time, unguarded;
 extern void __dequeue_entity(struct cfs_rq *q, struct sched_entity *se) __ksym __weak;
@@ -53,6 +54,11 @@ __noinline NATIVE int counted_hook(int (*hook)(void), unsigned int count,
 
 __noinline NATIVE int bounded_wide(unsigned __int128 value __attribute__((btf_decl_tag("arg:max:4"))))
 {
+	/* A two-word native return also supplies R3. */
+	if (pointer_result)
+		asm volatile("r3 = r10" ::: "r3");
+	else
+		asm volatile("r3 = 0" ::: "r3");
 	return (int)value + (int)(value >> 64);
 }
 
@@ -126,6 +132,12 @@ NATIVE int update_rq_clock(struct rq *rq __arg_trusted)
 	/* CPU zero is in range but need not own this runqueue. */
 	sched_clock_cpu(0);
 	return 0;
+}
+
+SEC("?component/bpf_fentry_test1")
+NATIVE __u8 narrow_result(int value)
+{
+	return value;
 }
 
 SEC("?fentry/bpf_fentry_test9")

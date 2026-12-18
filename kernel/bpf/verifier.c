@@ -14536,6 +14536,12 @@ static u32 native_scalar_bits(const struct btf_type *type, bool *sign)
  return bits && bits <= type->size * 8 ? bits : 0;
 }
 
+static bool native_bool_result(const struct btf_type *type)
+{
+	return type && btf_type_is_int(type) && type->size == 1 &&
+	       (btf_int_encoding(type) & BTF_INT_BOOL);
+}
+
 /* Native scalar results define AL, AX or EAX, independently of promoted
  * argument conventions. Non-byte-width values and records retain prior rules.
  */
@@ -14579,12 +14585,11 @@ static void mark_native_scalar_result(struct bpf_verifier_env *env, const struct
  struct bpf_reg_state *reg = &cur_regs(env)[BPF_REG_0];
 
  u32 bytes = native_scalar_result_bytes(type);
- bool sign;
 
  if (!env->subprog_info[cur_func(env)->subprogno].native_frame || bytes == 8)
   return;
  mark_native_result_prefix(env, BPF_REG_0, bytes);
- if (native_scalar_bits(type, &sign) == 1) {
+ if (native_bool_result(type)) {
   reg->var_off = tnum_range(0, 1);
   reg->umax_value = reg->u32_max_value = 1;
   reg->smax_value = reg->s32_max_value = 1;
@@ -14886,35 +14891,37 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	if (!type_may_be_null(arg->arg_type) &&
 	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
 		return -EACCES;
-	/* A callback prototype cannot turn data into a function pointer.
-	 * Keep the actual target and its null state for the callee body.
+	/* A scalar can satisfy a nullable pointer contract only as zero.
+	 * Preserve that fact across state pruning. Memory arguments still
+	 * need their extent checks, including a separate byte count.
 	 */
+	if (reg->type == SCALAR_VALUE) {
+		int err;
+
+		if (!bpf_register_is_null(reg))
+			return -EACCES;
+		err = mark_chain_precision(env, regno);
+		if (err || base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID)
+			return err;
+	}
+	/* Global type matching strips address spaces. Check them first. */
+	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
+	    ((arg->arg_type ^ reg->type) & (MEM_USER | MEM_PERCPU)))
+		return -EACCES;
+	/* Keep the actual callback target for the callee body. */
 	if (native_callback_arg(arg)) {
-		if (bpf_register_is_null(reg))
-			return mark_chain_precision(env, regno);
 		if (base_type(reg->type) != PTR_TO_BTF_FUNC ||
 		    reg->type & (PTR_UNTRUSTED | MEM_USER | MEM_PERCPU) ||
 		    !tnum_equals_const(reg->var_off, 0))
 			return -EACCES;
+		return 0;
 	}
-	/* Global BTF matching compares the underlying types after removing
-	 * address spaces. Prove the qualifiers before using that summary.
-	 * A literal NULL has no address space.
-	 */
-	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
-	    !bpf_register_is_null(reg) &&
-	    ((arg->arg_type ^ reg->type) & (MEM_USER | MEM_PERCPU)))
-		return -EACCES;
 	/* An independent entry receives PTR_TRUSTED without the caller's
 	 * reference identity or RCU scope. Prove that trust at the call.
-	 * Callback targets are checked in the caller's context above.
 	 */
-	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
-	    (arg->arg_type & PTR_TRUSTED) && !native_callback_arg(arg)) {
+	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID && (arg->arg_type & PTR_TRUSTED)) {
 		u32 offset = arg->btf_offset;
 
-		if (bpf_register_is_null(reg))
-			return mark_chain_precision(env, regno);
 		if (!(reg->type & PTR_TRUSTED) || reg->ref_obj_id ||
 		    (reg->type & (MEM_RCU | NON_OWN_REF)))
 			return -EACCES;
@@ -25692,6 +25699,27 @@ static int check_nullable_result(struct bpf_verifier_env *env,
 	return -EACCES;
 }
 
+static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux);
+
+/* A native entry can carry an address in an integer return slot. Only
+ * the resident prototype can identify a pointer to a const scalar.
+ */
+static u32 resident_const_result_size(const struct bpf_prog_aux *aux)
+{
+	const struct btf_type *t = ebpfos_entry_proto(aux);
+
+	if (!t)
+		return 0;
+	t = btf_type_skip_modifiers(aux->attach_btf, t->type, NULL);
+	if (!t || !btf_type_is_ptr(t))
+		return 0;
+	t = btf_type_by_id(aux->attach_btf, t->type);
+	if (!t || BTF_INFO_KIND(t->info) != BTF_KIND_CONST)
+		return 0;
+	t = btf_type_by_id(aux->attach_btf, t->type);
+	return t && btf_type_is_scalar(t) ? t->size : 0;
+}
+
 static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 {
 	struct bpf_func_state *frame = cur_func(env);
@@ -25750,6 +25778,34 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 					reg_type_str(env, reg->type));
 				return -EINVAL;
 			}
+			continue;
+		}
+		if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+			continue;
+		if (!frame->subprogno && count == 1 && result && btf_type_is_int(result) &&
+		    result->size == BPF_REG_SIZE) {
+			u32 size = resident_const_result_size(env->prog->aux);
+
+			if (size) {
+				if (bpf_register_is_null(reg))
+					return mark_chain_precision(env, regno);
+				return check_readonly_byte_result(env, regno, size, false);
+			}
+		}
+		/* Callers receive an unknown scalar for each remaining word. */
+		if (reg->type != SCALAR_VALUE) {
+			verbose(env, "safe policy: non-scalar result in R%u\n", regno);
+			return -EACCES;
+		}
+		/* Callers narrow a native boolean to 0..1. Prove the returned
+		 * byte at every exit without constraining the upper bytes.
+		 */
+		if (native_bool_result(result)) {
+			if (!tnum_in(tnum_range(0, 1), tnum_cast(reg->var_off, 1))) {
+				verbose(env, "safe policy: invalid native boolean result\n");
+				return -EACCES;
+			}
+			return mark_chain_precision(env, regno);
 		}
 	}
 	return 0;
@@ -27882,6 +27938,27 @@ static int ebpfos_check_entry_slots(struct bpf_verifier_env *env,
 		verbose(env, "safe policy: incompatible resident entry frame\n");
 		return -EACCES;
 	}
+	/* Each word read by the resident caller needs a matching return
+	 * register with at least that many defined bytes. A void caller
+	 * makes no use of the entry's return registers.
+	 */
+	if (resident.result_buffer) {
+		if (entry->args[0].size != resident.args[0].size)
+			goto bad_result;
+	} else if (resident.result_words) {
+		const struct btf_type *result = native_subprog_result_type(env, 0);
+		const struct btf_type *target = btf_type_by_id(aux->attach_btf, proto->type);
+		u32 supplied, required;
+
+		if (!result || !target || entry->result_word_mask != resident.result_word_mask ||
+		    IS_ERR(btf_resolve_size(aux->btf, result, &supplied)) ||
+		    IS_ERR(btf_resolve_size(aux->attach_btf, target, &required)))
+			goto bad_result;
+		for (u32 i = 0; i < resident.result_words; i++)
+			if (bpf_native_result_bytes(entry, supplied, i) <
+			    bpf_native_result_bytes(&resident, required, i))
+				goto bad_result;
+	}
 	/* An ellipsis alone promises no inputs. A typed tail also needs
 	 * the same starting register and stack position as its caller.
 	 */
@@ -27910,6 +27987,10 @@ static int ebpfos_check_entry_slots(struct bpf_verifier_env *env,
 		}
 	}
 	return 0;
+
+bad_result:
+	verbose(env, "safe policy: incompatible resident result layout\n");
+	return -EACCES;
 }
 
 /* The native caller defines the promoted low word. A subword range
