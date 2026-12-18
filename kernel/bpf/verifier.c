@@ -10911,32 +10911,6 @@ static int check_stack_access_within_bounds(
 		max_off = reg->smax_value + off + access_size;
 	}
 
-	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
-	    env->subprog_info[state->subprogno].native_frame) {
-		const struct bpf_subprog_info *sub = &env->subprog_info[state->subprogno];
-		s64 low = -sub->native_local_stack, high = 0;
-
-		/* Adjacent verifier slots can have different physical bases.
-		 * Rounding reserves slots, it does not grant access to padding.
-		 */
-		if (reg->native_stack_region) {
-			low -= round_up(sub->native_arg_out, 8);
-			high = low + sub->native_arg_out;
-			if (reg->native_stack_region >= 2) {
-				low -= round_up(sub->native_arg_in, 8);
-				high = low + sub->native_arg_in;
-				if (reg->native_stack_region == 3) {
-					low -= round_up(sub->native_abi.args[0].size, 8);
-					high = low + sub->native_abi.args[0].size;
-				}
-			}
-		}
-		if (min_off < low || max_off > high) {
-			verbose(env, "safe policy: R%d access outside native stack region %u\n",
-				regno, reg->native_stack_region);
-			return -EACCES;
-		}
-	}
 	err = check_stack_slot_within_bounds(env, min_off, state, type);
 	if (!err && max_off > 0)
 		err = -EINVAL; /* out of stack access into non-negative offsets */
@@ -10958,6 +10932,33 @@ static int check_stack_access_within_bounds(
 				err_extra, regno, tn_buf, off, access_size);
 		}
 		return err;
+	}
+
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    env->subprog_info[state->subprogno].native_frame) {
+		const struct bpf_subprog_info *sub = &env->subprog_info[state->subprogno];
+		s64 low = -sub->native_local_stack, high = 0;
+
+		/* Adjacent verifier slots can have different physical bases.
+		 * Rounding reserves slots without granting access to padding.
+		 */
+		if (reg->native_stack_region) {
+			low -= round_up(sub->native_arg_out, 8);
+			high = low + sub->native_arg_out;
+			if (reg->native_stack_region >= 2) {
+				low -= round_up(sub->native_arg_in, 8);
+				high = low + sub->native_arg_in;
+				if (reg->native_stack_region == 3) {
+					low -= round_up(sub->native_abi.args[0].size, 8);
+					high = low + sub->native_abi.args[0].size;
+				}
+			}
+		}
+		if (min_off < low || max_off > high) {
+			verbose(env, "safe policy: R%d access outside native stack region %u\n",
+				regno, reg->native_stack_region);
+			return -EACCES;
+		}
 	}
 
 	/* Note that there is no stack access with offset zero, so the needed stack
