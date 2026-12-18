@@ -151,7 +151,8 @@ enum record_case {
 	RECORD_HOOK_ALIAS, RECORD_HOOK_OFFSET, RECORD_USER_ALIAS, RECORD_PERCPU_RESULT,
 	RECORD_SHIFTED,
 	RECORD_SIGNED_COUNT, RECORD_DATA_COUNT, RECORD_SIGNED_SPAN, RECORD_HOOK_SPAN,
-	RECORD_USER_SPAN, RECORD_OPTIONAL_HOOK, RECORD_CALLEE_STORE, RECORD_HOOK_DATA,
+	RECORD_USER_SPAN, RECORD_OPTIONAL_HOOK, RECORD_CALLEE_STORE,
+	RECORD_FIELD_READ, RECORD_FIELD_STORE, RECORD_HOOK_DATA,
 	RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
@@ -237,7 +238,7 @@ static void subtest_selected_record(enum record_case which)
 	}
 	skel->rodata->local_slot = which == RECORD_LOCAL_SLOT;
 	skel->rodata->shifted = which == RECORD_SHIFTED;
-	skel->rodata->update = which == RECORD_UPDATE;
+	skel->rodata->update = which == RECORD_UPDATE || which == RECORD_FIELD_STORE;
 	skel->rodata->unguarded = which == RECORD_UNGUARDED;
 	skel->rodata->weight = which == RECORD_WEIGHT;
 	skel->rodata->weighted_time = which == RECORD_WEIGHTED_TIME;
@@ -248,7 +249,7 @@ static void subtest_selected_record(enum record_case which)
 			      (which >= RECORD_SIGNED_COUNT && which <= RECORD_HOOK_DATA);
 	skel->rodata->partial = which == RECORD_PARTIAL || which == RECORD_HOOK_DATA;
 	skel->rodata->observe = which == RECORD_OBSERVE || which == RECORD_INTERIOR ||
-				which == RECORD_READONLY_TASK;
+				which == RECORD_READONLY_TASK || which == RECORD_FIELD_READ;
 	skel->rodata->interior = which == RECORD_INTERIOR;
 	skel->rodata->root = which >= RECORD_ROOT;
 	skel->rodata->adjacent = which == RECORD_ADJACENT;
@@ -418,9 +419,13 @@ static void subtest_selected_record(enum record_case which)
 		ASSERT_HAS_SUBSTR(log, "arg#1 has conflicting argument contracts", "task contract");
 	} else if (which == RECORD_READONLY_TASK) {
 		ASSERT_OK(err, "read-only task read");
-	} else if (which == RECORD_READONLY_STORE || which == RECORD_CALLEE_STORE) {
+	} else if (which == RECORD_FIELD_READ) {
+		ASSERT_OK(err, "read-only field read");
+		ASSERT_HAS_SUBSTR(log, "in caller context: callback argument", "field reader");
+	} else if (which == RECORD_READONLY_STORE || which == RECORD_CALLEE_STORE ||
+		   which == RECORD_FIELD_STORE) {
 		ASSERT_EQ(err, -EACCES, "read-only store");
-		if (which == RECORD_CALLEE_STORE)
+		if (which != RECORD_READONLY_STORE)
 			ASSERT_HAS_SUBSTR(log, "in caller context: callback argument", "callee");
 		ASSERT_HAS_SUBSTR(log, "write through a read-only BTF pointer", "task permission");
 	} else if (which >= RECORD_RESULT_INDEX && which <= RECORD_RESULT_TYPE) {
@@ -587,6 +592,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_READONLY_STORE);
 	if (test__start_subtest("store_to_read_only_callee_argument"))
 		subtest_selected_record(RECORD_CALLEE_STORE);
+	if (test__start_subtest("read_only_field_argument"))
+		subtest_selected_record(RECORD_FIELD_READ);
+	if (test__start_subtest("store_to_read_only_field_argument"))
+		subtest_selected_record(RECORD_FIELD_STORE);
 	if (test__start_subtest("overflow_result_index"))
 		subtest_selected_record(RECORD_RESULT_INDEX);
 	if (test__start_subtest("overflow_result_offset"))
