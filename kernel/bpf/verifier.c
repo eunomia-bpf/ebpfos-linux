@@ -14647,14 +14647,23 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
  */
 static u32 native_scalar_bits(const struct btf_type *type, bool *sign)
 {
- u32 encoding, bits;
+	u32 encoding, bits;
 
- if (!type || !btf_type_is_scalar(type) || !type->size || type->size > 8)
-  return 0;
- encoding = btf_type_is_int(type) ? btf_int_encoding(type) : 0;
- bits = encoding & BTF_INT_BOOL ? 1 : btf_type_is_int(type) ? btf_int_bits(type) : type->size * 8;
- *sign = btf_type_is_int(type) ? encoding & BTF_INT_SIGNED : btf_type_kflag(type);
- return bits && bits <= type->size * 8 ? bits : 0;
+	if (!type || !type->size || type->size > sizeof(u64))
+		return 0;
+	/* ENUM64 describes the enumerators. Both encodings use the
+	 * declared storage width and kind flag for the native C value.
+	 */
+	if (btf_is_any_enum(type)) {
+		*sign = btf_type_kflag(type);
+		return type->size * BITS_PER_BYTE;
+	}
+	if (!btf_type_is_int(type))
+		return 0;
+	encoding = btf_int_encoding(type);
+	bits = encoding & BTF_INT_BOOL ? 1 : btf_int_bits(type);
+	*sign = encoding & BTF_INT_SIGNED;
+	return bits <= type->size * BITS_PER_BYTE ? bits : 0;
 }
 
 static bool native_bool_result(const struct btf_type *type)
