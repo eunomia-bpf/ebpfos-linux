@@ -15048,14 +15048,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			continue;
 
 		if (arg->arg_type == ARG_DONTCARE &&
-		    (env->prog->aux->func_info_aux[subprog].unused_arg_mask & BIT_ULL(i))) {
-			/* Observers can copy raw argument bits through tracing helpers.
-			 * Omit the memory capability, not definite initialization.
-			 */
-			ret = check_reg_arg(env, location ? bpf_arg_regno(location->reg) : regno,
-					    SRC_OP);
+		    (env->prog->aux->func_info_aux[subprog].unused_arg_mask & BIT_ULL(i)))
 			continue;
-		}
 
 		if (location) {
 			const struct btf_type *type;
@@ -15543,6 +15537,15 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 				struct bpf_func_state *frame;
 				s64 off;
 
+				/* Tracing can observe even an unread pointer argument.
+				 * Check its physical register before either call path.
+				 */
+				if (sub->args[i].arg_type == ARG_DONTCARE &&
+				    (env->prog->aux->func_info_aux[subprog].unused_arg_mask & BIT_ULL(i))) {
+					err = check_reg_arg(env, regno, SRC_OP);
+					if (err && env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+						return err;
+				}
 				if (reg->type != PTR_TO_STACK || !tnum_is_const(reg->var_off))
 					continue;
 				frame = bpf_func(env, reg);
