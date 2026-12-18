@@ -142,7 +142,8 @@ enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_WIDE_BOOL, RECORD_PARTIAL_INT,
-	RECORD_CHAR, RECORD_CHAR_EXCESS, RECORD_NARROW_RESULT, RECORD_RESIDENT_BOOL,
+	RECORD_CHAR, RECORD_CHAR_EXCESS, RECORD_POINTER_WORD,
+	RECORD_NARROW_RESULT, RECORD_RESIDENT_BOOL,
 	RECORD_RESIDENT_NULL, RECORD_RESIDENT_ADDRESS, RECORD_LOCAL_SLOT,
 	RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
 	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS,
@@ -411,9 +412,9 @@ static void subtest_selected_record(enum record_case which)
 	if (which == RECORD_RESIDENT_NULL || which == RECORD_RESIDENT_ADDRESS) {
 		skel->rodata->pointer_result = which == RECORD_RESIDENT_ADDRESS;
 		prog = skel->progs.bpf_fexit_test_ret_ppfile;
-	} else if (which == RECORD_CHAR || which == RECORD_CHAR_EXCESS) {
-		target = "bpf_fentry_test1";
-		skel->rodata->wide = which == RECORD_CHAR ? 127 : 256;
+	} else if (which >= RECORD_CHAR && which <= RECORD_POINTER_WORD) {
+		target = which == RECORD_POINTER_WORD ? "bpf_fentry_test7" : "bpf_fentry_test3";
+		skel->rodata->wide = which == RECORD_CHAR_EXCESS ? 256 : 127;
 		prog = skel->progs.promoted_char;
 	} else if (which == RECORD_FIXED_CPU) {
 		prog = skel->progs.update_rq_clock;
@@ -489,6 +490,10 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_CHAR_EXCESS) {
 		ASSERT_EQ(err, -EACCES, "wide character");
 		ASSERT_HAS_SUBSTR(log, "arg#1 outside native scalar range", "resident character range");
+	} else if (which == RECORD_POINTER_WORD) {
+		ASSERT_EQ(err, -EACCES, "pointer as integer");
+		ASSERT_HAS_SUBSTR(log, "arg#0 does not match resident scalar range",
+				  "scalar input");
 	} else if (which == RECORD_NARROW_RESULT) {
 		ASSERT_EQ(err, -EACCES, "short return");
 		ASSERT_HAS_SUBSTR(log, "incompatible resident result layout", "resident result");
@@ -672,6 +677,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_CHAR);
 	if (test__start_subtest("wide_character"))
 		subtest_selected_record(RECORD_CHAR_EXCESS);
+	if (test__start_subtest("pointer_as_integer"))
+		subtest_selected_record(RECORD_POINTER_WORD);
 	if (test__start_subtest("narrow_entry_result"))
 		subtest_selected_record(RECORD_NARROW_RESULT);
 	if (test__start_subtest("resident_boolean_result"))

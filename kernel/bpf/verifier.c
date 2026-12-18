@@ -28182,8 +28182,9 @@ bad_result:
 	return -EACCES;
 }
 
-/* The native caller defines the promoted low word. A subword range
- * needs matching signedness, and a full register needs a full-width input.
+/* Any promoted scalar supplies a low word, but a pointer or record
+ * in the same slot is not an integer argument. Narrower ranges need
+ * matching signedness and a full register needs a full-width input.
  */
 static bool ebpfos_entry_scalar_matches(const struct bpf_prog_aux *aux, u32 index,
 					 u32 bits, bool sign)
@@ -28191,12 +28192,15 @@ static bool ebpfos_entry_scalar_matches(const struct bpf_prog_aux *aux, u32 inde
 	const struct btf_type *proto = ebpfos_entry_proto(aux);
 	const struct btf_type *type;
 	bool resident_sign;
+	u32 width;
 
 	if (!bits || !proto || index >= btf_type_vlen(proto))
 		return false;
 	type = btf_type_skip_modifiers(aux->attach_btf, btf_params(proto)[index].type, NULL);
-	return native_scalar_bits(type, &resident_sign) == bits &&
-	       (bits == 64 || resident_sign == sign);
+	width = native_scalar_bits(type, &resident_sign);
+	if (bits == 32)
+		return width != 0;
+	return width == bits && (bits == 64 || resident_sign == sign);
 }
 
 /* Only inline storage belongs to the enclosing variable. A pointer in
@@ -28522,7 +28526,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			if (location && sub->args[ai].arg_type == ARG_ANYTHING) {
 				bits = native_scalar_bits(btf_type_skip_modifiers(aux->btf,
 						location->type_id, NULL), &sign);
-				if ((bits == 64 || (bits && bits < 32)) && !subprog &&
+				if (bits && !subprog &&
 				    aux->safety_policy == BPF_POLICY_SAFE &&
 				    bpf_native_func_entry(env->prog) &&
 				    !ebpfos_entry_scalar_matches(aux, ai, bits, sign)) {
