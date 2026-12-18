@@ -141,7 +141,8 @@ out:
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
-	RECORD_BASE, RECORD_CHAR, RECORD_CHAR_EXCESS, RECORD_NARROW_RESULT, RECORD_RESIDENT_BOOL,
+	RECORD_BASE, RECORD_WIDE_BOOL, RECORD_PARTIAL_INT,
+	RECORD_CHAR, RECORD_CHAR_EXCESS, RECORD_NARROW_RESULT, RECORD_RESIDENT_BOOL,
 	RECORD_RESIDENT_NULL, RECORD_RESIDENT_ADDRESS, RECORD_LOCAL_SLOT,
 	RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
 	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS,
@@ -286,6 +287,25 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->other = which == RECORD_OTHER;
 	skel->rodata->unchecked = which == RECORD_UNCHECKED;
 	prog = skel->progs.set_next_task_fair;
+	if (which == RECORD_WIDE_BOOL || which == RECORD_PARTIAL_INT) {
+		struct btf_type *proto;
+		bool input = which == RECORD_WIDE_BOOL;
+		int fn, id;
+
+		btf = bpf_object__btf(skel->obj);
+		fn = btf__find_by_name_kind(btf, bpf_program__name(prog), BTF_KIND_FUNC);
+		id = btf__add_int(btf, "native_int", input ? 4 : 2, input ? BTF_INT_BOOL : 0);
+		if (!ASSERT_GT(fn, 0, "entry") || !ASSERT_GT(id, 0, "integer"))
+			goto out;
+		proto = (struct btf_type *)btf__type_by_id(btf, btf__type_by_id(btf, fn)->type);
+		if (input) {
+			btf_params(proto)[2].type = id;
+		} else {
+			/* Keep the 16-bit encoding in a four-byte result slot. */
+			((struct btf_type *)btf__type_by_id(btf, id))->size = 4;
+			proto->type = id;
+		}
+	}
 	if (which >= RECORD_STACK_VALUE && which <= RECORD_STACK_RESULT) {
 		struct btf_type *proto;
 		int func, record;
@@ -442,6 +462,10 @@ static void subtest_selected_record(enum record_case which)
 	if (bad_request) {
 		ASSERT_EQ(err, -EINVAL, "malformed request");
 		ASSERT_HAS_SUBSTR(log, "invalid field request #1", "second request");
+	} else if (which == RECORD_WIDE_BOOL || which == RECORD_PARTIAL_INT) {
+		ASSERT_EQ(err, -EINVAL, "native integer layout");
+		ASSERT_HAS_SUBSTR(log, which == RECORD_WIDE_BOOL ? "invalid native integer arg#2" :
+				  "invalid native integer result", "integer encoding");
 	} else if (which == RECORD_WIDE) {
 		ASSERT_OK(err, "bounded wide argument");
 	} else if (which == RECORD_WIDE_EXCESS) {
@@ -640,6 +664,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_CONST_SLOT);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
+	if (test__start_subtest("wide_boolean_input"))
+		subtest_selected_record(RECORD_WIDE_BOOL);
+	if (test__start_subtest("partial_integer_result"))
+		subtest_selected_record(RECORD_PARTIAL_INT);
 	if (test__start_subtest("promoted_character"))
 		subtest_selected_record(RECORD_CHAR);
 	if (test__start_subtest("wide_character"))

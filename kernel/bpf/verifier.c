@@ -27625,6 +27625,25 @@ static int check_insn_fields(struct bpf_verifier_env *env, struct bpf_insn *insn
 	}
 }
 
+/* The ABI assigns storage by size, while scalar range checks use the
+ * integer encoding. A native parameter or result must describe one whole
+ * C integer. Bitfields inside records have their own layout rules.
+ */
+static bool native_integer_layout(const struct btf *btf, u32 id)
+{
+	const struct btf_type *t;
+
+	if (!id)
+		return true;
+	t = btf_type_skip_modifiers(btf, id, NULL);
+	if (!t)
+		return false;
+	if (!btf_type_is_int(t))
+		return true;
+	return btf_type_is_primitive(t) && t->size == btf_int_bits(t) / BITS_PER_BYTE &&
+	       (!(btf_int_encoding(t) & BTF_INT_BOOL) || t->size == sizeof(bool));
+}
+
 /*
  * Check that insns are sane and rewrite pseudo imm in ld_imm64 instructions:
  *
@@ -27662,6 +27681,20 @@ static int check_native_frames(struct bpf_verifier_env *env)
 				return -EINVAL;
 			}
 			proto = btf_type_by_id(btf, fn->type);
+			if (aux->safety_policy == BPF_POLICY_SAFE) {
+				if (!native_integer_layout(btf, proto->type)) {
+					verbose(env, "invalid native integer result for func#%u\n",
+						i);
+					return -EINVAL;
+				}
+				for (u32 j = 0; j < btf_type_vlen(proto); j++) {
+					if (native_integer_layout(btf, btf_params(proto)[j].type))
+						continue;
+					verbose(env, "invalid native integer arg#%u for func#%u\n",
+						j, i);
+					return -EINVAL;
+				}
+			}
 			err = bpf_native_abi_plan(btf, proto, &sub->native_abi, aux->trusted_kernel);
 			if (!err)
 				err = bpf_native_abi_tail(btf, fn, &sub->native_abi);
