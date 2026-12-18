@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#define BPF_NO_KFUNC_PROTOTYPES
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 
@@ -37,6 +38,13 @@ __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 	if (update)
 		q->avg.load_avg += q->nr_queued;
 	return q->nr_queued;
+}
+
+__noinline NATIVE int read_deadline(struct task_struct *p __arg_trusted READ_ONLY)
+{
+	if (update)
+		p->se.vprot = p->se.deadline;
+	return p->se.deadline;
 }
 
 __noinline NATIVE int counted_hook(int (*hook)(void), unsigned int count,
@@ -86,7 +94,7 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 		return copy;
 	}
 	if (account && observe)
-		return p->se.vprot;
+		return p->se.vprot + read_deadline(p);
 
 	/* Keep the task live across the CPU selection. */
 	asm volatile("" : "+r"(p) :: "r0", "r1", "r2", "r3", "r4", "r5", "memory");
@@ -138,6 +146,15 @@ SEC("?component/bpf_fexit_test_ret_ppfile")
 NATIVE __u64 bpf_fexit_test_ret_ppfile(void)
 {
 	return pointer_result;
+}
+
+/* The caller declares a full word but the resident parameter is a char. */
+extern int bpf_strchr(const char *s, int c) __weak __ksym;
+
+SEC("?component/bpf_fentry_test1")
+NATIVE int promoted_char(int value)
+{
+	return bpf_strchr("word", wide);
 }
 
 SEC("?component/bpf_fentry_test1")

@@ -141,13 +141,13 @@ out:
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
-	RECORD_BASE, RECORD_NARROW_RESULT, RECORD_RESIDENT_BOOL,
+	RECORD_BASE, RECORD_CHAR, RECORD_CHAR_EXCESS, RECORD_NARROW_RESULT, RECORD_RESIDENT_BOOL,
 	RECORD_RESIDENT_NULL, RECORD_RESIDENT_ADDRESS, RECORD_LOCAL_SLOT,
 	RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
 	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS,
 	RECORD_BOOL_RESULT, RECORD_WIDE_RESULT, RECORD_POINTER_RESULT,
 	RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
-	RECORD_READONLY_TASK, RECORD_READONLY_STORE,
+	RECORD_READONLY_TASK, RECORD_FORWARD_STORE, RECORD_READONLY_STORE,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
 	RECORD_SOURCE_CONFLICT, RECORD_OFFSET_CONFLICT, RECORD_RESULT_TYPE,
 	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_USER_FIELD, RECORD_HOOK_RESULT,
@@ -275,6 +275,11 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->partial = which == RECORD_PARTIAL || which == RECORD_HOOK_DATA;
 	skel->rodata->observe = which == RECORD_OBSERVE || which == RECORD_INTERIOR ||
 				which == RECORD_READONLY_TASK || which == RECORD_FIELD_READ;
+	if (which == RECORD_FORWARD_STORE) {
+		skel->rodata->account = true;
+		skel->rodata->observe = true;
+		skel->rodata->update = true;
+	}
 	skel->rodata->interior = which == RECORD_INTERIOR;
 	skel->rodata->root = which >= RECORD_ROOT;
 	skel->rodata->adjacent = which == RECORD_ADJACENT;
@@ -307,6 +312,7 @@ static void subtest_selected_record(enum record_case which)
 			[RECORD_ADDRESS] = "arg:address",
 			[RECORD_POINTER_MAX] = "arg:max:1",
 			[RECORD_READONLY_TASK] = "arg:readonly",
+			[RECORD_FORWARD_STORE] = "arg:readonly",
 			[RECORD_READONLY_STORE] = "arg:readonly",
 			[RECORD_RESULT_INDEX] = "ret:arg:4294967296:0",
 			[RECORD_RESULT_OFFSET] = "ret:arg_or_null:1:-2147483649",
@@ -385,6 +391,10 @@ static void subtest_selected_record(enum record_case which)
 	if (which == RECORD_RESIDENT_NULL || which == RECORD_RESIDENT_ADDRESS) {
 		skel->rodata->pointer_result = which == RECORD_RESIDENT_ADDRESS;
 		prog = skel->progs.bpf_fexit_test_ret_ppfile;
+	} else if (which == RECORD_CHAR || which == RECORD_CHAR_EXCESS) {
+		target = "bpf_fentry_test1";
+		skel->rodata->wide = which == RECORD_CHAR ? 127 : 256;
+		prog = skel->progs.promoted_char;
 	} else if (which == RECORD_FIXED_CPU) {
 		prog = skel->progs.update_rq_clock;
 	} else if (target) {
@@ -450,6 +460,11 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_RESIDENT_ADDRESS) {
 		ASSERT_EQ(err, -EACCES, "resident integer");
 		ASSERT_HAS_SUBSTR(log, "unproven resident pointer result", "resident address");
+	} else if (which == RECORD_CHAR) {
+		ASSERT_OK(err, "promoted character");
+	} else if (which == RECORD_CHAR_EXCESS) {
+		ASSERT_EQ(err, -EACCES, "wide character");
+		ASSERT_HAS_SUBSTR(log, "arg#1 outside native scalar range", "resident character range");
 	} else if (which == RECORD_NARROW_RESULT) {
 		ASSERT_EQ(err, -EACCES, "short return");
 		ASSERT_HAS_SUBSTR(log, "incompatible resident result layout", "resident result");
@@ -476,6 +491,9 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_FIELD_READ) {
 		ASSERT_OK(err, "read-only field read");
 		ASSERT_HAS_SUBSTR(log, "in caller context: callback argument", "field reader");
+	} else if (which == RECORD_FORWARD_STORE) {
+		ASSERT_EQ(err, -EACCES, "forwarded read-only store");
+		ASSERT_HAS_SUBSTR(log, "write through a read-only BTF pointer", "forwarded permission");
 	} else if (which == RECORD_READONLY_STORE || which == RECORD_CALLEE_STORE ||
 		   which == RECORD_FIELD_STORE) {
 		ASSERT_EQ(err, -EACCES, "read-only store");
@@ -622,6 +640,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_CONST_SLOT);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
+	if (test__start_subtest("promoted_character"))
+		subtest_selected_record(RECORD_CHAR);
+	if (test__start_subtest("wide_character"))
+		subtest_selected_record(RECORD_CHAR_EXCESS);
 	if (test__start_subtest("narrow_entry_result"))
 		subtest_selected_record(RECORD_NARROW_RESULT);
 	if (test__start_subtest("resident_boolean_result"))
@@ -660,6 +682,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_POINTER_MAX);
 	if (test__start_subtest("read_only_trusted_task"))
 		subtest_selected_record(RECORD_READONLY_TASK);
+	if (test__start_subtest("store_to_forwarded_read_only_task"))
+		subtest_selected_record(RECORD_FORWARD_STORE);
 	if (test__start_subtest("store_to_read_only_task"))
 		subtest_selected_record(RECORD_READONLY_STORE);
 	if (test__start_subtest("store_to_read_only_callee_argument"))

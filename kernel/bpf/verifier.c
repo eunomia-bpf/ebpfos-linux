@@ -9383,14 +9383,20 @@ static const struct kparam_string safe_write_list = {
 };
 __core_param_cb(ebpfos_safe_writes, &param_ops_string, .str = &safe_write_list, 0);
 
-/* Match the full resident path of embedded callback storage. */
-static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off, int size,
-					 bool scalar)
+/* Resolve the store from the resident root. A registered grant must
+ * name that same leaf, even if another field has the same width.
+ */
+static bool ebpfos_nested_write_allowed(u32 id, u64 off, u32 size, u32 kind,
+					const char *grant)
 {
-	const struct btf *btf = reg->btf;
-	const struct btf_type *t = btf_type_by_id(btf, reg->btf_id);
+	const struct btf *btf = btf_vmlinux;
+	const struct btf_type *t = btf_type_by_id(btf, id);
 	char *path __free(kfree) = NULL;
-	u32 pos = off;
+	u64 pos = off;
+
+	if (!t || !__btf_type_is_struct(t) || !t->name_off ||
+	    pos > t->size || size > t->size - pos)
+		return false;
 
 	while (__btf_type_is_struct(t)) {
 		const struct btf_member *m;
@@ -9405,7 +9411,7 @@ static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off
 			child = btf_type_by_id(btf, m->type);
 			if (!child || IS_ERR(btf_resolve_size(btf, child, &bytes)))
 				return false;
-			if ((u64)pos + size <= (u64)start / 8 + bytes)
+			if (pos + size <= (u64)start / 8 + bytes)
 				break;
 		}
 		if (i == btf_type_vlen(t) || !m->name_off)
@@ -9420,14 +9426,19 @@ static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off
 		pos -= start / 8;
 		t = child;
 	}
-	if (scalar) {
-		while (btf_type_is_typedef(t))
-			t = btf_type_by_id(btf, t->type);
-		return !pos && btf_type_is_int(t) && t->size == size && !btf_int_offset(t) &&
-		       btf_int_bits(t) == size * BITS_PER_BYTE && parse_option_str(ebpfos_safe_writes, path);
-	}
-	return btf_type_is_array(t) && btf_plain_scalar_global(btf, btf_array(t)->type) &&
-	       parse_option_str(ebpfos_safe_writes, path);
+	if (!path || (grant && strcmp(path, grant)) ||
+	    !parse_option_str(ebpfos_safe_writes, path))
+		return false;
+	if (kind == BTF_KIND_ARRAY)
+		return btf_type_is_array(t) && btf_plain_scalar_global(btf, btf_array(t)->type);
+	while (btf_type_is_typedef(t))
+		t = btf_type_by_id(btf, t->type);
+	if (pos || btf_kind(t) != kind)
+		return false;
+	if (kind == BTF_KIND_PTR)
+		return grant && size == sizeof(void *);
+	return kind == BTF_KIND_INT && t->size == size && !btf_int_offset(t) &&
+	       btf_int_bits(t) == size * BITS_PER_BYTE;
 }
 
 static struct ebpfos_percpu_atomic *percpu_atomics __ro_after_init;
@@ -9693,9 +9704,10 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		return !count || check_native_preempt_pair(env);
 	}
 	if (resident_owner_write(env, reg, off, size))
-		return ebpfos_nested_write_allowed(reg, off, size, true);
+		return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT, NULL);
 	return (cpu_atomic || env->prog->type == BPF_PROG_TYPE_STRUCT_OPS) &&
-	       ebpfos_nested_write_allowed(reg, off, size, cpu_atomic);
+	       ebpfos_nested_write_allowed(reg->btf_id, off, size,
+					   cpu_atomic ? BTF_KIND_INT : BTF_KIND_ARRAY, NULL);
 }
 
 static struct ebpfos_borrow *resident_borrows __ro_after_init;
@@ -9889,8 +9901,8 @@ static bool resident_entry_update(struct bpf_verifier_env *env,
 		return false;
 	for (field = rule->entry_updates; field->grant; field++)
 		if (field->offset == off && field->size == size)
-			return parse_option_str(ebpfos_safe_writes, field->grant) &&
-			       btf_int_word_field(reg->btf, reg->btf_id, off, size);
+			return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT,
+							    field->grant);
 	return false;
 }
 
@@ -9976,7 +9988,8 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 	const struct ebpfos_record_lock *lock;
 	struct bpf_reference_state *held;
 	bool zero = BPF_CLASS(insn->code) == BPF_ST && !insn->imm;
-	int layout;
+	u64 pos = (u64)reg->resident_record_off + off;
+	u32 layout;
 
 	if (BPF_MODE(insn->code) != BPF_MEM || !tnum_is_const(reg->var_off))
 		return false;
@@ -10017,12 +10030,11 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 			break;
 	if (field->direct_only && (state->curframe != 1 || !resident_private_chain(env)))
 		return false;
-	if (!field->grant || !parse_option_str(ebpfos_safe_writes, field->grant))
+	if (!field->grant)
 		return false;
 	layout = ebpfos_percpu_layout(btf_vmlinux, 0);
-	if (layout <= 0)
-		return false;
-	return requested_field(env, layout, (u64)reg->resident_record_off + off, size);
+	return layout && requested_field(env, layout, pos, size) &&
+	       ebpfos_nested_write_allowed(layout, pos, size, BTF_KIND_INT, field->grant);
 }
 
 static bool resident_slot_matches(struct bpf_verifier_env *env, const struct bpf_reg_state *dst,
@@ -10070,7 +10082,7 @@ static bool resident_owner_clear(struct bpf_verifier_env *env, const struct bpf_
 	rule = resident_rule_at(env, member, -1, true);
 	return rule && rule->live_arg && rule->clear &&
 	       (unsigned long)rule->clear->slot - (unsigned long)__per_cpu_start == off &&
-	       parse_option_str(ebpfos_safe_writes, rule->clear->grant) &&
+	       ebpfos_nested_write_allowed(dst->btf_id, off, size, BTF_KIND_PTR, rule->clear->grant) &&
 	       resident_slot_matches(env, dst, off, member, rule->clear, true);
 }
 
@@ -10100,7 +10112,8 @@ static bool resident_slot_store(struct bpf_verifier_env *env, const struct bpf_r
 	if (!rule || !rule->live_arg || !rule->selected_slot || !resident_cpu_field(rule, src) ||
 	    rule->clear->entry != kallsyms_lookup_name(aux->attach_func_name) ||
 	    (unsigned long)rule->selected_slot->slot - (unsigned long)__per_cpu_start != off ||
-	    !parse_option_str(ebpfos_safe_writes, rule->selected_slot->grant))
+	    !ebpfos_nested_write_allowed(dst->btf_id, off, size, BTF_KIND_PTR,
+					  rule->selected_slot->grant))
 		return false;
 	return resident_slot_matches(env, dst, off, src, rule->clear, false);
 }
@@ -10189,9 +10202,12 @@ static bool resident_move_store(struct bpf_verifier_env *env, int pc)
 				    btf_vmlinux, *m->link_type, false) &&
 	       !parse_option_str(ebpfos_safe_writes, m->guard_grant) &&
 	       parse_option_str(ebpfos_safe_writes, m->move_grant) &&
-	       parse_option_str(ebpfos_safe_writes, m->next_grant) &&
-	       parse_option_str(ebpfos_safe_writes, m->prev_grant) &&
-	       parse_option_str(ebpfos_safe_writes, m->first_grant) &&
+	       ebpfos_nested_write_allowed(obj->btf_id, m->node_off, sizeof(void *),
+					   BTF_KIND_PTR, m->next_grant) &&
+	       ebpfos_nested_write_allowed(obj->btf_id, m->node_off + sizeof(void *),
+					   sizeof(void *), BTF_KIND_PTR, m->prev_grant) &&
+	       ebpfos_nested_write_allowed(head->btf_id, list->offset, sizeof(void *),
+					   BTF_KIND_PTR, m->first_grant) &&
 	       requested_field(env, obj->btf_id, m->node_off, sizeof(void *)) &&
 	       requested_field(env, obj->btf_id, m->node_off + sizeof(void *), sizeof(void *)) &&
 	       requested_field(env, head->btf_id, list->offset, sizeof(void *));
@@ -14679,6 +14695,26 @@ static u32 native_named_input_bytes(const struct btf *btf, const struct bpf_nati
    btf_int_bits(type) == type->size * 8) ? 4 : 8;
 }
 
+/* A native callee can rely on the C promotion of a subword input.
+ * Check the defined low word, independently of the caller's prototype.
+ */
+static int check_native_promoted_arg(struct bpf_verifier_env *env, u32 regno,
+				     const struct btf_type *type)
+{
+	const struct bpf_reg_state *reg = &cur_regs(env)[regno];
+	bool sign;
+	u32 bits = native_scalar_bits(type, &sign);
+
+	if (!bits || bits >= 32)
+		return 0;
+	if (reg->type != SCALAR_VALUE ||
+	    (sign && (reg->s32_min_value < -(1 << (bits - 1)) ||
+		      reg->s32_max_value > (1 << (bits - 1)) - 1)) ||
+	    (!sign && reg->u32_max_value > (1U << bits) - 1))
+		return -EACCES;
+	return mark_chain_precision(env, regno);
+}
+
 /* R0 is caller-clobbered and is not an argument register. Borrow its verifier
  * state for a second stack value, restoring it before leaving the checker.
  * No BPF instruction or JIT register move is inserted.
@@ -14986,6 +15022,7 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	 * reference identity or RCU scope. Prove that trust at the call.
 	 */
 	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID && (arg->arg_type & PTR_TRUSTED)) {
+		u32 qualifiers = PTR_MAYBE_NULL | (arg->arg_type & MEM_RDONLY);
 		u32 offset = arg->btf_offset;
 
 		if (!(reg->type & PTR_TRUSTED) || reg->ref_obj_id ||
@@ -14994,7 +15031,7 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 		if (!arg->has_btf_offset)
 			return 0;
 		/* Prove the displacement before normalizing the copy. */
-		if ((reg->type & ~PTR_MAYBE_NULL) != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
+		if ((reg->type & ~qualifiers) != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
 		    reg->btf != arg->btf || reg->btf_id != arg->btf_id ||
 		    !tnum_is_const(reg->var_off) || reg->var_off.value != offset ||
 		    offset >= btf_type_by_id(reg->btf, reg->btf_id)->size)
@@ -15116,8 +15153,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 	 */
 	for (i = 0; i < sub->arg_cnt; i++) {
 		u32 regno = bpf_arg_regno(i);
-		u32 bytes = 8, bits = 0;
-		bool sign = false;
+		const struct btf_type *promoted = NULL;
+		u32 bytes = 8;
 		struct bpf_reg_state *reg;
 		struct bpf_subprog_arg_info *arg = &sub->args[i];
 		const struct bpf_native_arg *location = sub->native_frame ? &sub->native_abi.args[i + sub->native_abi.result_buffer] : NULL;
@@ -15143,12 +15180,9 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				continue;
 			}
 			bytes = native_named_input_bytes(btf, location);
-			if (safe_global && bytes == 4 && arg->arg_type == ARG_ANYTHING &&
-			    !arg->has_scalar_max) {
-				bits = native_scalar_bits(type, &sign);
-				if (bits == 32)
-					bits = 0;
-			}
+			/* An explicit maximum can narrow but never replace the C range. */
+			if (safe_global && bytes == 4 && arg->arg_type == ARG_ANYTHING)
+				promoted = type;
 			if (location->reg < 0) {
 				if (arg->arg_type == ARG_ANYTHING) {
 					if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
@@ -15173,18 +15207,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 		 */
 		ret = __check_reg_arg(env, regs, regno, SRC_OP, bytes);
 		if (safe_global) {
-			/* Independent verification narrows a promoted argument to
-			 * its C range. Prove that range on the actual low word.
-			 */
-			if (!ret && bits) {
-				if (reg->type != SCALAR_VALUE ||
-				    (sign && (reg->s32_min_value < -(1 << (bits - 1)) ||
-					      reg->s32_max_value > (1 << (bits - 1)) - 1)) ||
-				    (!sign && reg->u32_max_value > (1U << bits) - 1))
-					ret = -EACCES;
-				else
-					ret = mark_chain_precision(env, regno);
-			}
+			if (!ret && promoted)
+				ret = check_native_promoted_arg(env, regno, promoted);
 			if (!ret)
 				ret = check_safe_global_arg(env, sub, i, regno, member);
 			if (ret) {
@@ -15260,6 +15284,7 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			if (ret)
 				return ret;
 		} else if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID) {
+			bool read_only = safe_global && (arg->arg_type & MEM_RDONLY);
 			struct bpf_call_arg_meta meta;
 			struct bpf_reg_state object;
 			struct bpf_reg_state *checked = reg;
@@ -15279,18 +15304,18 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			 */
 
 			memset(&meta, 0, sizeof(meta)); /* leave func_id as zero */
-			if (arg->has_btf_offset) {
-				/* The exact interior offset was checked above. Reuse the
-				 * ordinary type/offset checker on its unchanged BTF base;
-				 * never retag or modify the actual caller register.
-				 */
+			/* Check the base type on a copy after proving any displacement.
+			 * A read-only parameter accepts a read-only source without
+			 * changing permissions in either frame.
+			 */
+			if (arg->has_btf_offset || (read_only && type_is_rdonly_mem(reg->type))) {
 				object = *reg;
-				___mark_reg_known(&object, 0);
+				if (arg->has_btf_offset)
+					___mark_reg_known(&object, 0);
+				if (read_only)
+					object.type &= ~MEM_RDONLY;
 				checked = &object;
 			}
-			/* A read-only declaration restricts the callee. Keep the
-			 * existing trusted pointer requirements at the call site.
-			 */
 			err = check_reg_type_with_state(env, checked, regno,
 							arg->arg_type & ~MEM_RDONLY,
 							&arg->btf_id, &meta, true, arg->btf);
@@ -16785,7 +16810,6 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 	int insn_idx = *insn_idx_p;
 	bool changes_data;
 	int i, err, func_id;
-	struct native_percpu_load native_load = {};
 	struct native_scalar_rmw rmw;
 	struct native_arch_kop architectural = { .error = -1 };
 	struct native_scalar_bits bits;
@@ -17315,12 +17339,18 @@ native_memory_done:
 		return 0;
 	}
 
-	if (bpf_native_seq_insn(insn) &&
-	    (native_seq_memory_load(env->prog, insn, &native_load) ||
-	     native_seq_lea(env->prog, insn, &native_load))) {
-		struct bpf_reg_state *result = &cur_regs(env)[native_load.dst];
-		bool partial = native_load.width && native_load.width < 4;
-		bool initialized = result->type == SCALAR_VALUE && !result->native_input_bits;
+	if (bpf_native_seq_insn(insn)) {
+		struct native_percpu_load native_load = {};
+		struct bpf_reg_state *result;
+		bool partial, initialized;
+
+		if (!native_seq_memory_load(env->prog, insn, &native_load) &&
+		    !native_seq_lea(env->prog, insn, &native_load))
+			goto ordinary_helper;
+
+		result = &cur_regs(env)[native_load.dst];
+		partial = native_load.width && native_load.width < 4;
+		initialized = result->type == SCALAR_VALUE && !result->native_input_bits;
 
 		if (native_load.fault) {
 			struct bpf_verifier_state *branch;
@@ -19689,10 +19719,20 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 		nullable |= is_kfunc_arg_nullable(btf, &args[i]);
 
 		if (btf_type_is_scalar(t)) {
-			ret = __check_reg_arg(env, regs, regno, SRC_OP,
-				native ? native_named_input_bytes(btf, &abi.args[i + abi.result_buffer]) : 8);
-			if (ret && native && env->prog->aux->safety_policy == BPF_POLICY_SAFE)
-				return ret;
+			u32 bytes = native ? native_named_input_bytes(btf, &abi.args[i + abi.result_buffer]) : 8;
+
+			ret = __check_reg_arg(env, regs, regno, SRC_OP, bytes);
+			if (native && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+				if (ret)
+					return ret;
+				if (bytes == 4) {
+					ret = check_native_promoted_arg(env, regno, t);
+					if (ret) {
+						verbose(env, "safe policy: arg#%u outside native scalar range\n", i);
+						return ret;
+					}
+				}
+			}
 			if (reg->type != SCALAR_VALUE) {
 				verbose(env, "R%d is not a scalar\n", regno);
 				return -EINVAL;
