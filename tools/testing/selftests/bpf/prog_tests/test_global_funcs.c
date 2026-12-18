@@ -141,7 +141,8 @@ out:
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
-	RECORD_BASE, RECORD_LOCAL_SLOT, RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
+	RECORD_BASE, RECORD_NARROW_RESULT, RECORD_LOCAL_SLOT,
+	RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
 	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS,
 	RECORD_BOOL_RESULT, RECORD_WIDE_RESULT, RECORD_POINTER_RESULT,
 	RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
@@ -205,6 +206,8 @@ static void subtest_selected_record(enum record_case which)
 	}
 	if (!ASSERT_GT(err, 0, "record support"))
 		return;
+	if (bad_request)
+		rows[0].btf_id = err;
 
 	skel = test_global_func_record__open();
 	if (!ASSERT_OK_PTR(skel, "open"))
@@ -373,18 +376,18 @@ static void subtest_selected_record(enum record_case which)
 		if (which == RECORD_HOOK_OFFSET)
 			btf_params(proto)[0].type = result;
 	}
-	if (which == RECORD_FIXED_CPU) {
+	if (which == RECORD_FIXED_CPU || which == RECORD_NARROW_RESULT) {
 		bpf_program__set_autoload(prog, false);
-		prog = skel->progs.update_rq_clock;
+		prog = which == RECORD_FIXED_CPU ? skel->progs.update_rq_clock :
+						  skel->progs.narrow_result;
 		bpf_program__set_autoload(prog, true);
-		err = bpf_program__set_attach_target(prog, 0, "update_rq_clock");
-		if (!ASSERT_OK(err, "target"))
-			goto out;
 	}
 	if (!ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
 	    !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
 		goto out;
-	if (!ASSERT_OK(bpf_program__set_attach_target(prog, 0, bpf_program__name(prog)), "target"))
+	err = bpf_program__set_attach_target(prog, 0, which == RECORD_NARROW_RESULT ?
+					     "bpf_fentry_test1" : bpf_program__name(prog));
+	if (!ASSERT_OK(err, "target"))
 		goto out;
 	/* Keep verbose program logs separate from the object's BTF load. */
 	if (!ASSERT_OK(bpf_program__set_log_buf(prog, log, sizeof(log)), "log") ||
@@ -392,7 +395,6 @@ static void subtest_selected_record(enum record_case which)
 		goto out;
 	if (bad_request) {
 		/* A read-only entry still has to supply well-formed requests. */
-		rows[0].btf_id = err;
 		rows[0].size = which == RECORD_BITFIELD ? 1 : sizeof(void *);
 		if (which == RECORD_CONST_SLOT)
 			rows[1].size = sizeof(void *);
@@ -432,6 +434,9 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_POINTER_RESULT) {
 		ASSERT_EQ(err, -EACCES, "pointer high result");
 		ASSERT_HAS_SUBSTR(log, "non-scalar result in R3", "high result type");
+	} else if (which == RECORD_NARROW_RESULT) {
+		ASSERT_EQ(err, -EACCES, "short return");
+		ASSERT_HAS_SUBSTR(log, "incompatible resident result layout", "resident result");
 	} else if (which == RECORD_LOCAL_SLOT) {
 		ASSERT_EQ(err, -EACCES, "undeclared local");
 		ASSERT_HAS_SUBSTR(log, "outside native stack region 0", "local bounds");
@@ -601,6 +606,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_CONST_SLOT);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
+	if (test__start_subtest("narrow_entry_result"))
+		subtest_selected_record(RECORD_NARROW_RESULT);
 	if (test__start_subtest("undeclared_native_local"))
 		subtest_selected_record(RECORD_LOCAL_SLOT);
 	if (test__start_subtest("native_result_extent"))

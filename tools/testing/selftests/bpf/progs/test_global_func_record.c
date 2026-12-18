@@ -134,6 +134,12 @@ NATIVE int update_rq_clock(struct rq *rq __arg_trusted)
 	return 0;
 }
 
+SEC("?component/bpf_fentry_test1")
+NATIVE __u8 narrow_result(int value)
+{
+	return value;
+}
+
 SEC("?fentry/bpf_fentry_test9")
 __attribute__((btf_decl_tag("ctx:scalar_rw:0:4")))
 int scalar_output(__u64 *ctx)

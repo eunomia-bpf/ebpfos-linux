@@ -27930,6 +27930,27 @@ static int ebpfos_check_entry_slots(struct bpf_verifier_env *env,
 		verbose(env, "safe policy: incompatible resident entry frame\n");
 		return -EACCES;
 	}
+	/* Each word read by the resident caller needs a matching return
+	 * register with at least that many defined bytes. A void caller
+	 * makes no use of the entry's return registers.
+	 */
+	if (resident.result_buffer) {
+		if (entry->args[0].size != resident.args[0].size)
+			goto bad_result;
+	} else if (resident.result_words) {
+		const struct btf_type *result = native_subprog_result_type(env, 0);
+		const struct btf_type *target = btf_type_by_id(aux->attach_btf, proto->type);
+		u32 supplied, required;
+
+		if (!result || !target || entry->result_word_mask != resident.result_word_mask ||
+		    IS_ERR(btf_resolve_size(aux->btf, result, &supplied)) ||
+		    IS_ERR(btf_resolve_size(aux->attach_btf, target, &required)))
+			goto bad_result;
+		for (u32 i = 0; i < resident.result_words; i++)
+			if (bpf_native_result_bytes(entry, supplied, i) <
+			    bpf_native_result_bytes(&resident, required, i))
+				goto bad_result;
+	}
 	/* An ellipsis alone promises no inputs. A typed tail also needs
 	 * the same starting register and stack position as its caller.
 	 */
@@ -27958,6 +27979,10 @@ static int ebpfos_check_entry_slots(struct bpf_verifier_env *env,
 		}
 	}
 	return 0;
+
+bad_result:
+	verbose(env, "safe policy: incompatible resident result layout\n");
+	return -EACCES;
 }
 
 /* The native caller defines the promoted low word. A subword range
