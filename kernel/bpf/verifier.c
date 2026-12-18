@@ -9422,47 +9422,60 @@ static bool check_native_preempt_pair(struct bpf_verifier_env *env)
 	return false;
 }
 
-/* A policy path names one owner. Neither the requested ID nor a local
- * prototype may choose between same-name records in sorted vmlinux BTF.
+/* A policy path names one owner. A request cannot choose between
+ * same-name records or substitute a module record for a base type.
  */
-static s32 unique_vmlinux_record(const char *name)
+static s32 unique_kernel_record(const struct btf *btf, const char *name)
 {
 	const struct btf_type *t;
+	u32 i, end;
 	s32 id;
-	u32 i;
 
 	if (!*name)
 		return -ENOENT;
-	id = btf_find_by_name_kind(btf_vmlinux, name, BTF_KIND_STRUCT);
+	id = btf_find_by_name_kind(btf, name, BTF_KIND_STRUCT);
 	if (id <= 0)
 		return id;
-	for (i = id + 1; i < btf_nr_types(btf_vmlinux); i++) {
-		t = btf_type_by_id(btf_vmlinux, i);
-		if (strcmp(btf_name_by_offset(btf_vmlinux, t->name_off), name))
-			break;
+
+	/* A local owner cannot shadow a name found in the base. */
+	if (btf != btf_vmlinux && id < btf_nr_types(btf_vmlinux))
+		return -ENOTUNIQ;
+	end = btf_nr_types(btf);
+	for (i = id + 1; i < end; i++) {
+		t = btf_type_by_id(btf, i);
+		if (strcmp(btf_name_by_offset(btf, t->name_off), name)) {
+			if (btf == btf_vmlinux)
+				break;
+			continue;
+		}
 		if (__btf_type_is_struct(t))
 			return -ENOTUNIQ;
 	}
 	return id;
 }
 
-/* A request can influence argument checking before the first store.
- * Bind its owner and byte range to the load and resident layout first.
- * Each store still needs its own field and policy checks.
+/* Bind the owner and byte range before a request can influence argument
+ * checks. Each store still needs its own field and policy checks.
  */
 static int check_field_requests(struct bpf_verifier_env *env)
 {
 	const struct bpf_prog_aux *aux = env->prog->aux;
-	struct btf *btf = aux->attach_btf ?: btf_vmlinux;
-	u32 i;
+	struct btf *target = aux->attach_btf ?: btf_vmlinux;
+	u32 i, base_cnt;
 
 	if (aux->safety_policy != BPF_POLICY_SAFE || !aux->ebpfos_field_access_cnt)
 		return 0;
-	if (!btf || !btf_is_kernel(btf))
+	if (!btf_vmlinux || !btf_is_kernel(target) ||
+	    (target != btf_vmlinux && btf_base_btf(target) != btf_vmlinux))
 		return -EINVAL;
 
+	/* Resolve each row in its defining BTF. A module may request both
+	 * inherited and local fields, and record metadata belongs to the owner.
+	 */
+	base_cnt = btf_nr_types(btf_vmlinux);
 	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
 		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
+		struct btf *btf = row->btf_id < base_cnt ? btf_vmlinux : target;
 		const struct btf_type *t = btf_type_by_id(btf, row->btf_id);
 		struct bpf_reg_state reg = {
 			.type = PTR_TO_BTF_ID, .btf = btf, .btf_id = row->btf_id,
@@ -9475,8 +9488,7 @@ static int check_field_requests(struct bpf_verifier_env *env)
 		    is_power_of_2(row->size) && row->size <= BPF_REG_SIZE &&
 		    row->offset <= t->size && row->size <= t->size - row->offset &&
 		    row->offset <= INT_MAX - row->size &&
-		    (btf != btf_vmlinux ||
-		     unique_vmlinux_record(btf_name_by_offset(btf, t->name_off)) == row->btf_id))
+		    unique_kernel_record(btf, btf_name_by_offset(btf, t->name_off)) == row->btf_id)
 			kind = btf_struct_access(&env->log, &reg, row->offset, row->size,
 						 BPF_WRITE, &id, &flag, NULL);
 
@@ -14799,7 +14811,7 @@ static s32 resident_member_type(struct bpf_verifier_env *env,
 	if (!record || !__btf_type_is_struct(record) || !record->name_off ||
 	    (size && record->size != size))
 		return 0;
-	id = unique_vmlinux_record(btf_name_by_offset(btf, record->name_off));
+	id = unique_kernel_record(btf_vmlinux, btf_name_by_offset(btf, record->name_off));
 	if (id <= 0 || btf_type_by_id(btf_vmlinux, id)->size != record->size ||
 	    !btf_struct_ids_match(&env->log, btf_vmlinux, reg->btf_id, reg->var_off.value,
 				  btf_vmlinux, id, false))
@@ -14886,17 +14898,24 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	    !bpf_register_is_null(reg) &&
 	    ((arg->arg_type ^ reg->type) & (MEM_USER | MEM_PERCPU)))
 		return -EACCES;
-	/* The type check below compares enclosing objects at offset zero.
-	 * Prove the original displacement before normalizing the copy.
+	/* An independent entry receives PTR_TRUSTED without the caller's
+	 * reference identity or RCU scope. Prove that trust at the call.
+	 * Callback targets are checked in the caller's context above.
 	 */
-	if (arg->has_btf_offset && base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
-	    (arg->arg_type & PTR_TRUSTED)) {
+	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
+	    (arg->arg_type & PTR_TRUSTED) && !native_callback_arg(arg)) {
 		u32 offset = arg->btf_offset;
 
-		if (type_may_be_null(arg->arg_type) && bpf_register_is_null(reg))
+		if (bpf_register_is_null(reg))
+			return mark_chain_precision(env, regno);
+		if (!(reg->type & PTR_TRUSTED) || reg->ref_obj_id ||
+		    (reg->type & (MEM_RCU | NON_OWN_REF)))
+			return -EACCES;
+		if (!arg->has_btf_offset)
 			return 0;
+		/* Prove the displacement before normalizing the copy. */
 		if ((reg->type & ~PTR_MAYBE_NULL) != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
-		    reg->ref_obj_id || reg->btf != arg->btf || reg->btf_id != arg->btf_id ||
+		    reg->btf != arg->btf || reg->btf_id != arg->btf_id ||
 		    !tnum_is_const(reg->var_off) || reg->var_off.value != offset ||
 		    offset >= btf_type_by_id(reg->btf, reg->btf_id)->size)
 			return -EACCES;
@@ -15029,14 +15048,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			continue;
 
 		if (arg->arg_type == ARG_DONTCARE &&
-		    (env->prog->aux->func_info_aux[subprog].unused_arg_mask & BIT_ULL(i))) {
-			/* Observers can copy raw argument bits through tracing helpers.
-			 * Omit the memory capability, not definite initialization.
-			 */
-			ret = check_reg_arg(env, location ? bpf_arg_regno(location->reg) : regno,
-					    SRC_OP);
+		    (env->prog->aux->func_info_aux[subprog].unused_arg_mask & BIT_ULL(i)))
 			continue;
-		}
 
 		if (location) {
 			const struct btf_type *type;
@@ -15103,18 +15116,6 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 		if (location && location->words == 2) {
 			ret = __check_reg_arg(env, regs, bpf_arg_regno(location->reg + 1), SRC_OP, 8);
 		}
-
-
-		/* Independent globals cannot inherit the caller's reference identity
-		 * or RCU scope. An ordinary writable contract would turn a scoped or
-		 * owned value into a freely publishable trusted pointer. Read-only
-		 * untrusted contracts grant no such store capability.
-		 */
-
-		/* BTF qualifiers restrict every ordinary pointer contract, including
-		 * trusted and bounded memory arguments. NULL has no address space;
-		 * its admissibility is still governed by the argument's nullability.
-		 */
 
 		if (arg->user_address) {
 			/* Address bits are never a dereferenceable global input. */
@@ -15536,6 +15537,15 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 				struct bpf_func_state *frame;
 				s64 off;
 
+				/* Tracing can observe even an unread pointer argument.
+				 * Check its physical register before either call path.
+				 */
+				if (sub->args[i].arg_type == ARG_DONTCARE &&
+				    (env->prog->aux->func_info_aux[subprog].unused_arg_mask & BIT_ULL(i))) {
+					err = check_reg_arg(env, regno, SRC_OP);
+					if (err && env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+						return err;
+				}
 				if (reg->type != PTR_TO_STACK || !tnum_is_const(reg->var_off))
 					continue;
 				frame = bpf_func(env, reg);
