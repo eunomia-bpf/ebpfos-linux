@@ -141,7 +141,8 @@ out:
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
-	RECORD_BASE, RECORD_NARROW_RESULT, RECORD_LOCAL_SLOT,
+	RECORD_BASE, RECORD_NARROW_RESULT, RECORD_RESIDENT_BOOL,
+	RECORD_RESIDENT_NULL, RECORD_RESIDENT_ADDRESS, RECORD_LOCAL_SLOT,
 	RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
 	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS,
 	RECORD_BOOL_RESULT, RECORD_WIDE_RESULT, RECORD_POINTER_RESULT,
@@ -168,6 +169,7 @@ static void subtest_selected_record(enum record_case which)
 	struct bpf_ebpfos_field_access rows[2] = {};
 	bool bad_count = which >= RECORD_SIGNED_COUNT && which <= RECORD_USER_SPAN;
 	bool bad_request = which < RECORD_BASE;
+	const char *target = NULL;
 	struct bpf_program *prog;
 	struct btf *btf;
 	int err;
@@ -376,17 +378,26 @@ static void subtest_selected_record(enum record_case which)
 		if (which == RECORD_HOOK_OFFSET)
 			btf_params(proto)[0].type = result;
 	}
-	if (which == RECORD_FIXED_CPU || which == RECORD_NARROW_RESULT) {
-		bpf_program__set_autoload(prog, false);
-		prog = which == RECORD_FIXED_CPU ? skel->progs.update_rq_clock :
-						  skel->progs.narrow_result;
+	if (which == RECORD_RESIDENT_BOOL)
+		target = "call_function_single_prep_ipi";
+	else if (which == RECORD_NARROW_RESULT)
+		target = "bpf_fentry_test1";
+	if (which == RECORD_RESIDENT_NULL || which == RECORD_RESIDENT_ADDRESS) {
+		skel->rodata->pointer_result = which == RECORD_RESIDENT_ADDRESS;
+		prog = skel->progs.bpf_fexit_test_ret_ppfile;
+	} else if (which == RECORD_FIXED_CPU) {
+		prog = skel->progs.update_rq_clock;
+	} else if (target) {
+		prog = skel->progs.narrow_result;
+	}
+	if (prog != skel->progs.set_next_task_fair) {
+		bpf_program__set_autoload(skel->progs.set_next_task_fair, false);
 		bpf_program__set_autoload(prog, true);
 	}
 	if (!ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
 	    !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
 		goto out;
-	err = bpf_program__set_attach_target(prog, 0, which == RECORD_NARROW_RESULT ?
-					     "bpf_fentry_test1" : bpf_program__name(prog));
+	err = bpf_program__set_attach_target(prog, 0, target ?: bpf_program__name(prog));
 	if (!ASSERT_OK(err, "target"))
 		goto out;
 	/* Keep verbose program logs separate from the object's BTF load. */
@@ -426,7 +437,7 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_WIDE_EXCESS) {
 		ASSERT_EQ(err, -EACCES, "wide high word");
 		ASSERT_HAS_SUBSTR(log, "native argument exceeds maximum at byte 8", "high word bound");
-	} else if (which == RECORD_BOOL_RESULT) {
+	} else if (which == RECORD_BOOL_RESULT || which == RECORD_RESIDENT_BOOL) {
 		ASSERT_EQ(err, -EACCES, "boolean result");
 		ASSERT_HAS_SUBSTR(log, "invalid native boolean result", "boolean range");
 	} else if (which == RECORD_WIDE_RESULT) {
@@ -434,6 +445,11 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_POINTER_RESULT) {
 		ASSERT_EQ(err, -EACCES, "pointer high result");
 		ASSERT_HAS_SUBSTR(log, "non-scalar result in R3", "high result type");
+	} else if (which == RECORD_RESIDENT_NULL) {
+		ASSERT_OK(err, "resident null");
+	} else if (which == RECORD_RESIDENT_ADDRESS) {
+		ASSERT_EQ(err, -EACCES, "resident integer");
+		ASSERT_HAS_SUBSTR(log, "unproven resident pointer result", "resident address");
 	} else if (which == RECORD_NARROW_RESULT) {
 		ASSERT_EQ(err, -EACCES, "short return");
 		ASSERT_HAS_SUBSTR(log, "incompatible resident result layout", "resident result");
@@ -608,6 +624,12 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_BASE);
 	if (test__start_subtest("narrow_entry_result"))
 		subtest_selected_record(RECORD_NARROW_RESULT);
+	if (test__start_subtest("resident_boolean_result"))
+		subtest_selected_record(RECORD_RESIDENT_BOOL);
+	if (test__start_subtest("resident_null_result"))
+		subtest_selected_record(RECORD_RESIDENT_NULL);
+	if (test__start_subtest("resident_integer_result"))
+		subtest_selected_record(RECORD_RESIDENT_ADDRESS);
 	if (test__start_subtest("undeclared_native_local"))
 		subtest_selected_record(RECORD_LOCAL_SLOT);
 	if (test__start_subtest("native_result_extent"))

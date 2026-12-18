@@ -7603,6 +7603,65 @@ static int check_mem_region_access(struct bpf_verifier_env *env, u32 regno,
 	return 0;
 }
 
+/* A delegated write has no source value here, and a read-modify-write
+ * operand is not its stored result. Both need a separate boolean proof.
+ */
+static bool valid_scalar_store(struct bpf_verifier_env *env, u32 id, u32 off, u32 span,
+			       bool endpoints_only)
+{
+	struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	struct tnum value;
+	u64 possible;
+	u32 width, i;
+	bool has_bool;
+
+	if (!btf_writable_scalar_region(btf_vmlinux, id, off, span, &has_bool))
+		return false;
+	if (!has_bool)
+		return true;
+
+	if (is_bpf_st_mem(insn))
+		value = tnum_const((s64)insn->imm);
+	else if (BPF_CLASS(insn->code) == BPF_STX &&
+		 (BPF_MODE(insn->code) == BPF_MEM ||
+		  (BPF_MODE(insn->code) == BPF_ATOMIC && insn->imm == BPF_STORE_REL)) &&
+		 cur_regs(env)[insn->src_reg].type == SCALAR_VALUE)
+		value = cur_regs(env)[insn->src_reg].var_off;
+	else
+		goto invalid;
+
+	/* The whole span is writable. For a store starting anywhere in
+	 * [off, off + span - width], each byte can reach a shifted copy
+	 * of that interval. Only bytes that may exceed one need a walk.
+	 */
+	width = bpf_size_to_bytes(BPF_SIZE(insn->code));
+	if (!width || width > BPF_REG_SIZE || width > span)
+		goto invalid;
+	possible = value.value | value.mask;
+	for (i = 0; i < width; i++, possible >>= BITS_PER_BYTE) {
+		u32 pos = IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) ? width - 1 - i : i;
+
+		if (!(possible & 0xfe))
+			continue;
+		if (endpoints_only) {
+			if (!btf_writable_scalar_region(btf_vmlinux, id, off + pos, 1, &has_bool) ||
+			    has_bool)
+				goto invalid;
+			pos += span - width;
+		} else if (width == 1) {
+			goto invalid;
+		}
+		if (!btf_writable_scalar_region(btf_vmlinux, id, off + pos,
+						endpoints_only ? 1 : span - width + 1,
+						&has_bool) || has_bool)
+			goto invalid;
+	}
+	return is_bpf_st_mem(insn) || !mark_chain_precision(env, insn->src_reg);
+invalid:
+	verbose(env, "safe policy: invalid boolean store type_id=%u off=%u span=%u\n", id, off, span);
+	return false;
+}
+
 /* A safe entry may describe a resident argument as bytes. Check the
  * whole possible write span, including writes delegated to another call.
  */
@@ -7610,7 +7669,8 @@ static int check_mem_window(struct bpf_verifier_env *env, u32 regno, int off,
 			    int size, enum bpf_access_type access, bool zero_allowed)
 {
 	struct bpf_reg_state *reg = &cur_regs(env)[regno];
-	u32 begin, end;
+	u32 begin, end, delta;
+	bool endpoints_only;
 	int err;
 
 	err = check_mem_region_access(env, regno, off, size, reg->mem_size, zero_allowed);
@@ -7618,7 +7678,13 @@ static int check_mem_window(struct bpf_verifier_env *env, u32 regno, int off,
 		return err;
 	begin = reg->smin_value + off;
 	end = reg->umax_value + off + size;
-	if (!btf_writable_scalar_region(btf_vmlinux, reg->mem_btf_id, begin, end - begin)) {
+	/* A single unknown bit leaves just two possible starts. Keep the
+	 * whole writable-span check even when no store can hit the gap.
+	 */
+	delta = end - begin - size;
+	endpoints_only = delta > 1 && is_power_of_2(delta) &&
+			 reg->var_off.mask == delta && reg->var_off.value == reg->smin_value;
+	if (!valid_scalar_store(env, reg->mem_btf_id, begin, end - begin, endpoints_only)) {
 		verbose(env, "safe policy: R%u write outside mutable scalar storage off=%u end=%u\n",
 			regno, begin, end);
 		return -EACCES;
@@ -9566,7 +9632,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	 * stores need writable storage throughout the resident layout.
 	 */
 	if (reg->resident_path != RESIDENT_OWNER_CPU &&
-	    !btf_writable_scalar_region(reg->btf, reg->btf_id, off, size))
+	    !valid_scalar_store(env, reg->btf_id, off, size, false))
 		return false;
 
 	if (reg->resident_path == RESIDENT_OWNER_RECORD)
@@ -25701,18 +25767,18 @@ static int check_nullable_result(struct bpf_verifier_env *env,
 
 static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux);
 
+static const struct btf_type *resident_result_type(const struct bpf_prog_aux *aux)
+{
+	const struct btf_type *proto = ebpfos_entry_proto(aux);
+
+	return proto ? btf_type_skip_modifiers(aux->attach_btf, proto->type, NULL) : NULL;
+}
+
 /* A native entry can carry an address in an integer return slot. Only
  * the resident prototype can identify a pointer to a const scalar.
  */
-static u32 resident_const_result_size(const struct bpf_prog_aux *aux)
+static u32 resident_const_result_size(const struct bpf_prog_aux *aux, const struct btf_type *t)
 {
-	const struct btf_type *t = ebpfos_entry_proto(aux);
-
-	if (!t)
-		return 0;
-	t = btf_type_skip_modifiers(aux->attach_btf, t->type, NULL);
-	if (!t || !btf_type_is_ptr(t))
-		return 0;
 	t = btf_type_by_id(aux->attach_btf, t->type);
 	if (!t || BTF_INFO_KIND(t->info) != BTF_KIND_CONST)
 		return 0;
@@ -25724,10 +25790,12 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 {
 	struct bpf_func_state *frame = cur_func(env);
 	unsigned int i, count = bpf_subprog_returns_two_regs(env, frame->subprogno) ? 2 : 1;
+	const struct bpf_subprog_info *sub = &env->subprog_info[frame->subprogno];
+	const struct btf_type *resident = NULL;
 	int err;
 
-	const struct bpf_subprog_info *sub = &env->subprog_info[frame->subprogno];
-
+	if (!frame->subprogno && env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+		resident = resident_result_type(env->prog->aux);
 	if (sub->native_frame && sub->native_abi.result_buffer)
 		return 0;
 	if (sub->result_argument)
@@ -25782,15 +25850,20 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		}
 		if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
 			continue;
-		if (!frame->subprogno && count == 1 && result && btf_type_is_int(result) &&
-		    result->size == BPF_REG_SIZE) {
-			u32 size = resident_const_result_size(env->prog->aux);
+		/* A scalar return slot supplies no address provenance. Only a
+		 * proven zero or the checked const-storage case can fill it
+		 * when the resident caller expects a pointer.
+		 */
+		if (resident && btf_type_is_ptr(resident)) {
+			u32 size = resident_const_result_size(env->prog->aux, resident);
 
-			if (size) {
-				if (bpf_register_is_null(reg))
-					return mark_chain_precision(env, regno);
+			if (bpf_register_is_null(reg))
+				return mark_chain_precision(env, regno);
+			if (size && result && btf_type_is_int(result) &&
+			    result->size == BPF_REG_SIZE)
 				return check_readonly_byte_result(env, regno, size, false);
-			}
+			verbose(env, "safe policy: unproven resident pointer result\n");
+			return -EACCES;
 		}
 		/* Callers receive an unknown scalar for each remaining word. */
 		if (reg->type != SCALAR_VALUE) {
@@ -25800,7 +25873,7 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		/* Callers narrow a native boolean to 0..1. Prove the returned
 		 * byte at every exit without constraining the upper bytes.
 		 */
-		if (native_bool_result(result)) {
+		if (native_bool_result(result) || native_bool_result(resident)) {
 			if (!tnum_in(tnum_range(0, 1), tnum_cast(reg->var_off, 1))) {
 				verbose(env, "safe policy: invalid native boolean result\n");
 				return -EACCES;
@@ -27947,10 +28020,15 @@ static int ebpfos_check_entry_slots(struct bpf_verifier_env *env,
 			goto bad_result;
 	} else if (resident.result_words) {
 		const struct btf_type *result = native_subprog_result_type(env, 0);
-		const struct btf_type *target = btf_type_by_id(aux->attach_btf, proto->type);
+		const struct btf_type *target = btf_type_skip_modifiers(aux->attach_btf,
+									     proto->type, NULL);
 		u32 supplied, required;
 
+		/* A resident boolean needs a scalar whose low byte can be
+		 * proved at exit, even when the entry declares a wider integer.
+		 */
 		if (!result || !target || entry->result_word_mask != resident.result_word_mask ||
+		    (native_bool_result(target) && !btf_type_is_scalar(result)) ||
 		    IS_ERR(btf_resolve_size(aux->btf, result, &supplied)) ||
 		    IS_ERR(btf_resolve_size(aux->attach_btf, target, &required)))
 			goto bad_result;

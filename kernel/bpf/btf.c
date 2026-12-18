@@ -2269,7 +2269,7 @@ enum btf_region_access {
  * keeps its ordinary typed access, including inside arrays and unions.
  */
 static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
-			     u32 size, enum btf_region_access access)
+			     u32 size, enum btf_region_access access, bool *has_bool)
 {
 	const struct btf_type *t = btf_type_by_id(btf, id);
 	const struct btf_array *array;
@@ -2290,6 +2290,14 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 	 */
 	if (btf_type_is_ptr(t))
 		return access == BTF_SLOT_WRITE && !off && size == sizeof(void *);
+	/* A byte view must preserve every overlapping boolean, including
+	 * members of embedded records and elements of scalar arrays.
+	 */
+	if (has_bool && btf_type_is_int(t) && (btf_int_encoding(t) & BTF_INT_BOOL)) {
+		if (t->size != 1)
+			return false;
+		*has_bool = true;
+	}
 	if (btf_type_is_int(t) || btf_is_any_enum(t) || BTF_INFO_KIND(t->info) == BTF_KIND_FLOAT)
 		return access != BTF_SLOT_WRITE;
 	if (btf_type_is_array(t)) {
@@ -2300,15 +2308,15 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 		first = off / bytes;
 		last = (off + size - 1) / bytes;
 		if (first == last)
-			return btf_check_region(btf, array->type, off % bytes, size, access);
+			return btf_check_region(btf, array->type, off % bytes, size, access, has_bool);
 		if (access == BTF_SLOT_WRITE)
 			return false;
 		return btf_check_region(btf, array->type, off % bytes,
-					bytes - off % bytes, access) &&
+					bytes - off % bytes, access, has_bool) &&
 		       btf_check_region(btf, array->type, 0,
-					(off + size - 1) % bytes + 1, access) &&
+					(off + size - 1) % bytes + 1, access, has_bool) &&
 		       (last == first + 1 ||
-			btf_check_region(btf, array->type, 0, bytes, access));
+			btf_check_region(btf, array->type, 0, bytes, access, has_bool));
 	}
 	if (!btf_type_is_struct(t) || (access == BTF_SLOT_WRITE && btf_kind(t) == BTF_KIND_UNION))
 		return false;
@@ -2351,9 +2359,9 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 			return false;
 		if (access == BTF_SLOT_WRITE)
 			return begin <= off && end == off + size &&
-			       btf_check_region(btf, m->type, off - begin, size, access);
+			       btf_check_region(btf, m->type, off - begin, size, access, has_bool);
 		if (!btf_check_region(btf, m->type, max(off, begin) - begin,
-				      end - max(off, begin), access))
+				      end - max(off, begin), access, has_bool))
 			return false;
 	}
 	return access != BTF_SLOT_WRITE;
@@ -2362,24 +2370,25 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 bool btf_type_is_scalar_region(const struct btf *btf, u32 type_id,
 			      u32 off, u32 size)
 {
-	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_READ);
+	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_READ, NULL);
 }
 
 bool btf_writable_scalar_region(const struct btf *btf, u32 type_id,
-				u32 off, u32 size)
+				u32 off, u32 size, bool *has_bool)
 {
-	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_WRITE);
+	*has_bool = false;
+	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_WRITE, has_bool);
 }
 
 bool btf_writable_scalar_field(const struct btf *btf, u32 type_id,
 			       u32 off, u32 size)
 {
-	return btf_check_region(btf, type_id, off, size, BTF_FIELD_WRITE);
+	return btf_check_region(btf, type_id, off, size, BTF_FIELD_WRITE, NULL);
 }
 
 bool btf_writable_pointer_slot(const struct btf *btf, u32 type_id, u32 off)
 {
-	return btf_check_region(btf, type_id, off, sizeof(void *), BTF_SLOT_WRITE);
+	return btf_check_region(btf, type_id, off, sizeof(void *), BTF_SLOT_WRITE, NULL);
 }
 
 /* True when reading `size` bytes at `off` is exactly one integer member of
