@@ -208,6 +208,10 @@ PROJECTION_PAIR(word_alu, "w1 += 1; *(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 
 PROJECTION_PAIR(variable_mask, "r3 = *(u32 *)(r2 + 0); r3 |= r1; r1 = r3")
 PROJECTION_PAIR(address_product, "r1 *= 7")
 PROJECTION_PAIR(address_shift, "r1 >>= 32")
+PROJECTION_PAIR(address_sum, "r3 = r2; r3 -= r1; r1 += r3")
+PROJECTION_PAIR(reverse_sum, "r3 = r2; r3 -= r1; r3 += r1; r1 = r3")
+PROJECTION_PAIR(address_delta, "r1 -= 536870912")
+PROJECTION_PAIR(negative_offset, "r1 += -536870912")
 PROJECTION(intact_spill, "*(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 8); r0 = *(u32 *)(r1 + 0)")
 
 char _license[] SEC("license") = "GPL";

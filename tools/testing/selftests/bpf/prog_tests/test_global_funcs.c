@@ -694,6 +694,10 @@ static void subtest_address_projections(bool safe)
 		{ "variable_mask", "variable_mask_read", "bitwise operator |= on pointer prohibited" },
 		{ "address_product", "address_product_read", "pointer arithmetic with *= operator prohibited" },
 		{ "address_shift", "address_shift_read", "pointer arithmetic with >>= operator prohibited" },
+		{ "address_sum", "address_sum_read", "register with unbounded min value" },
+		{ "reverse_sum", "reverse_sum_read", "register with unbounded min value" },
+		{ "address_delta", "address_delta_read", "pointer and 536870912 is not allowed" },
+		{ "negative_offset", "negative_offset_read", "pointer and -536870912 is not allowed" },
 	};
 
 	check_projection("store_pointer", safe, safe ? "cannot write into rdonly_mem" : NULL);

@@ -22052,6 +22052,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	return 0;
 }
 
+static bool offset_out_of_range(s64 off)
+{
+	return off >= BPF_MAX_VAR_OFF || off <= -BPF_MAX_VAR_OFF;
+}
+
 static bool check_reg_sane_offset_scalar(struct bpf_verifier_env *env,
 					 const struct bpf_reg_state *reg,
 					 enum bpf_reg_type type)
@@ -22060,7 +22065,7 @@ static bool check_reg_sane_offset_scalar(struct bpf_verifier_env *env,
 	s64 val = reg->var_off.value;
 	s64 smin = reg->smin_value;
 
-	if (known && (val >= BPF_MAX_VAR_OFF || val <= -BPF_MAX_VAR_OFF)) {
+	if (known && offset_out_of_range(val)) {
 		verbose(env, "math between %s pointer and %lld is not allowed\n",
 			reg_type_str(env, type), val);
 		return false;
@@ -22072,7 +22077,7 @@ static bool check_reg_sane_offset_scalar(struct bpf_verifier_env *env,
 		return false;
 	}
 
-	if (smin >= BPF_MAX_VAR_OFF || smin <= -BPF_MAX_VAR_OFF) {
+	if (offset_out_of_range(smin)) {
 		verbose(env, "value %lld makes %s pointer be out of bounds\n",
 			smin, reg_type_str(env, type));
 		return false;
@@ -22604,6 +22609,16 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 		verbose(env, "R%d pointer arithmetic on %s prohibited\n",
 			dst, reg_type_str(env, ptr_reg->type));
 		return -EACCES;
+	}
+
+	/* A displacement outside the pointer domain can still contribute
+	 * to an integer sum or difference. Forget both operands' address
+	 * facts before the destination could inherit any pointer state.
+	 */
+	if ((opcode == BPF_ADD || opcode == BPF_SUB) &&
+	    offset_out_of_range(smin_val) && can_project_address(env, ptr_reg)) {
+		__mark_reg_unknown(env, dst_reg);
+		return 0;
 	}
 
 	/* In case of 'scalar += pointer', dst_reg inherits pointer type and id.
