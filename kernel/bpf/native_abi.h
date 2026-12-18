@@ -205,13 +205,19 @@ int bpf_native_abi_plan(struct btf *btf, const struct btf_type *proto,
   } else {
    arg->reg = -1;
    const struct btf_type *value = btf_type_skip_modifiers(btf, params[i].type, NULL);
-   u32 alignment = cell_abi_type_alignment(btf, params[i].type);
-   if (!btf_type_is_struct(value)) alignment = 0;
+   u32 alignment = btf_type_is_struct(value) ?
+    cell_abi_type_alignment(btf, params[i].type) : 0;
+   u64 offset, end;
+
+   /* A conflicting or malformed declaration is not an alignment. */
+   if (alignment == ~0U) return -EINVAL;
    if (!alignment) alignment = size == 16 && !err ? 16 : 8;
    alignment = max(alignment, 8u);
-   abi->stack_size = round_up(abi->stack_size, alignment);
-   arg->stack_offset = abi->stack_size;
-   abi->stack_size += round_up(size, 8u);
+   offset = round_up((u64)abi->stack_size, alignment);
+   end = offset + round_up((u64)size, 8u);
+   if (end > U32_MAX) return -EOVERFLOW;
+   arg->stack_offset = offset;
+   abi->stack_size = end;
 #if defined(CONFIG_CC_IS_CLANG) && CONFIG_CLANG_VERSION < 200000
    /* The native Clang 18/19 x86 convention shadows R9 when a scalar
     * i128 cannot start in the remaining register slot. Record arguments
@@ -249,6 +255,7 @@ int bpf_native_abi_tail(struct btf *btf, const struct btf_type *function,
  if (!count) return 0;
  if (count == ~0U) return -EINVAL;
  overflow = count > registers ? count - registers : 0;
+ if (overflow > (U32_MAX - abi->stack_size) / 8) return -EOVERFLOW;
  abi->tail_types = types + sizeof(prefix) - 1;
  abi->tail_count = count;
  abi->stack_size += overflow * 8;

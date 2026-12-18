@@ -27366,10 +27366,12 @@ static int check_native_frames(struct bpf_verifier_env *env)
 			}
 			proto = btf_type_by_id(btf, fn->type);
 			err = bpf_native_abi_plan(btf, proto, &sub->native_abi, aux->trusted_kernel);
-			if (err)
+			if (!err)
+				err = bpf_native_abi_tail(btf, fn, &sub->native_abi);
+			if (err) {
+				verbose(env, "invalid native ABI layout for func#%u\n", i);
 				return err;
-			err = bpf_native_abi_tail(btf, fn, &sub->native_abi);
-			if (err) return err;
+			}
 			/* Include the typed variadic tail in the incoming extent.
 			 * A trusted physical frame may differ from the source ABI.
 			 */
