@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#define BPF_NO_KFUNC_PROTOTYPES
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 
@@ -145,6 +146,15 @@ SEC("?component/bpf_fexit_test_ret_ppfile")
 NATIVE __u64 bpf_fexit_test_ret_ppfile(void)
 {
 	return pointer_result;
+}
+
+/* The caller declares a full word but the resident parameter is a char. */
+extern int bpf_strchr(const char *s, int c) __weak __ksym;
+
+SEC("?component/bpf_fentry_test1")
+NATIVE int promoted_char(int value)
+{
+	return bpf_strchr("word", wide);
 }
 
 SEC("?component/bpf_fentry_test1")
