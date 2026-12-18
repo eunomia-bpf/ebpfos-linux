@@ -1469,7 +1469,7 @@ static int acquire_reference(struct bpf_verifier_env *env, int insn_idx)
 }
 
 static int acquire_lock_state(struct bpf_verifier_env *env, int insn_idx, enum ref_state_type type,
-			      int id, void *ptr)
+			      int id, void *ptr, u32 off)
 {
 	struct bpf_verifier_state *state = env->cur_state;
 	struct bpf_reference_state *s;
@@ -1480,6 +1480,7 @@ static int acquire_lock_state(struct bpf_verifier_env *env, int insn_idx, enum r
 	s->type = type;
 	s->id = id;
 	s->ptr = ptr;
+	s->lock_off = off;
 	s->lock_frameno = env->prog->aux->safety_policy == BPF_POLICY_SAFE ? state->curframe : 0;
 
 	state->active_locks++;
@@ -9418,30 +9419,47 @@ static const struct btf_type *resident_field_step(const struct btf_type *t, u64 
 	return NULL;
 }
 
+/* A typedef can provide the only name for an embedded record. */
+static const struct btf_type *resident_guard_record(const struct btf_type *t)
+{
+	if (btf_type_is_typedef(t)) {
+		t = btf_type_by_id(btf_vmlinux, t->type);
+		if (!t || t->name_off)
+			return NULL;
+	}
+	return __btf_type_is_struct(t) ? t : NULL;
+}
+
 /* A guard must stay immutable through every enclosing record. Derive
  * each spelling from the same resident offset, including embedded roots.
  */
 static const struct btf_type *resident_guard_leaf(u32 id, u32 offset, u32 size)
 {
 	const struct btf_type *t = btf_type_by_id(btf_vmlinux, id);
+	const struct btf_type *record;
 	u64 off = offset;
 
 	if (!t || !__btf_type_is_struct(t) || off + size > t->size)
 		return NULL;
-	while (__btf_type_is_struct(t)) {
+	while ((record = resident_guard_record(t))) {
 		char *path __free(kfree) = NULL;
 		const struct btf_type *leaf;
 		u64 pos;
 
 		if (!t->name_off)
 			return NULL;
-		t = resident_field_step(t, &off, size, &path);
+		if (record != t) {
+			path = kstrdup(btf_name_by_offset(btf_vmlinux, t->name_off), GFP_KERNEL);
+			if (!path)
+				return NULL;
+		}
+		t = resident_field_step(record, &off, size, &path);
 		if (!t)
 			return NULL;
 		pos = off;
 		leaf = t;
-		while (__btf_type_is_struct(leaf)) {
-			leaf = resident_field_step(leaf, &pos, size, &path);
+		while ((record = resident_guard_record(leaf))) {
+			leaf = resident_field_step(record, &pos, size, &path);
 			if (!leaf)
 				return NULL;
 		}
@@ -9469,8 +9487,8 @@ static bool resident_guard_slot(u32 id, u32 offset, u32 target)
 	return slot && btf_type_is_ptr(slot) && slot->type == target;
 }
 
-/* The callback pins the allocation, not a replacement pointer. */
-static bool resident_percpu_slot(u32 id, u32 offset, u32 target)
+/* Preserve the registered pointer and its address space at each callback hop. */
+static bool resident_callback_slot(u32 id, u32 offset, u32 target, enum bpf_type_flag expected)
 {
 	const struct btf_type *slot = resident_guard_leaf(id, offset, sizeof(void *));
 	enum bpf_type_flag flags = 0;
@@ -9479,7 +9497,7 @@ static bool resident_percpu_slot(u32 id, u32 offset, u32 target)
 	if (!slot || !btf_type_is_ptr(slot) || !target)
 		return false;
 	btf_pointer_flags(btf_vmlinux, slot->type, &flags, NULL);
-	return flags == MEM_PERCPU &&
+	return flags == expected &&
 	       btf_type_skip_modifiers(btf_vmlinux, slot->type, &pointee) && pointee == target;
 }
 
@@ -10083,10 +10101,9 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 	if (!lock)
 		return false;
 	if (state->curframe == 1 && state->active_locks && zero && lock->clears) {
-		held = find_lock_state(state, REF_TYPE_NATIVE_LOCK,
-				       reg->resident_record_off + lock->offset + 1,
-				       state->active_lock_ptr);
-		if (!held || held->lock_frameno != state->curframe ||
+		held = find_lock_state(state, REF_TYPE_NATIVE_LOCK, 0, state->active_lock_ptr);
+		if (!held || held->lock_off != reg->resident_record_off + lock->offset + 1 ||
+		    held->lock_frameno != state->curframe ||
 		    kallsyms_lookup_name(held->ptr) != lock->acquire)
 			return false;
 		field = lock->clears;
@@ -10446,14 +10463,23 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	if (!rule || !rule->target_id || rule->percpu)
 		return false;
 	if (rule->entry_prefix) {
-		if (kind != PTR_TO_MEM)
+		/* Only an immutable void pointer can take its concrete
+		 * type from the registered entry.
+		 */
+		if (kind != PTR_TO_MEM || rule->array || !resident_guard_slot(src->btf_id, off, 0))
 			return false;
 		id = *rule->target_id;
 		if (!btf_type_by_id(btf_vmlinux, id)->size)
 			return false;
 	} else if (kind != PTR_TO_BTF_ID || id != *rule->target_id) {
 		return false;
+	} else if (src->resident_path == RESIDENT_FIELD &&
+		   !resident_guard_slot(src->btf_id, off, id)) {
+		/* A borrowed parent cannot pin a replaceable child. */
+		return false;
 	}
+	if (rule->callback && !resident_callback_slot(src->btf_id, off, id, flags))
+		return false;
 	if (rule->array) {
 		const struct ebpfos_counted_array *a = rule->array;
 
@@ -10461,8 +10487,7 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 		    env->prog->insnsi[env->insn_idx].off != off)
 			return false;
 		/* A positive count covers only the array published with it. */
-		if (!resident_guard_slot(src->btf_id, off, id) ||
-		    !resident_guard_field(src->btf_id, a->count_off, sizeof(u32)) ||
+		if (!resident_guard_field(src->btf_id, a->count_off, sizeof(u32)) ||
 		    !resident_counted_array(env, id, a))
 			return false;
 	}
@@ -10909,7 +10934,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			const struct ebpfos_borrow *rule = resident_rule(env, &source, off);
 
 			if (rule && rule->percpu && rule->target_id && btf_id == *rule->target_id &&
-			    resident_percpu_slot(source.btf_id, off, btf_id))
+			    resident_callback_slot(source.btf_id, off, btf_id, MEM_PERCPU))
 				regs[value_regno].resident_path = RESIDENT_PERCPU;
 		}
 		if (regs[value_regno].type == SCALAR_VALUE) {
@@ -12467,7 +12492,7 @@ static int process_spin_lock(struct bpf_verifier_env *env, int regno, int flags)
 			type = REF_TYPE_RES_LOCK;
 		else
 			type = REF_TYPE_LOCK;
-		err = acquire_lock_state(env, env->insn_idx, type, reg->id, ptr);
+		err = acquire_lock_state(env, env->insn_idx, type, reg->id, ptr, 0);
 		if (err < 0) {
 			verbose(env, "Failed to acquire lock state\n");
 			return err;
@@ -20582,7 +20607,7 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					    struct btf *btf,
 					    const struct bpf_kfunc_desc *desc,
 					    const struct btf_type *declaration,
-					    u32 arg_id, u32 lock_id)
+					    u32 arg_id, u32 lock_id, u32 lock_off)
 {
 	const char *name, *lock, *unlock;
 
@@ -20603,17 +20628,16 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 		return -EACCES;
 	}
 
-	/* Mutex entry points share a release, but only for the same object.
-	 * Argument-free locks such as console_lock retain their singleton key.
-	 */
 	lock = ebpfos_native_lock_acquire(name);
 	unlock = ebpfos_native_lock_release(name);
-	if ((lock || unlock) && !strcmp(lock ?: unlock, "mutex_lock")) {
-		if (!arg_id) {
-			verbose(env, "safe policy: %s requires a tracked mutex\n", name);
+	if (lock || unlock) {
+		if (!btf_type_vlen(btf_type_by_id(btf, declaration->type))) {
+			lock_id = 0;
+			lock_off = 0;
+		} else if (!lock_id && !lock_off) {
+			verbose(env, "safe policy: %s requires a tracked lock object\n", name);
 			return -EINVAL;
 		}
-		lock_id = arg_id;
 	}
 	if (lock) {
 		if (find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id, (void *)lock)) {
@@ -20622,10 +20646,14 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 			return -EINVAL;
 		}
 		return acquire_lock_state(env, env->insn_idx, REF_TYPE_NATIVE_LOCK, lock_id,
-					  (void *)lock);
+					  (void *)lock, lock_off);
 	}
 	if (unlock) {
-		if (!find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id, (void *)unlock)) {
+		struct bpf_reference_state *held;
+
+		held = find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id,
+				       (void *)unlock);
+		if (!held || held->lock_off != lock_off) {
 			verbose(env, "safe policy: %s without a matching acquire of the same lock in this function\n",
 				name);
 			return -EINVAL;
@@ -20641,15 +20669,25 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
                                       const struct btf_type *declaration,
                                       struct bpf_kfunc_desc *desc)
 {
-	/* Preserve the selected slot across the prototype check. Zero
-	 * belongs to the ordinary name-only lock domain.
-	 */
 	const struct bpf_reg_state *arg = &cur_regs(env)[BPF_REG_1];
-	u32 arg_id = env->prog->aux->safety_policy == BPF_POLICY_SAFE ? native_ref_id(arg) : 0;
-	u32 lock_id = arg->resident_path == RESIDENT_OWNER_RECORD ?
-		      arg->resident_record_off + arg->var_off.value + 1 : 0;
 	u32 owner = cur_func(env)->subprogno;
+	u32 arg_id = 0, lock_id = 0, lock_off = 0;
 	int err;
+
+	/* Save the object and constant member offset before R1 is clobbered.
+	 * Resident locks use a one-based CPU slot with no pointer ID.
+	 * The all-zero key is reserved for argument-free locks.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    base_type(arg->type) == PTR_TO_BTF_ID && tnum_is_const(arg->var_off)) {
+		arg_id = native_ref_id(arg);
+		if (arg->resident_path == RESIDENT_OWNER_RECORD) {
+			lock_off = arg->resident_record_off + arg->var_off.value + 1;
+		} else if (arg->id) {
+			lock_id = arg->id;
+			lock_off = arg->var_off.value;
+		}
+	}
 
 	/* An implicit current-task or global argument can also consume a
 	 * resource. A memory contract does not describe those effects.
@@ -20662,7 +20700,8 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
 			owner, bpf_verifier_subprog_name(env, owner));
 	}
 	if (!err)
-		err = check_ebpfos_safe_native_effects(env, btf, desc, declaration, arg_id, lock_id);
+		err = check_ebpfos_safe_native_effects(env, btf, desc, declaration, arg_id,
+						       lock_id, lock_off);
 	return err;
 }
 
