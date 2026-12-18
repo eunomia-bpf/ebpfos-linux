@@ -6857,6 +6857,23 @@ static void scrub_special_slot(struct bpf_func_state *state, int spi)
 			scrub_spilled_slot(&state->stack[spi].slot_type[i]);
 }
 
+static bool is_livepatch_component(const struct bpf_verifier_env *env)
+{
+	return env->prog->aux->ebpfos_component &&
+	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
+}
+
+/* Truncating an address in a privileged livepatch can expose its low
+ * bits, but cannot transfer the pointer, a reference or an object bound.
+ */
+static bool can_truncate_address(const struct bpf_verifier_env *env,
+				 const struct bpf_reg_state *reg)
+{
+	return env->allow_ptr_leaks && is_livepatch_component(env) &&
+	       (base_type(reg->type) == PTR_TO_BTF_ID || base_type(reg->type) == PTR_TO_MEM) &&
+	       !reg->ref_obj_id && !(reg->type & (MEM_ALLOC | NON_OWN_REF));
+}
+
 /* check_stack_{read,write}_fixed_off functions track spill/fill of registers,
  * stack boundary and alignment are checked in check_mem_access()
  */
@@ -6928,7 +6945,8 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
 		__mark_reg_known(tmp_reg, insn->imm);
 		tmp_reg->type = SCALAR_VALUE;
 		save_register_state(env, state, spi, tmp_reg, size);
-	} else if (reg && is_spillable_regtype(reg->type)) {
+	} else if (reg && is_spillable_regtype(reg->type) &&
+		   !(size < BPF_REG_SIZE && can_truncate_address(env, reg))) {
 		/* register containing pointer is being spilled into stack */
 		if (size != BPF_REG_SIZE) {
 			verbose_linfo(env, insn_idx, "; ");
@@ -6943,6 +6961,9 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
 	} else {
 		u8 type = STACK_MISC;
 
+		/* A truncated pointer store initializes only the written bytes.
+		 * No subsequent fill can recover the original pointer state.
+		 */
 		scrub_special_slot(state, spi);
 
 		/* when we zero initialize stack slots mark them as such */
@@ -6969,12 +6990,6 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
 	if (insn_flags)
 		return bpf_push_jmp_history(env, env->cur_state, insn_flags, (struct bpf_linked_regs){});
 	return 0;
-}
-
-static bool is_livepatch_component(const struct bpf_verifier_env *env)
-{
-	return env->prog->aux->ebpfos_component &&
-	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
 }
 
 /* Write the stack: 'stack[ptr_regno + off] = value_regno'. 'ptr_regno' is
@@ -22484,7 +22499,12 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 	}
 
 	if (BPF_CLASS(insn->code) != BPF_ALU64) {
-		/* 32-bit ALU ops on pointers produce (meaningless) scalars */
+		/* Neither operand can donate pointer facts to an ALU32 result. */
+		if (can_truncate_address(env, ptr_reg)) {
+			__mark_reg_unknown(env, dst_reg);
+			zext_32_to_64(dst_reg);
+			return 0;
+		}
 		if (opcode == BPF_SUB && env->allow_ptr_leaks) {
 			__mark_reg_unknown(env, dst_reg);
 			return 0;
