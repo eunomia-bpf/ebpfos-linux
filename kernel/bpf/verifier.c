@@ -9383,14 +9383,20 @@ static const struct kparam_string safe_write_list = {
 };
 __core_param_cb(ebpfos_safe_writes, &param_ops_string, .str = &safe_write_list, 0);
 
-/* Match the full resident path of embedded callback storage. */
-static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off, int size,
-					 bool scalar)
+/* Resolve the store from the resident root. A registered grant must
+ * name that same leaf, even if another field has the same width.
+ */
+static bool ebpfos_nested_write_allowed(u32 id, u64 off, u32 size, u32 kind,
+					const char *grant)
 {
-	const struct btf *btf = reg->btf;
-	const struct btf_type *t = btf_type_by_id(btf, reg->btf_id);
+	const struct btf *btf = btf_vmlinux;
+	const struct btf_type *t = btf_type_by_id(btf, id);
 	char *path __free(kfree) = NULL;
-	u32 pos = off;
+	u64 pos = off;
+
+	if (!t || !__btf_type_is_struct(t) || !t->name_off ||
+	    pos > t->size || size > t->size - pos)
+		return false;
 
 	while (__btf_type_is_struct(t)) {
 		const struct btf_member *m;
@@ -9405,7 +9411,7 @@ static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off
 			child = btf_type_by_id(btf, m->type);
 			if (!child || IS_ERR(btf_resolve_size(btf, child, &bytes)))
 				return false;
-			if ((u64)pos + size <= (u64)start / 8 + bytes)
+			if (pos + size <= (u64)start / 8 + bytes)
 				break;
 		}
 		if (i == btf_type_vlen(t) || !m->name_off)
@@ -9420,14 +9426,19 @@ static bool ebpfos_nested_write_allowed(const struct bpf_reg_state *reg, int off
 		pos -= start / 8;
 		t = child;
 	}
-	if (scalar) {
-		while (btf_type_is_typedef(t))
-			t = btf_type_by_id(btf, t->type);
-		return !pos && btf_type_is_int(t) && t->size == size && !btf_int_offset(t) &&
-		       btf_int_bits(t) == size * BITS_PER_BYTE && parse_option_str(ebpfos_safe_writes, path);
-	}
-	return btf_type_is_array(t) && btf_plain_scalar_global(btf, btf_array(t)->type) &&
-	       parse_option_str(ebpfos_safe_writes, path);
+	if (!path || (grant && strcmp(path, grant)) ||
+	    !parse_option_str(ebpfos_safe_writes, path))
+		return false;
+	if (kind == BTF_KIND_ARRAY)
+		return btf_type_is_array(t) && btf_plain_scalar_global(btf, btf_array(t)->type);
+	while (btf_type_is_typedef(t))
+		t = btf_type_by_id(btf, t->type);
+	if (pos || btf_kind(t) != kind)
+		return false;
+	if (kind == BTF_KIND_PTR)
+		return grant && size == sizeof(void *);
+	return kind == BTF_KIND_INT && t->size == size && !btf_int_offset(t) &&
+	       btf_int_bits(t) == size * BITS_PER_BYTE;
 }
 
 static struct ebpfos_percpu_atomic *percpu_atomics __ro_after_init;
@@ -9693,9 +9704,10 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		return !count || check_native_preempt_pair(env);
 	}
 	if (resident_owner_write(env, reg, off, size))
-		return ebpfos_nested_write_allowed(reg, off, size, true);
+		return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT, NULL);
 	return (cpu_atomic || env->prog->type == BPF_PROG_TYPE_STRUCT_OPS) &&
-	       ebpfos_nested_write_allowed(reg, off, size, cpu_atomic);
+	       ebpfos_nested_write_allowed(reg->btf_id, off, size,
+					   cpu_atomic ? BTF_KIND_INT : BTF_KIND_ARRAY, NULL);
 }
 
 static struct ebpfos_borrow *resident_borrows __ro_after_init;
@@ -9889,8 +9901,8 @@ static bool resident_entry_update(struct bpf_verifier_env *env,
 		return false;
 	for (field = rule->entry_updates; field->grant; field++)
 		if (field->offset == off && field->size == size)
-			return parse_option_str(ebpfos_safe_writes, field->grant) &&
-			       btf_int_word_field(reg->btf, reg->btf_id, off, size);
+			return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT,
+							    field->grant);
 	return false;
 }
 
@@ -9976,7 +9988,8 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 	const struct ebpfos_record_lock *lock;
 	struct bpf_reference_state *held;
 	bool zero = BPF_CLASS(insn->code) == BPF_ST && !insn->imm;
-	int layout;
+	u64 pos = (u64)reg->resident_record_off + off;
+	u32 layout;
 
 	if (BPF_MODE(insn->code) != BPF_MEM || !tnum_is_const(reg->var_off))
 		return false;
@@ -10017,12 +10030,11 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 			break;
 	if (field->direct_only && (state->curframe != 1 || !resident_private_chain(env)))
 		return false;
-	if (!field->grant || !parse_option_str(ebpfos_safe_writes, field->grant))
+	if (!field->grant)
 		return false;
 	layout = ebpfos_percpu_layout(btf_vmlinux, 0);
-	if (layout <= 0)
-		return false;
-	return requested_field(env, layout, (u64)reg->resident_record_off + off, size);
+	return layout && requested_field(env, layout, pos, size) &&
+	       ebpfos_nested_write_allowed(layout, pos, size, BTF_KIND_INT, field->grant);
 }
 
 static bool resident_slot_matches(struct bpf_verifier_env *env, const struct bpf_reg_state *dst,
@@ -10070,7 +10082,7 @@ static bool resident_owner_clear(struct bpf_verifier_env *env, const struct bpf_
 	rule = resident_rule_at(env, member, -1, true);
 	return rule && rule->live_arg && rule->clear &&
 	       (unsigned long)rule->clear->slot - (unsigned long)__per_cpu_start == off &&
-	       parse_option_str(ebpfos_safe_writes, rule->clear->grant) &&
+	       ebpfos_nested_write_allowed(dst->btf_id, off, size, BTF_KIND_PTR, rule->clear->grant) &&
 	       resident_slot_matches(env, dst, off, member, rule->clear, true);
 }
 
@@ -10100,7 +10112,8 @@ static bool resident_slot_store(struct bpf_verifier_env *env, const struct bpf_r
 	if (!rule || !rule->live_arg || !rule->selected_slot || !resident_cpu_field(rule, src) ||
 	    rule->clear->entry != kallsyms_lookup_name(aux->attach_func_name) ||
 	    (unsigned long)rule->selected_slot->slot - (unsigned long)__per_cpu_start != off ||
-	    !parse_option_str(ebpfos_safe_writes, rule->selected_slot->grant))
+	    !ebpfos_nested_write_allowed(dst->btf_id, off, size, BTF_KIND_PTR,
+					  rule->selected_slot->grant))
 		return false;
 	return resident_slot_matches(env, dst, off, src, rule->clear, false);
 }
@@ -10189,9 +10202,12 @@ static bool resident_move_store(struct bpf_verifier_env *env, int pc)
 				    btf_vmlinux, *m->link_type, false) &&
 	       !parse_option_str(ebpfos_safe_writes, m->guard_grant) &&
 	       parse_option_str(ebpfos_safe_writes, m->move_grant) &&
-	       parse_option_str(ebpfos_safe_writes, m->next_grant) &&
-	       parse_option_str(ebpfos_safe_writes, m->prev_grant) &&
-	       parse_option_str(ebpfos_safe_writes, m->first_grant) &&
+	       ebpfos_nested_write_allowed(obj->btf_id, m->node_off, sizeof(void *),
+					   BTF_KIND_PTR, m->next_grant) &&
+	       ebpfos_nested_write_allowed(obj->btf_id, m->node_off + sizeof(void *),
+					   sizeof(void *), BTF_KIND_PTR, m->prev_grant) &&
+	       ebpfos_nested_write_allowed(head->btf_id, list->offset, sizeof(void *),
+					   BTF_KIND_PTR, m->first_grant) &&
 	       requested_field(env, obj->btf_id, m->node_off, sizeof(void *)) &&
 	       requested_field(env, obj->btf_id, m->node_off + sizeof(void *), sizeof(void *)) &&
 	       requested_field(env, head->btf_id, list->offset, sizeof(void *));
