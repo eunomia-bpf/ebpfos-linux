@@ -238,6 +238,7 @@ void __init sched_clock_init(void)
 #ifdef CONFIG_EBPFOS
 	static struct ebpfos_percpu_atomic clock_word __ro_after_init = {
 		.field = &sched_clock_data.clock,
+		.grant = "__percpu_layout.sched_clock_data.clock",
 	};
 
 	clock_word.entry_id = clock_writer[0];

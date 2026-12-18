@@ -9495,17 +9495,20 @@ void __init ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule)
 }
 #endif
 
-static bool resident_percpu_atomic(struct bpf_prog *prog, int off)
+static bool resident_percpu_atomic(struct bpf_prog *prog, u32 layout, int off)
 {
 	struct bpf_prog_aux *aux = prog->aux;
 	const struct ebpfos_percpu_atomic *rule;
 
 	if (!bpf_native_func_entry(prog) || aux->attach_btf != btf_vmlinux ||
-	    !aux->attach_btf_id || aux->dst_prog || aux->trusted_kernel)
+	    !aux->attach_btf_id || aux->dst_prog || aux->trusted_kernel ||
+	    !layout || layout != ebpfos_percpu_layout(btf_vmlinux, 0))
 		return false;
 	for (rule = percpu_atomics; rule; rule = rule->next)
-		if (rule->entry_id == aux->attach_btf_id &&
-		    (unsigned long)rule->field - (unsigned long)__per_cpu_start == off) {
+		if (rule->entry_id == aux->attach_btf_id && rule->grant &&
+		    (unsigned long)rule->field - (unsigned long)__per_cpu_start == off &&
+		    ebpfos_nested_write_allowed(layout, off, sizeof(*rule->field),
+					    BTF_KIND_INT, rule->grant)) {
 			aux->ebpfos_resident_target = aux->attach_btf_id;
 			return true;
 		}
@@ -9697,8 +9700,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	 * A field grant cannot borrow the caller's preemption protection.
 	 */
 	if (cpu) {
-		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1 ||
-			       !resident_percpu_atomic(env->prog, off)))
+		if (!count && (!cpu_atomic || state->native_preempt_frame != state->curframe + 1))
 			return false;
 	} else if (reg->resident_path != RESIDENT_OWNER_CPU && !is_trusted_reg(reg) && !local_counter) {
 		return false;
@@ -9720,6 +9722,9 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	    (!env->ops->btf_struct_access ||
 	     env->ops->btf_struct_access(env->prog, &env->log, reg, off, size)))
 		return false;
+
+	if (cpu_atomic)
+		return resident_percpu_atomic(env->prog, reg->btf_id, off);
 
 	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
 	if (!type || !__btf_type_is_struct(type) || !type->name_off)
@@ -9749,9 +9754,8 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	}
 	if (resident_owner_write(env, reg, off, size))
 		return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT, NULL);
-	return (cpu_atomic || env->prog->type == BPF_PROG_TYPE_STRUCT_OPS) &&
-	       ebpfos_nested_write_allowed(reg->btf_id, off, size,
-					   cpu_atomic ? BTF_KIND_INT : BTF_KIND_ARRAY, NULL);
+	return env->prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
+	       ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_ARRAY, NULL);
 }
 
 static struct ebpfos_borrow *resident_borrows __ro_after_init;

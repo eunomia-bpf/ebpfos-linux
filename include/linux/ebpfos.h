@@ -38,6 +38,7 @@ struct ebpfos_counted_array {
 /* The resident entry and per-CPU word jointly authorize compare-exchange. */
 struct ebpfos_percpu_atomic {
 	const u64 __percpu *field;
+	const char *grant;
 	u32 entry_id;
 	struct ebpfos_percpu_atomic *next;
 };
