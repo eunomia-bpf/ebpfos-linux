@@ -9753,7 +9753,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 		return !count || check_native_preempt_pair(env);
 	}
 	if (resident_owner_write(env, reg, off, size))
-		return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT, NULL);
+		return true;
 	return env->prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
 	       ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_ARRAY, NULL);
 }
@@ -9881,6 +9881,16 @@ resident_rule(struct bpf_verifier_env *env, const struct bpf_reg_state *src, int
 	return resident_rule_at(env, src, off, false);
 }
 
+static bool resident_update_allowed(const struct ebpfos_record_field *field,
+				    u32 id, int off, int size)
+{
+	for (; field->grant; field++)
+		if (field->offset == off && field->size == size)
+			return ebpfos_nested_write_allowed(id, off, size, BTF_KIND_INT,
+							    field->grant);
+	return false;
+}
+
 /* A field request identifies the writer. Only the entry's subsystem
  * can identify a locked owner. Retain its exact argument and BTF root
  * through a direct private call, and check the full field path separately.
@@ -9905,11 +9915,13 @@ static bool resident_owner_write(struct bpf_verifier_env *env,
 	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
 	entry = kallsyms_lookup_name(aux->attach_func_name);
 	for (rule = resident_borrows; rule; rule = rule->next)
-		if (rule->owner_write && rule->live_arg && !rule->callback &&
+		if (rule->private_updates && rule->live_arg && !rule->callback &&
+		    rule->clear && rule->clear->entry == entry &&
 		    (!rule->entry_prefix || str_has_prefix(aux->attach_func_name, rule->entry_prefix)) &&
 		    *rule->owner_id == reg->btf_id && rule->owner_size == type->size &&
-		    rule->live_arg(entry, reg->resident_arg) && rule->owner_write(entry, off, size))
-			return true;
+		    rule->live_arg(entry, reg->resident_arg))
+			return resident_update_allowed(rule->private_updates, reg->btf_id,
+						       off, size);
 	return false;
 }
 
@@ -9928,7 +9940,6 @@ static bool resident_entry_update(struct bpf_verifier_env *env,
 {
 	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
 	const struct bpf_prog_aux *aux = env->prog->aux;
-	const struct ebpfos_record_field *field;
 	const struct ebpfos_borrow *rule;
 
 	if (env->cur_state->curframe || env->cur_state->active_locks ||
@@ -9943,11 +9954,7 @@ static bool resident_entry_update(struct bpf_verifier_env *env,
 	    rule->clear->entry != kallsyms_lookup_name(aux->attach_func_name) ||
 	    !resident_cpu_field(rule, reg))
 		return false;
-	for (field = rule->entry_updates; field->grant; field++)
-		if (field->offset == off && field->size == size)
-			return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_INT,
-							    field->grant);
-	return false;
+	return resident_update_allowed(rule->entry_updates, reg->btf_id, off, size);
 }
 
 /* A bounded CPU alone does not identify the locked instance. Require a

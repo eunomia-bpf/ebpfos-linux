@@ -9052,6 +9052,19 @@ static const struct ebpfos_record_field selected_times[] = {
 	ENTITY_FIELD(prev_sum_exec_runtime),
 	{}
 };
+
+static const struct ebpfos_record_field selected_avg[] = {
+	ENTITY_FIELD(avg.last_update_time),
+	ENTITY_FIELD(avg.load_sum),
+	ENTITY_FIELD(avg.runnable_sum),
+	ENTITY_FIELD(avg.util_sum),
+	ENTITY_FIELD(avg.period_contrib),
+	ENTITY_FIELD(avg.load_avg),
+	ENTITY_FIELD(avg.runnable_avg),
+	ENTITY_FIELD(avg.util_avg),
+	ENTITY_FIELD(avg.util_est),
+	{}
+};
 #undef ENTITY_FIELD
 
 /* Only the selected task's entity may become current. The runqueue
@@ -9067,13 +9080,6 @@ static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
 	.member_off = offsetof(struct task_struct, se),
 	.grant = "__percpu_layout.runqueues.cfs.next",
 };
-
-static bool sched_entity_avg_write(unsigned long address, u32 offset, u32 size)
-{
-	return address == (unsigned long)fair_sched_class.set_next_task &&
-	       offset >= offsetof(struct task_struct, se.avg) &&
-	       (u64)offset + size <= offsetofend(struct task_struct, se.avg);
-}
 
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
@@ -9141,10 +9147,10 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	{ EBPFOS_FIELD(task_struct, thread_info.cpu), .live_arg = sched_selected_task,
 	  .cpu_index = true,
 #ifndef CONFIG_FAIR_GROUP_SCHED
-	  .owner_write = sched_entity_avg_write,
 	  .clear = &next_buddy,
 	  .member_read = &timeline_root,
 	  .entry_updates = selected_times,
+	  .private_updates = selected_avg,
 	  .selected_slot = &current_entity,
 #if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
 	  .record_lock = &removed_lock,
