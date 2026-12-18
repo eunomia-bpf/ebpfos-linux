@@ -14467,6 +14467,8 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	off = (s64)sp->var_off.value + arg->stack_offset;
 	/* A slot the frame never grew to has no recorded value. */
 	if (off >= 0 || -off > frame->allocated_stack) {
+		if (safe)
+			return -EACCES;
 		native_value_scope(env, scope, regno);
 		__mark_reg_unknown(env, scope->reg);
 		env->native_arg_temps |= BIT(regno);
@@ -14476,8 +14478,15 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	for (u32 byte = 0; byte < input_bytes; byte++) {
 		u8 type = slot->slot_type[7 - byte];
 
-		if (safe && bpf_is_spilled_reg(slot) && type != STACK_SPILL)
+		/* A reservation proves capacity, not that the caller supplied
+		 * the argument. Check its input width, excluding ABI padding.
+		 */
+		if (safe && (bpf_is_spilled_reg(slot) ? type != STACK_SPILL :
+			     type != STACK_ZERO && type != STACK_MISC)) {
+			verbose(env, "safe policy: missing native argument byte at stack offset %u\n",
+				arg->stack_offset + byte);
 			return -EACCES;
+		}
 		if (type != STACK_ZERO) zero = false;
 	}
 	native_value_scope(env, scope, regno);
@@ -14616,6 +14625,9 @@ static int check_native_scalar_tail(struct bpf_verifier_env *env,
    err = native_stack_arg_at(env, &arg, &temporary, 13, arg.size);regno = 13;
   }
   if (err) return err;
+  if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+      cur_regs(env)[regno].type != SCALAR_VALUE)
+   return -EACCES;
  }
  return 0;
 }
@@ -15022,8 +15034,7 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			}
 			if (location->reg < 0) {
 				if (arg->arg_type == ARG_ANYTHING) {
-					if (env->prog->aux->safety_policy != BPF_POLICY_SAFE ||
-					    (!arg->has_scalar_max && !bits))
+					if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
 						continue;
 					if ((u64)location->stack_offset + bytes > sub->native_arg_in)
 						return -EACCES;
@@ -15031,6 +15042,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				ret = native_stack_arg_at(env, location, &temporary, 13, bytes);
 				if (ret)
 					return ret;
+				if (arg->arg_type == ARG_ANYTHING && temporary.reg->type != SCALAR_VALUE)
+					return -EACCES;
 				regno = 13;
 				goto native_argument;
 			}
@@ -19564,6 +19577,8 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 		if (btf_type_is_scalar(t)) {
 			ret = __check_reg_arg(env, regs, regno, SRC_OP,
 				native ? native_named_input_bytes(btf, &abi.args[i + abi.result_buffer]) : 8);
+			if (ret && native && env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+				return ret;
 			if (reg->type != SCALAR_VALUE) {
 				verbose(env, "R%d is not a scalar\n", regno);
 				return -EINVAL;
