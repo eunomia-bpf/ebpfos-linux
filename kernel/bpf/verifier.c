@@ -14879,35 +14879,37 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	if (!type_may_be_null(arg->arg_type) &&
 	    (reg->type == SCALAR_VALUE || type_may_be_null(reg->type)))
 		return -EACCES;
-	/* A callback prototype cannot turn data into a function pointer.
-	 * Keep the actual target and its null state for the callee body.
+	/* A scalar can satisfy a nullable pointer contract only as zero.
+	 * Preserve that fact across state pruning. Memory arguments still
+	 * need their extent checks, including a separate byte count.
 	 */
+	if (reg->type == SCALAR_VALUE) {
+		int err;
+
+		if (!bpf_register_is_null(reg))
+			return -EACCES;
+		err = mark_chain_precision(env, regno);
+		if (err || base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID)
+			return err;
+	}
+	/* Global type matching strips address spaces. Check them first. */
+	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
+	    ((arg->arg_type ^ reg->type) & (MEM_USER | MEM_PERCPU)))
+		return -EACCES;
+	/* Keep the actual callback target for the callee body. */
 	if (native_callback_arg(arg)) {
-		if (bpf_register_is_null(reg))
-			return mark_chain_precision(env, regno);
 		if (base_type(reg->type) != PTR_TO_BTF_FUNC ||
 		    reg->type & (PTR_UNTRUSTED | MEM_USER | MEM_PERCPU) ||
 		    !tnum_equals_const(reg->var_off, 0))
 			return -EACCES;
+		return 0;
 	}
-	/* Global BTF matching compares the underlying types after removing
-	 * address spaces. Prove the qualifiers before using that summary.
-	 * A literal NULL has no address space.
-	 */
-	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
-	    !bpf_register_is_null(reg) &&
-	    ((arg->arg_type ^ reg->type) & (MEM_USER | MEM_PERCPU)))
-		return -EACCES;
 	/* An independent entry receives PTR_TRUSTED without the caller's
 	 * reference identity or RCU scope. Prove that trust at the call.
-	 * Callback targets are checked in the caller's context above.
 	 */
-	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
-	    (arg->arg_type & PTR_TRUSTED) && !native_callback_arg(arg)) {
+	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID && (arg->arg_type & PTR_TRUSTED)) {
 		u32 offset = arg->btf_offset;
 
-		if (bpf_register_is_null(reg))
-			return mark_chain_precision(env, regno);
 		if (!(reg->type & PTR_TRUSTED) || reg->ref_obj_id ||
 		    (reg->type & (MEM_RCU | NON_OWN_REF)))
 			return -EACCES;
