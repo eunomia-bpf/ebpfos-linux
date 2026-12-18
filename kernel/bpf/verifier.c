@@ -7606,7 +7606,8 @@ static int check_mem_region_access(struct bpf_verifier_env *env, u32 regno,
 /* A delegated write has no source value here, and a read-modify-write
  * operand is not its stored result. Both need a separate boolean proof.
  */
-static bool valid_scalar_store(struct bpf_verifier_env *env, u32 id, u32 off, u32 span)
+static bool valid_scalar_store(struct bpf_verifier_env *env, u32 id, u32 off, u32 span,
+			       bool endpoints_only)
 {
 	struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
 	struct tnum value;
@@ -7642,9 +7643,17 @@ static bool valid_scalar_store(struct bpf_verifier_env *env, u32 id, u32 off, u3
 
 		if (!(possible & 0xfe))
 			continue;
-		if (width == 1 ||
-		    !btf_writable_scalar_region(btf_vmlinux, id, off + pos,
-						span - width + 1, &has_bool) || has_bool)
+		if (endpoints_only) {
+			if (!btf_writable_scalar_region(btf_vmlinux, id, off + pos, 1, &has_bool) ||
+			    has_bool)
+				goto invalid;
+			pos += span - width;
+		} else if (width == 1) {
+			goto invalid;
+		}
+		if (!btf_writable_scalar_region(btf_vmlinux, id, off + pos,
+						endpoints_only ? 1 : span - width + 1,
+						&has_bool) || has_bool)
 			goto invalid;
 	}
 	return is_bpf_st_mem(insn) || !mark_chain_precision(env, insn->src_reg);
@@ -7660,7 +7669,8 @@ static int check_mem_window(struct bpf_verifier_env *env, u32 regno, int off,
 			    int size, enum bpf_access_type access, bool zero_allowed)
 {
 	struct bpf_reg_state *reg = &cur_regs(env)[regno];
-	u32 begin, end;
+	u32 begin, end, delta;
+	bool endpoints_only;
 	int err;
 
 	err = check_mem_region_access(env, regno, off, size, reg->mem_size, zero_allowed);
@@ -7668,7 +7678,13 @@ static int check_mem_window(struct bpf_verifier_env *env, u32 regno, int off,
 		return err;
 	begin = reg->smin_value + off;
 	end = reg->umax_value + off + size;
-	if (!valid_scalar_store(env, reg->mem_btf_id, begin, end - begin)) {
+	/* A single unknown bit leaves just two possible starts. Keep the
+	 * whole writable-span check even when no store can hit the gap.
+	 */
+	delta = end - begin - size;
+	endpoints_only = delta > 1 && is_power_of_2(delta) &&
+			 reg->var_off.mask == delta && reg->var_off.value == reg->smin_value;
+	if (!valid_scalar_store(env, reg->mem_btf_id, begin, end - begin, endpoints_only)) {
 		verbose(env, "safe policy: R%u write outside mutable scalar storage off=%u end=%u\n",
 			regno, begin, end);
 		return -EACCES;
@@ -9616,7 +9632,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	 * stores need writable storage throughout the resident layout.
 	 */
 	if (reg->resident_path != RESIDENT_OWNER_CPU &&
-	    !valid_scalar_store(env, reg->btf_id, off, size))
+	    !valid_scalar_store(env, reg->btf_id, off, size, false))
 		return false;
 
 	if (reg->resident_path == RESIDENT_OWNER_RECORD)
