@@ -142,6 +142,7 @@ enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
+	RECORD_READONLY_TASK, RECORD_READONLY_STORE,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
 	RECORD_SOURCE_CONFLICT, RECORD_OFFSET_CONFLICT, RECORD_RESULT_TYPE,
 	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_USER_FIELD, RECORD_HOOK_RESULT,
@@ -237,7 +238,7 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->unguarded = which == RECORD_UNGUARDED;
 	skel->rodata->weight = which == RECORD_WEIGHT;
 	skel->rodata->weighted_time = which == RECORD_WEIGHTED_TIME;
-	skel->rodata->account = which == RECORD_ACCOUNT;
+	skel->rodata->account = which == RECORD_ACCOUNT || which == RECORD_READONLY_STORE;
 	skel->rodata->install = which == RECORD_INSTALL;
 	skel->rodata->queue = bad_request || which == RECORD_QUEUE ||
 			      (which >= RECORD_SIGNED_COUNT && which <= RECORD_HOOK_DATA);
@@ -255,6 +256,8 @@ static void subtest_selected_record(enum record_case which)
 			[RECORD_MIXED_TRUST] = "arg:untrusted",
 			[RECORD_ADDRESS] = "arg:address",
 			[RECORD_POINTER_MAX] = "arg:max:1",
+			[RECORD_READONLY_TASK] = "arg:readonly",
+			[RECORD_READONLY_STORE] = "arg:readonly",
 			[RECORD_RESULT_INDEX] = "ret:arg:4294967296:0",
 			[RECORD_RESULT_OFFSET] = "ret:arg_or_null:1:-2147483649",
 			[RECORD_RESULT_SUFFIX] = "ret:arg:1:0\n",
@@ -263,7 +266,7 @@ static void subtest_selected_record(enum record_case which)
 			[RECORD_RESULT_TYPE] = "ret:arg:1:0",
 			[RECORD_SCALAR_RESULT] = "ret:record-ro:0:4",
 		};
-		int index = which >= RECORD_MIXED_TRUST && which <= RECORD_POINTER_MAX ? 1 : -1;
+		int index = which >= RECORD_MIXED_TRUST && which <= RECORD_READONLY_STORE ? 1 : -1;
 
 		btf = bpf_object__btf(skel->obj);
 		err = btf__find_by_name_kind(btf, bpf_program__name(prog), BTF_KIND_FUNC);
@@ -377,6 +380,9 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which >= RECORD_MIXED_TRUST && which <= RECORD_POINTER_MAX) {
 		ASSERT_EQ(err, -EACCES, "conflicting tags");
 		ASSERT_HAS_SUBSTR(log, "arg#1 has conflicting argument contracts", "task contract");
+	} else if (which == RECORD_READONLY_STORE) {
+		ASSERT_EQ(err, -EACCES, "read-only store");
+		ASSERT_HAS_SUBSTR(log, "write through a read-only BTF pointer", "task permission");
 	} else if (which >= RECORD_RESULT_INDEX && which <= RECORD_RESULT_TYPE) {
 		ASSERT_EQ(err, -EACCES, "invalid result");
 		ASSERT_HAS_SUBSTR(log, which == RECORD_RESULT_TYPE ?
@@ -525,6 +531,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_ADDRESS);
 	if (test__start_subtest("scalar_bound_on_task"))
 		subtest_selected_record(RECORD_POINTER_MAX);
+	if (test__start_subtest("read_only_trusted_task"))
+		subtest_selected_record(RECORD_READONLY_TASK);
+	if (test__start_subtest("store_to_read_only_task"))
+		subtest_selected_record(RECORD_READONLY_STORE);
 	if (test__start_subtest("overflow_result_index"))
 		subtest_selected_record(RECORD_RESULT_INDEX);
 	if (test__start_subtest("overflow_result_offset"))

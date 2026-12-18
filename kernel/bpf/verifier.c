@@ -15144,8 +15144,12 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				___mark_reg_known(&object, 0);
 				checked = &object;
 			}
-			err = check_reg_type_with_state(env, checked, regno, arg->arg_type,
-					     &arg->btf_id, &meta, true, arg->btf);
+			/* A read-only declaration restricts the callee. Keep the
+			 * existing trusted pointer requirements at the call site.
+			 */
+			err = check_reg_type_with_state(env, checked, regno,
+							arg->arg_type & ~MEM_RDONLY,
+							&arg->btf_id, &meta, true, arg->btf);
 			err = err ?: check_func_arg_reg_off(env, checked, regno, arg->arg_type);
 			if (err)
 				return err;
@@ -15790,6 +15794,7 @@ static int set_callee_state(struct bpf_verifier_env *env,
 			    struct bpf_func_state *caller,
 			    struct bpf_func_state *callee, int insn_idx)
 {
+	const struct bpf_subprog_info *sub = &env->subprog_info[callee->subprogno];
 	int i;
 
 	/* copy r1 - r5 args that callee can access.  The copy includes parent
@@ -15797,9 +15802,31 @@ static int set_callee_state(struct bpf_verifier_env *env,
 	 */
 	for (i = 0; i < MAX_BPF_NATIVE_REG_ARGS; i++)
 		callee->regs[bpf_arg_regno(i)] = caller->regs[bpf_arg_regno(i)];
-	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
-	    bpf_subprog_is_global(env, callee->subprogno) &&
-	    env->subprog_info[callee->subprogno].result_argument)
+	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE ||
+	    !bpf_subprog_is_global(env, callee->subprogno))
+		return 0;
+
+	/* Caller-context verification copies the actual pointer. Restrict
+	 * only the callee's copy, using its physical argument register.
+	 */
+	for (i = 0; i < sub->arg_cnt; i++) {
+		enum bpf_arg_type type = sub->args[i].arg_type;
+		struct bpf_reg_state *reg;
+		int slot = i;
+
+		if (base_type(type) != ARG_PTR_TO_BTF_ID || !(type & MEM_RDONLY))
+			continue;
+		if (sub->native_frame)
+			slot = sub->native_abi.args[i + sub->native_abi.result_buffer].reg;
+		if (slot < 0)
+			continue;
+		reg = &callee->regs[bpf_arg_regno(slot)];
+		if (base_type(reg->type) == PTR_TO_BTF_ID)
+			reg->type |= MEM_RDONLY;
+		else if (!bpf_register_is_null(reg))
+			return -EACCES;
+	}
+	if (sub->result_argument)
 		return prepare_stack_result(env, caller, callee);
 	return 0;
 }
@@ -28178,7 +28205,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 					reg->id = ++env->id_gen;
 			} else if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID) {
 				reg->type = PTR_TO_BTF_ID;
-				reg->type |= arg->arg_type & (MEM_USER | MEM_PERCPU);
+				reg->type |= arg->arg_type & (MEM_USER | MEM_PERCPU | MEM_RDONLY);
 				if (arg->arg_type & PTR_MAYBE_NULL)
 					reg->type |= PTR_MAYBE_NULL;
 				if (arg->arg_type & PTR_UNTRUSTED)

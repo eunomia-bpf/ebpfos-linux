@@ -9197,6 +9197,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 					goto bad_offset;
 			}
 			sub->args[i].arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED | pointer_flags;
+			if (safe && read_only)
+				sub->args[i].arg_type |= MEM_RDONLY;
 			if (tags & ARG_TAG_NULLABLE)
 				sub->args[i].arg_type |= PTR_MAYBE_NULL;
 			sub->args[i].btf_id = kern_type_id;
