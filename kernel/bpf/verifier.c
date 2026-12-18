@@ -14660,9 +14660,10 @@ static int check_native_call_stack(struct bpf_verifier_env *env, u32 required)
 	return 0;
 }
 
-static int native_stack_arg_at(struct bpf_verifier_env *env,
+static int __native_stack_arg_at(struct bpf_verifier_env *env,
 				   const struct bpf_native_arg *arg,
-				   struct native_arg_scope *scope, u32 regno, u32 input_bytes)
+				   struct native_arg_scope *scope, u32 regno, u32 input_bytes,
+				   bool require_slot)
 {
 	struct bpf_func_state *frame = cur_func(env);
 	struct bpf_subprog_info *sub = &env->subprog_info[frame->subprogno];
@@ -14671,12 +14672,13 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	s64 off;
 	int err;
 	bool safe = env->prog->aux->safety_policy == BPF_POLICY_SAFE;
+	bool strict = safe || require_slot;
 	bool zero = true;
 
 	/* The saved scalar describes a particular outgoing slot. It cannot
 	 * justify a range for adjacent storage or missing high bytes.
 	 */
-	if (safe && (!sub->native_frame || sp->type != PTR_TO_STACK ||
+	if (strict && (!sub->native_frame || sp->type != PTR_TO_STACK ||
 		     sp->frameno != frame->frameno || sp->native_stack_region != 1 ||
 		     !tnum_is_const(sp->var_off) ||
 		     sp->var_off.value != -(s64)(sub->native_local_stack +
@@ -14687,12 +14689,12 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 		return -EACCES;
 
 	err = check_stack_access_within_bounds(env, BPF_REG_ARG_SP, arg->stack_offset, input_bytes, BPF_READ);
-	if (err && safe)
+	if (err && strict)
 		return err;
 	off = (s64)sp->var_off.value + arg->stack_offset;
 	/* A slot the frame never grew to has no recorded value. */
 	if (off >= 0 || -off > frame->allocated_stack) {
-		if (safe)
+		if (strict)
 			return -EACCES;
 		native_value_scope(env, scope, regno);
 		__mark_reg_unknown(env, scope->reg);
@@ -14706,10 +14708,10 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 		/* A reservation proves capacity, not that the caller supplied
 		 * the argument. Check its input width, excluding ABI padding.
 		 */
-		if (safe && (bpf_is_spilled_reg(slot) ? type != STACK_SPILL :
+		if (strict && (bpf_is_spilled_reg(slot) ? type != STACK_SPILL :
 			     type != STACK_ZERO && type != STACK_MISC)) {
-			verbose(env, "safe policy: missing native argument byte at stack offset %u\n",
-				arg->stack_offset + byte);
+			verbose(env, "%smissing native argument byte at stack offset %u\n",
+				safe ? "safe policy: " : "", arg->stack_offset + byte);
 			return -EACCES;
 		}
 		if (type != STACK_ZERO) zero = false;
@@ -14725,6 +14727,13 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 		coerce_reg_to_size(scope->reg, input_bytes);
 	env->native_arg_temps |= BIT(regno);
 	return 0;
+}
+
+static int native_stack_arg_at(struct bpf_verifier_env *env,
+				   const struct bpf_native_arg *arg,
+				   struct native_arg_scope *scope, u32 regno, u32 input_bytes)
+{
+	return __native_stack_arg_at(env, arg, scope, regno, input_bytes, false);
 }
 
 /* Logical scalar precision and signedness are shared by native entries,
@@ -15627,6 +15636,8 @@ static int set_native_callee_state(struct bpf_verifier_env *env, struct bpf_func
 		struct bpf_native_arg word = *arg;
 		bool callback = native_callback_arg(&sub->args[i]);
 
+		if (is_livepatch_component(env) && (callback || (counts & BIT_ULL(i))))
+			continue;
 		if (arg->reg >= 0 || (!callback && !(counts & BIT_ULL(i)) &&
 				      !native_pointer_record(env->prog->aux->btf, arg)))
 			continue;
@@ -15661,7 +15672,8 @@ static int set_native_callee_state(struct bpf_verifier_env *env, struct bpf_func
 			struct native_arg_scope tmp __free(native_arg) = {};
 
 			word.stack_offset = arg->stack_offset + off;
-			err = native_stack_arg_at(env, &word, &tmp, 13, BPF_REG_SIZE);
+			/* Both policies need an intact spill at this exact offset. */
+			err = __native_stack_arg_at(env, &word, &tmp, 13, BPF_REG_SIZE, true);
 			if (err)
 				return err;
 			if (base_type(tmp.reg->type) != PTR_TO_BTF_ID &&
@@ -15764,7 +15776,8 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			/* An aggregate layout says where a pointer travels, but
 			 * only the caller supplies its permissions and null state.
 			 */
-			if (arg && env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			if (arg && (env->prog->aux->safety_policy == BPF_POLICY_SAFE ||
+				    (arg->reg < 0 && is_livepatch_component(env))) &&
 			    native_pointer_record(env->prog->aux->btf, arg))
 				record_pointer = true;
 			if (arg && arg->reg < 0)
