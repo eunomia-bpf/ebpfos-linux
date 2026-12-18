@@ -14502,12 +14502,6 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	return 0;
 }
 
-static int native_stack_arg(struct bpf_verifier_env *env,
-			    const struct bpf_native_arg *arg, struct native_arg_scope *scope)
-{
-	return native_stack_arg_at(env, arg, scope, 13, arg->size);
-}
-
 /* Logical scalar precision and signedness are shared by native entries,
  * global calls, ordinary Native calls and typed callbacks.
  */
@@ -14645,28 +14639,64 @@ static struct bpf_reg_state *native_global_arg_state(struct bpf_subprog_info *su
 	return &frame->stack[bpf_get_spi(-(s64)end + arg->stack_offset)].spilled_ptr;
 }
 
+/* Use the physical words selected by the ABI for both records and wide
+ * integers. Only scalar storage can be checked without pointer provenance.
+ */
 static int native_record_arg(struct bpf_verifier_env *env, struct btf *btf,
-                             const struct bpf_native_arg *arg, bool global, bool checked_entry)
+			     const struct bpf_native_arg *arg,
+			     const struct bpf_subprog_arg_info *info)
 {
- u32 reg_index = 0;
- for (u32 offset = 0; offset < arg->size; offset += 8) {
-  struct native_arg_scope temporary __free(native_arg) = {};
-  struct bpf_native_arg word = *arg;
-  u32 regno;
-  if (arg->reg < 0 && checked_entry && arg->word_mask &&
-      !(arg->word_mask & BIT(offset / 8))) continue;
-  int err;
-  if (arg->reg >= 0) {
-   if (!(arg->word_mask & BIT(offset / 8))) continue;
-   regno = bpf_arg_regno(arg->reg + reg_index++);
-   err = __check_reg_arg(env, cur_regs(env), regno, SRC_OP, min(8u, arg->size - offset));
-  } else {
-   word.stack_offset += offset;word.size = min(8u, arg->size - offset);
-   err = native_stack_arg(env, &word, &temporary);regno = 13;
-  }
-  if (err) return err;
- }
- return 0;
+	bool scalar = btf_native_scalar_storage(btf, arg->type_id, 0);
+	bool safe = env->prog->aux->safety_policy == BPF_POLICY_SAFE;
+	u32 reg_index = 0;
+
+	/* Scalar aggregates may contain padding. A wide integer has a
+	 * defined high word even when the entire argument is on the stack.
+	 */
+	if (scalar && arg->reg < 0 &&
+	    (!safe || !btf_type_is_scalar(btf_type_skip_modifiers(btf, arg->type_id, NULL))))
+		return 0;
+
+	for (u32 offset = 0; offset < arg->size; offset += BPF_REG_SIZE) {
+		struct native_arg_scope temporary __free(native_arg) = {};
+		u32 bytes = min_t(u32, BPF_REG_SIZE, arg->size - offset);
+		struct bpf_reg_state *reg;
+		u32 regno;
+		int err;
+
+		if (arg->reg >= 0) {
+			if (!(arg->word_mask & BIT(offset / BPF_REG_SIZE)))
+				continue;
+			regno = bpf_arg_regno(arg->reg + reg_index++);
+			err = __check_reg_arg(env, cur_regs(env), regno, SRC_OP, bytes);
+		} else {
+			struct bpf_native_arg word = *arg;
+
+			if (info && arg->word_mask && !(arg->word_mask & BIT(offset / BPF_REG_SIZE)))
+				continue;
+			word.stack_offset += offset;
+			regno = 13;
+			err = native_stack_arg_at(env, &word, &temporary, regno, bytes);
+		}
+		if (err)
+			return err;
+		if (!safe || !scalar)
+			continue;
+		reg = &cur_regs(env)[regno];
+		if (reg->type != SCALAR_VALUE) {
+			verbose(env, "safe policy: non-scalar native argument word at byte %u\n", offset);
+			return -EACCES;
+		}
+		/* The declared maximum fits in the low word. */
+		if (info && info->has_scalar_max) {
+			if (reg->umax_value > (offset ? 0 : info->scalar_max))
+				return -EACCES;
+			err = mark_chain_precision(env, regno);
+			if (err)
+				return err;
+		}
+	}
+	return 0;
 }
 
 static int ebpfos_check_entry_arg(struct bpf_verifier_env *env, u32 index, int member_off,
@@ -14728,15 +14758,6 @@ static int init_native_record_arg(struct bpf_verifier_env *env, struct bpf_subpr
   }
  }
  return 0;
-}
-
-/* Integer records carry bytes, not pointer capabilities. */
-static int native_scalar_record_arg(struct bpf_verifier_env *env, struct btf *btf,
-				    const struct bpf_native_arg *arg, bool checked_entry)
-{
-	if (arg->reg >= 0)
-		return native_record_arg(env, btf, arg, false, checked_entry);
-	return 0;
 }
 
 /* Field values carry a FUNC_PROTO; resolved Native symbols retain their FUNC.
@@ -15018,10 +15039,10 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			const struct btf_type *type;
 
 			type = btf_type_skip_modifiers(btf, location->type_id, NULL);
-			if (btf_type_is_struct(type)) {
-				ret = btf_native_scalar_storage(env->prog->aux->btf, location->type_id, 0) ?
-					native_scalar_record_arg(env, env->prog->aux->btf, location, true) :
-					native_record_arg(env, env->prog->aux->btf, location, true, true);
+			if (btf_type_is_struct(type) ||
+			    (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			     btf_type_is_scalar(type) && type->size > BPF_REG_SIZE)) {
+				ret = native_record_arg(env, env->prog->aux->btf, location, arg);
 				if (ret) return ret;
 				continue;
 			}
@@ -19527,9 +19548,7 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 			t = btf_type_skip_modifiers(btf, args[i].type, NULL);
 			if (btf_type_is_struct(t) || btf_type_is_array(t) ||
 			    (btf_type_is_scalar(t) && t->size > 8)) {
-				ret = btf_native_scalar_storage(meta->btf, args[i].type, 0) ?
-					native_scalar_record_arg(env, meta->btf, location, false) :
-					native_record_arg(env, meta->btf, location, meta->native_call, false);
+				ret = native_record_arg(env, meta->btf, location, NULL);
 				if (ret) return ret;
 				continue;
 			}
@@ -28225,7 +28244,7 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			}
 
 			i = stacked ? 13 : bpf_arg_regno(location ? location->reg : ai);
-			if (location && location->words == 2) {
+			if (location && !stacked && location->words == 2) {
 				mark_reg_unknown(env, regs, bpf_arg_regno(location->reg + 1));
 				regs[bpf_arg_regno(location->reg + 1)].precise = true;
 			}
