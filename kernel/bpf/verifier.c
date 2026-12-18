@@ -9469,6 +9469,20 @@ static bool resident_guard_slot(u32 id, u32 offset, u32 target)
 	return slot && btf_type_is_ptr(slot) && slot->type == target;
 }
 
+/* The callback pins the allocation, not a replacement pointer. */
+static bool resident_percpu_slot(u32 id, u32 offset, u32 target)
+{
+	const struct btf_type *slot = resident_guard_leaf(id, offset, sizeof(void *));
+	enum bpf_type_flag flags = 0;
+	u32 pointee;
+
+	if (!slot || !btf_type_is_ptr(slot) || !target)
+		return false;
+	btf_pointer_flags(btf_vmlinux, slot->type, &flags, NULL);
+	return flags == MEM_PERCPU &&
+	       btf_type_skip_modifiers(btf_vmlinux, slot->type, &pointee) && pointee == target;
+}
+
 /* A registered grant must name the same leaf as the store. */
 static bool ebpfos_nested_write_allowed(u32 id, u64 pos, u32 size, u32 kind,
 					const char *grant)
@@ -10894,7 +10908,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		    env->prog->insnsi[env->insn_idx].code == (BPF_LDX | BPF_MEM | BPF_DW)) {
 			const struct ebpfos_borrow *rule = resident_rule(env, &source, off);
 
-			if (rule && rule->percpu && rule->target_id && btf_id == *rule->target_id)
+			if (rule && rule->percpu && rule->target_id && btf_id == *rule->target_id &&
+			    resident_percpu_slot(source.btf_id, off, btf_id))
 				regs[value_regno].resident_path = RESIDENT_PERCPU;
 		}
 		if (regs[value_regno].type == SCALAR_VALUE) {
