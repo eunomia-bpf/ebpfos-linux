@@ -9447,7 +9447,8 @@ static s32 unique_vmlinux_record(const char *name)
 }
 
 /* A request can influence argument checking before the first store.
- * Bind its owner and byte range to the load and resident layout first.
+ * Split module BTF inherits the vmlinux ID range. Resolve those owners
+ * under the same name policy as a direct vmlinux attachment.
  * Each store still needs its own field and policy checks.
  */
 static int check_field_requests(struct bpf_verifier_env *env)
@@ -9475,7 +9476,7 @@ static int check_field_requests(struct bpf_verifier_env *env)
 		    is_power_of_2(row->size) && row->size <= BPF_REG_SIZE &&
 		    row->offset <= t->size && row->size <= t->size - row->offset &&
 		    row->offset <= INT_MAX - row->size &&
-		    (btf != btf_vmlinux ||
+		    (row->btf_id >= btf_nr_types(btf_vmlinux) ||
 		     unique_vmlinux_record(btf_name_by_offset(btf, t->name_off)) == row->btf_id))
 			kind = btf_struct_access(&env->log, &reg, row->offset, row->size,
 						 BPF_WRITE, &id, &flag, NULL);
