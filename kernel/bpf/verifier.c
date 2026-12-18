@@ -14679,6 +14679,26 @@ static u32 native_named_input_bytes(const struct btf *btf, const struct bpf_nati
    btf_int_bits(type) == type->size * 8) ? 4 : 8;
 }
 
+/* A native callee can rely on the C promotion of a subword input.
+ * Check the defined low word, independently of the caller's prototype.
+ */
+static int check_native_promoted_arg(struct bpf_verifier_env *env, u32 regno,
+				     const struct btf_type *type)
+{
+	const struct bpf_reg_state *reg = &cur_regs(env)[regno];
+	bool sign;
+	u32 bits = native_scalar_bits(type, &sign);
+
+	if (!bits || bits >= 32)
+		return 0;
+	if (reg->type != SCALAR_VALUE ||
+	    (sign && (reg->s32_min_value < -(1 << (bits - 1)) ||
+		      reg->s32_max_value > (1 << (bits - 1)) - 1)) ||
+	    (!sign && reg->u32_max_value > (1U << bits) - 1))
+		return -EACCES;
+	return mark_chain_precision(env, regno);
+}
+
 /* R0 is caller-clobbered and is not an argument register. Borrow its verifier
  * state for a second stack value, restoring it before leaving the checker.
  * No BPF instruction or JIT register move is inserted.
@@ -15117,8 +15137,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 	 */
 	for (i = 0; i < sub->arg_cnt; i++) {
 		u32 regno = bpf_arg_regno(i);
-		u32 bytes = 8, bits = 0;
-		bool sign = false;
+		const struct btf_type *promoted = NULL;
+		u32 bytes = 8;
 		struct bpf_reg_state *reg;
 		struct bpf_subprog_arg_info *arg = &sub->args[i];
 		const struct bpf_native_arg *location = sub->native_frame ? &sub->native_abi.args[i + sub->native_abi.result_buffer] : NULL;
@@ -15145,11 +15165,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			}
 			bytes = native_named_input_bytes(btf, location);
 			if (safe_global && bytes == 4 && arg->arg_type == ARG_ANYTHING &&
-			    !arg->has_scalar_max) {
-				bits = native_scalar_bits(type, &sign);
-				if (bits == 32)
-					bits = 0;
-			}
+			    !arg->has_scalar_max)
+				promoted = type;
 			if (location->reg < 0) {
 				if (arg->arg_type == ARG_ANYTHING) {
 					if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
@@ -15174,18 +15191,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 		 */
 		ret = __check_reg_arg(env, regs, regno, SRC_OP, bytes);
 		if (safe_global) {
-			/* Independent verification narrows a promoted argument to
-			 * its C range. Prove that range on the actual low word.
-			 */
-			if (!ret && bits) {
-				if (reg->type != SCALAR_VALUE ||
-				    (sign && (reg->s32_min_value < -(1 << (bits - 1)) ||
-					      reg->s32_max_value > (1 << (bits - 1)) - 1)) ||
-				    (!sign && reg->u32_max_value > (1U << bits) - 1))
-					ret = -EACCES;
-				else
-					ret = mark_chain_precision(env, regno);
-			}
+			if (!ret && promoted)
+				ret = check_native_promoted_arg(env, regno, promoted);
 			if (!ret)
 				ret = check_safe_global_arg(env, sub, i, regno, member);
 			if (ret) {
@@ -19696,10 +19703,20 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 		nullable |= is_kfunc_arg_nullable(btf, &args[i]);
 
 		if (btf_type_is_scalar(t)) {
-			ret = __check_reg_arg(env, regs, regno, SRC_OP,
-				native ? native_named_input_bytes(btf, &abi.args[i + abi.result_buffer]) : 8);
-			if (ret && native && env->prog->aux->safety_policy == BPF_POLICY_SAFE)
-				return ret;
+			u32 bytes = native ? native_named_input_bytes(btf, &abi.args[i + abi.result_buffer]) : 8;
+
+			ret = __check_reg_arg(env, regs, regno, SRC_OP, bytes);
+			if (native && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+				if (ret)
+					return ret;
+				if (bytes == 4) {
+					ret = check_native_promoted_arg(env, regno, t);
+					if (ret) {
+						verbose(env, "safe policy: arg#%u outside native scalar range\n", i);
+						return ret;
+					}
+				}
+			}
 			if (reg->type != SCALAR_VALUE) {
 				verbose(env, "R%d is not a scalar\n", regno);
 				return -EINVAL;
