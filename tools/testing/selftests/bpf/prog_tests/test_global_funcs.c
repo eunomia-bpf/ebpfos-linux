@@ -696,10 +696,14 @@ static void subtest_address_projections(bool safe)
 		{ "address_shift", "address_shift_read", "pointer arithmetic with >>= operator prohibited" },
 	};
 
+	check_projection("store_pointer", safe, safe ? "cannot write into rdonly_mem" : NULL);
+	check_projection("store_scalar", safe, safe ? "cannot write into rdonly_mem" :
+			 "R3 invalid mem access 'scalar'");
 	check_projection("intact_spill", safe, NULL);
 	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
 		check_projection(cases[i].name, safe, safe ? cases[i].denial : NULL);
-		check_projection(cases[i].read, safe, safe ? cases[i].denial : "invalid mem access 'scalar'");
+		check_projection(cases[i].read, safe,
+				 safe ? cases[i].denial : "invalid mem access 'scalar'");
 	}
 }
 

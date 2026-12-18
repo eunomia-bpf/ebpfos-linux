@@ -171,6 +171,23 @@ int scalar_output(__u64 *ctx)
 	return 0;
 }
 
+/* STX must preserve the register it stores, even for a narrow store.
+ * A full-width store of a scalar must not turn it into an address.
+ */
+SEC("?component/double_rq_lock")
+NATIVE void store_pointer(struct rq *a __arg_trusted, __u64 *out __arg_nonnull READ_ONLY)
+{
+	asm volatile("*(u32 *)(r2 + 0) = r1; r0 = *(u32 *)(r1 + 0)"
+		     ::: "r0", "memory");
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull READ_ONLY)
+{
+	asm volatile("r3 = *(u32 *)(r1 + 0); *(u64 *)(r2 + 0) = r3; r0 = *(u32 *)(r3 + 0)"
+		     ::: "r0", "r3", "memory");
+}
+
 /* Load only. Each pair differs by a single use of the result as a pointer. */
 #define PROJECTION(name, ops)							\
 	SEC("?component/double_rq_lock")					\
