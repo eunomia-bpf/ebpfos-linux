@@ -14529,6 +14529,12 @@ static u32 native_scalar_bits(const struct btf_type *type, bool *sign)
  return bits && bits <= type->size * 8 ? bits : 0;
 }
 
+static bool native_bool_result(const struct btf_type *type)
+{
+	return type && btf_type_is_int(type) && type->size == 1 &&
+	       (btf_int_encoding(type) & BTF_INT_BOOL);
+}
+
 /* Native scalar results define AL, AX or EAX, independently of promoted
  * argument conventions. Non-byte-width values and records retain prior rules.
  */
@@ -14572,12 +14578,11 @@ static void mark_native_scalar_result(struct bpf_verifier_env *env, const struct
  struct bpf_reg_state *reg = &cur_regs(env)[BPF_REG_0];
 
  u32 bytes = native_scalar_result_bytes(type);
- bool sign;
 
  if (!env->subprog_info[cur_func(env)->subprogno].native_frame || bytes == 8)
   return;
  mark_native_result_prefix(env, BPF_REG_0, bytes);
- if (native_scalar_bits(type, &sign) == 1) {
+ if (native_bool_result(type)) {
   reg->var_off = tnum_range(0, 1);
   reg->umax_value = reg->u32_max_value = 1;
   reg->smax_value = reg->s32_max_value = 1;
@@ -25725,6 +25730,17 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		err = __check_reg_arg(env, frame->regs, regno, SRC_OP, bytes);
 		if (err)
 			return err;
+		/* Callers narrow a native boolean to 0..1. Prove the returned
+		 * byte at every exit without constraining the upper bytes.
+		 */
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && native_bool_result(result)) {
+			if (reg->type != SCALAR_VALUE ||
+			    !tnum_in(tnum_range(0, 1), tnum_cast(reg->var_off, 1))) {
+				verbose(env, "safe policy: invalid native boolean result\n");
+				return -EACCES;
+			}
+			return mark_chain_precision(env, regno);
+		}
 		if (sub->readonly_record_result_size[i]) {
 			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
 				err = check_readonly_byte_result(env, regno,
