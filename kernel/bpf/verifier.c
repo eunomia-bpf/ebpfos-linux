@@ -6863,11 +6863,11 @@ static bool is_livepatch_component(const struct bpf_verifier_env *env)
 	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
 }
 
-/* Truncating an address in a privileged livepatch can expose its low
- * bits, but cannot transfer the pointer, a reference or an object bound.
+/* A privileged livepatch can use address bits as scalar data. This
+ * cannot transfer the pointer, a reference or an object bound.
  */
-static bool can_truncate_address(const struct bpf_verifier_env *env,
-				 const struct bpf_reg_state *reg)
+static bool can_project_address(const struct bpf_verifier_env *env,
+				const struct bpf_reg_state *reg)
 {
 	return env->allow_ptr_leaks && is_livepatch_component(env) &&
 	       (base_type(reg->type) == PTR_TO_BTF_ID || base_type(reg->type) == PTR_TO_MEM) &&
@@ -6946,7 +6946,7 @@ static int check_stack_write_fixed_off(struct bpf_verifier_env *env,
 		tmp_reg->type = SCALAR_VALUE;
 		save_register_state(env, state, spi, tmp_reg, size);
 	} else if (reg && is_spillable_regtype(reg->type) &&
-		   !(size < BPF_REG_SIZE && can_truncate_address(env, reg))) {
+		   !(size < BPF_REG_SIZE && can_project_address(env, reg))) {
 		/* register containing pointer is being spilled into stack */
 		if (size != BPF_REG_SIZE) {
 			verbose_linfo(env, insn_idx, "; ");
@@ -11579,23 +11579,20 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		}
 
 	} else if (reg->type == PTR_TO_STACK) {
-		bool native_stack = source_native_stack(env, reg);
-
 		/* Basic bounds checks. */
 		err = check_stack_access_within_bounds(env, regno, off, size, t);
 		if (err)
 			return err;
 
+		/* Only an intact spill can restore address provenance. A word
+		 * assembled from separate writes is just scalar data.
+		 */
 		if (t == BPF_READ)
 			err = check_stack_read(env, regno, off, size,
 					       value_regno);
 		else
 			err = check_stack_write(env, regno, off, size,
 						value_regno, insn_idx);
-		if (!err && t == BPF_READ && value_regno >= 0 &&
-		    size == BPF_REG_SIZE && native_stack &&
-		    regs[value_regno].type == SCALAR_VALUE)
-			regs[value_regno].address_word = true;
 	} else if (reg_is_pkt_pointer(reg)) {
 		if (t == BPF_WRITE && !may_access_direct_pkt_data(env, NULL, t)) {
 			verbose(env, "cannot write into packet\n");
@@ -11697,6 +11694,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 
 	if (!err && size < BPF_REG_SIZE && value_regno >= 0 && t == BPF_READ &&
 	    regs[value_regno].type == SCALAR_VALUE) {
+		regs[value_regno].address_word = false;
 		if (!is_ldsx)
 			/* b/h/w load zero-extends, mark upper bits as known 0 */
 			coerce_reg_to_size(&regs[value_regno], size);
@@ -22500,7 +22498,7 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 
 	if (BPF_CLASS(insn->code) != BPF_ALU64) {
 		/* Neither operand can donate pointer facts to an ALU32 result. */
-		if (can_truncate_address(env, ptr_reg)) {
+		if (can_project_address(env, ptr_reg)) {
 			__mark_reg_unknown(env, dst_reg);
 			zext_32_to_64(dst_reg);
 			return 0;
@@ -22514,6 +22512,16 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 			"R%d 32-bit pointer arithmetic prohibited\n",
 			dst);
 		return -EACCES;
+	}
+
+	/* A variable mask can combine a pointer with scalar flags in
+	 * either operand order. Drop all address facts, including those
+	 * of the old scalar destination, before the pointer-offset path.
+	 */
+	if (!known && (opcode == BPF_OR || opcode == BPF_AND || opcode == BPF_XOR) &&
+	    can_project_address(env, ptr_reg)) {
+		__mark_reg_unknown(env, dst_reg);
+		return 0;
 	}
 
 	if (ptr_reg->type & PTR_MAYBE_NULL) {
