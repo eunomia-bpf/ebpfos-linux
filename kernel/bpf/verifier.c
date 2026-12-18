@@ -9437,11 +9437,9 @@ static s32 unique_kernel_record(const struct btf *btf, const char *name)
 	if (id <= 0)
 		return id;
 
-	/* Lookup searches the base first. Inherited IDs use its sorted
-	 * name range. Module-local records need not be sorted.
-	 */
-	if (id < btf_nr_types(btf_vmlinux))
-		btf = btf_vmlinux;
+	/* A local owner cannot shadow a name found in the base. */
+	if (btf != btf_vmlinux && id < btf_nr_types(btf_vmlinux))
+		return -ENOTUNIQ;
 	end = btf_nr_types(btf);
 	for (i = id + 1; i < end; i++) {
 		t = btf_type_by_id(btf, i);
@@ -9462,16 +9460,22 @@ static s32 unique_kernel_record(const struct btf *btf, const char *name)
 static int check_field_requests(struct bpf_verifier_env *env)
 {
 	const struct bpf_prog_aux *aux = env->prog->aux;
-	struct btf *btf = aux->attach_btf ?: btf_vmlinux;
-	u32 i;
+	struct btf *target = aux->attach_btf ?: btf_vmlinux;
+	u32 i, base_cnt;
 
 	if (aux->safety_policy != BPF_POLICY_SAFE || !aux->ebpfos_field_access_cnt)
 		return 0;
-	if (!btf || !btf_is_kernel(btf))
+	if (!btf_vmlinux || !btf_is_kernel(target) ||
+	    (target != btf_vmlinux && btf_base_btf(target) != btf_vmlinux))
 		return -EINVAL;
 
+	/* Resolve each row in its defining BTF. A module may request both
+	 * inherited and local fields, and record metadata belongs to the owner.
+	 */
+	base_cnt = btf_nr_types(btf_vmlinux);
 	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
 		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
+		struct btf *btf = row->btf_id < base_cnt ? btf_vmlinux : target;
 		const struct btf_type *t = btf_type_by_id(btf, row->btf_id);
 		struct bpf_reg_state reg = {
 			.type = PTR_TO_BTF_ID, .btf = btf, .btf_id = row->btf_id,
