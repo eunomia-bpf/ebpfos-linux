@@ -9383,48 +9383,92 @@ static const struct kparam_string safe_write_list = {
 };
 __core_param_cb(ebpfos_safe_writes, &param_ops_string, .str = &safe_write_list, 0);
 
-/* Resolve the store from the resident root. A registered grant must
- * name that same leaf, even if another field has the same width.
+/* Descend one named member containing the entire access. */
+static const struct btf_type *resident_field_step(const struct btf_type *t, u64 *pos,
+						  u32 size, char **path)
+{
+	const struct btf *btf = btf_vmlinux;
+	const struct btf_member *m;
+	u32 i;
+
+	for_each_member(i, t, m) {
+		const struct btf_type *child;
+		u32 start = __btf_member_bit_offset(t, m), bytes;
+		char *next;
+
+		if (start % 8 || __btf_member_bitfield_size(t, m) || *pos < start / 8)
+			continue;
+		child = btf_type_by_id(btf, m->type);
+		if (!child || IS_ERR(btf_resolve_size(btf, child, &bytes)))
+			return NULL;
+		if (*pos + size > (u64)start / 8 + bytes)
+			continue;
+		if (!m->name_off)
+			return NULL;
+		next = kasprintf(GFP_KERNEL, "%s.%s",
+				 *path ?: btf_name_by_offset(btf, t->name_off),
+				 btf_name_by_offset(btf, m->name_off));
+		if (!next)
+			return NULL;
+		kfree(*path);
+		*path = next;
+		*pos -= start / 8;
+		return child;
+	}
+	return NULL;
+}
+
+/* A guard must stay immutable through every enclosing record. Derive
+ * each spelling from the same resident offset, including embedded roots.
  */
-static bool ebpfos_nested_write_allowed(u32 id, u64 off, u32 size, u32 kind,
+static bool resident_guard_field(u32 id, u32 offset, u32 size)
+{
+	const struct btf_type *t = btf_type_by_id(btf_vmlinux, id);
+	u64 off = offset;
+
+	if (!t || !__btf_type_is_struct(t) || off + size > t->size)
+		return false;
+	while (__btf_type_is_struct(t)) {
+		char *path __free(kfree) = NULL;
+		const struct btf_type *leaf;
+		u64 pos;
+
+		if (!t->name_off)
+			return false;
+		t = resident_field_step(t, &off, size, &path);
+		if (!t)
+			return false;
+		pos = off;
+		leaf = t;
+		while (__btf_type_is_struct(leaf)) {
+			leaf = resident_field_step(leaf, &pos, size, &path);
+			if (!leaf)
+				return false;
+		}
+		if (parse_option_str(ebpfos_safe_writes, path))
+			return false;
+	}
+	while (btf_type_is_typedef(t))
+		t = btf_type_by_id(btf_vmlinux, t->type);
+	return !off && btf_type_is_int(t) && t->size == size && !btf_int_offset(t) &&
+	       btf_int_bits(t) == size * BITS_PER_BYTE;
+}
+
+/* A registered grant must name the same leaf as the store. */
+static bool ebpfos_nested_write_allowed(u32 id, u64 pos, u32 size, u32 kind,
 					const char *grant)
 {
 	const struct btf *btf = btf_vmlinux;
 	const struct btf_type *t = btf_type_by_id(btf, id);
 	char *path __free(kfree) = NULL;
-	u64 pos = off;
 
 	if (!t || !__btf_type_is_struct(t) || !t->name_off ||
 	    pos > t->size || size > t->size - pos)
 		return false;
-
 	while (__btf_type_is_struct(t)) {
-		const struct btf_member *m;
-		const struct btf_type *child;
-		u32 i, start, bytes;
-		char *next;
-
-		for_each_member(i, t, m) {
-			start = __btf_member_bit_offset(t, m);
-			if (start % 8 || __btf_member_bitfield_size(t, m) || pos < start / 8)
-				continue;
-			child = btf_type_by_id(btf, m->type);
-			if (!child || IS_ERR(btf_resolve_size(btf, child, &bytes)))
-				return false;
-			if (pos + size <= (u64)start / 8 + bytes)
-				break;
-		}
-		if (i == btf_type_vlen(t) || !m->name_off)
+		t = resident_field_step(t, &pos, size, &path);
+		if (!t)
 			return false;
-		next = kasprintf(GFP_KERNEL, "%s.%s",
-				 path ?: btf_name_by_offset(btf, t->name_off),
-				 btf_name_by_offset(btf, m->name_off));
-		if (!next)
-			return false;
-		kfree(path);
-		path = next;
-		pos -= start / 8;
-		t = child;
 	}
 	if (!path || (grant && strcmp(path, grant)) ||
 	    !parse_option_str(ebpfos_safe_writes, path))
@@ -9868,12 +9912,8 @@ static bool resident_owner_write(struct bpf_verifier_env *env,
 static bool resident_cpu_field(const struct ebpfos_borrow *rule,
 			       const struct bpf_reg_state *src)
 {
-	if (!rule->cpu_grant ||
-	    !btf_int_word_field(src->btf, src->btf_id, rule->offset, sizeof(u32)))
-		return false;
-	return !*ebpfos_safe_writes ||
-	       (!parse_option_str(ebpfos_safe_writes, rule->cpu_grant) &&
-		(!rule->cpu_alias || !parse_option_str(ebpfos_safe_writes, rule->cpu_alias)));
+	return rule->cpu_index && src->btf == btf_vmlinux &&
+	       resident_guard_field(src->btf_id, rule->offset, sizeof(u32));
 }
 
 /* The entry lock covers only the original live argument. A nested
@@ -10082,7 +10122,8 @@ static bool resident_owner_clear(struct bpf_verifier_env *env, const struct bpf_
 	rule = resident_rule_at(env, member, -1, true);
 	return rule && rule->live_arg && rule->clear &&
 	       (unsigned long)rule->clear->slot - (unsigned long)__per_cpu_start == off &&
-	       ebpfos_nested_write_allowed(dst->btf_id, off, size, BTF_KIND_PTR, rule->clear->grant) &&
+	       ebpfos_nested_write_allowed(dst->btf_id, off, size, BTF_KIND_PTR,
+					     rule->clear->grant) &&
 	       resident_slot_matches(env, dst, off, member, rule->clear, true);
 }
 
@@ -10195,12 +10236,11 @@ static bool resident_move_store(struct bpf_verifier_env *env, int pc)
 	    m->guard_off > S16_MAX || !*m->link_type ||
 	    !resident_move_body(p, p[0].src_reg, p[8].src_reg, list->offset, m))
 		return false;
-	return btf_int_word_field(obj->btf, obj->btf_id, m->guard_off, sizeof(u32)) &&
+	return resident_guard_field(obj->btf_id, m->guard_off, sizeof(u32)) &&
 	       btf_struct_ids_match(&env->log, obj->btf, obj->btf_id, m->node_off,
 				    btf_vmlinux, *m->link_type, false) &&
 	       btf_struct_ids_match(&env->log, head->btf, head->btf_id, list->offset,
 				    btf_vmlinux, *m->link_type, false) &&
-	       !parse_option_str(ebpfos_safe_writes, m->guard_grant) &&
 	       parse_option_str(ebpfos_safe_writes, m->move_grant) &&
 	       ebpfos_nested_write_allowed(obj->btf_id, m->node_off, sizeof(void *),
 					   BTF_KIND_PTR, m->next_grant) &&
@@ -10377,8 +10417,7 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 
 		if (src->resident_path != RESIDENT_FIELD ||
 		    env->prog->insnsi[env->insn_idx].off != off ||
-		    !btf_int_word_field(src->btf, src->btf_id, a->count_off, sizeof(u32)) ||
-		    parse_option_str(ebpfos_safe_writes, a->count_grant) ||
+		    !resident_guard_field(src->btf_id, a->count_off, sizeof(u32)) ||
 		    !resident_counted_array(env, id, a))
 			return false;
 	}
@@ -21136,8 +21175,7 @@ static bool resident_member_guard(struct bpf_verifier_env *env,
 	if (!owner || !owner->live_arg || !resident_cpu_field(owner, member) ||
 	    owner->clear->entry != kallsyms_lookup_name(env->prog->aux->attach_func_name) ||
 	    !parse_option_str(ebpfos_safe_writes, m->grant) ||
-	    parse_option_str(ebpfos_safe_writes, m->guard_grant) ||
-	    parse_option_str(ebpfos_safe_writes, m->guard_alias))
+	    !resident_guard_field(member->btf_id, m->guard_off, sizeof(u8)))
 		return false;
 
 	for (i = pc - 1; i > 0 && i >= pc - 8; i--)

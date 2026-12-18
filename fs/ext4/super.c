@@ -7520,7 +7520,6 @@ EBPFOS_BORROW_TYPE(ext4_super_block)
  */
 static const struct ebpfos_counted_array orphan_blocks = {
 	.count_off = offsetof(struct ext4_sb_info, s_orphan_info.of_blocks),
-	.count_grant = "ext4_orphan_info.of_blocks",
 	.limit = EXT4_MAX_ORPHAN_FILE_BLOCKS,
 	.stride = sizeof(struct ext4_orphan_block),
 	.word_off = offsetof(struct ext4_orphan_block, ob_free_entries),

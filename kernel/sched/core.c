@@ -8895,8 +8895,6 @@ BTF_KFUNCS_END(fair_dequeue_call)
 static const struct ebpfos_guarded_member fair_dequeue = {
 	.record = &runqueues.cfs,
 	.guard_off = offsetof(struct task_struct, se.on_rq),
-	.guard_grant = "task_struct.se.on_rq",
-	.guard_alias = "sched_entity.on_rq",
 	.grant = "rq.cfs.dequeue",
 };
 #endif
@@ -9031,7 +9029,6 @@ static const struct ebpfos_list_move fair_move = {
 	.guard_off = offsetof(struct task_struct, on_rq),
 	.queued = TASK_ON_RQ_QUEUED,
 	.node_off = offsetof(struct task_struct, se.group_node),
-	.guard_grant = "task_struct.on_rq",
 	.move_grant = "rq.cfs_tasks.move",
 	.next_grant = "task_struct.se.group_node.next",
 	.prev_grant = "task_struct.se.group_node.prev",
@@ -9135,14 +9132,14 @@ static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
 	{ EBPFOS_FIELD(rq, donor), .target_id = ebpfos_task_struct },
 #endif
 #ifdef CONFIG_SMP
-	{ EBPFOS_FIELD(rq, cpu), .cpu_grant = "rq.cpu",
+	{ EBPFOS_FIELD(rq, cpu), .cpu_index = true,
 #ifdef CONFIG_TRACEPOINTS
 	  .trace = &resched_event,
 #endif
 	},
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	{ EBPFOS_FIELD(task_struct, thread_info.cpu), .live_arg = sched_selected_task,
-	  .cpu_grant = "thread_info.cpu", .cpu_alias = "task_struct.thread_info.cpu",
+	  .cpu_index = true,
 #ifndef CONFIG_FAIR_GROUP_SCHED
 	  .owner_write = sched_entity_avg_write,
 	  .clear = &next_buddy,
