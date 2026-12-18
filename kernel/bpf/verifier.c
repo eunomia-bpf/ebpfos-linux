@@ -16787,7 +16787,6 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 	int insn_idx = *insn_idx_p;
 	bool changes_data;
 	int i, err, func_id;
-	struct native_percpu_load native_load = {};
 	struct native_scalar_rmw rmw;
 	struct native_arch_kop architectural = { .error = -1 };
 	struct native_scalar_bits bits;
@@ -17317,12 +17316,18 @@ native_memory_done:
 		return 0;
 	}
 
-	if (bpf_native_seq_insn(insn) &&
-	    (native_seq_memory_load(env->prog, insn, &native_load) ||
-	     native_seq_lea(env->prog, insn, &native_load))) {
-		struct bpf_reg_state *result = &cur_regs(env)[native_load.dst];
-		bool partial = native_load.width && native_load.width < 4;
-		bool initialized = result->type == SCALAR_VALUE && !result->native_input_bits;
+	if (bpf_native_seq_insn(insn)) {
+		struct native_percpu_load native_load = {};
+		struct bpf_reg_state *result;
+		bool partial, initialized;
+
+		if (!native_seq_memory_load(env->prog, insn, &native_load) &&
+		    !native_seq_lea(env->prog, insn, &native_load))
+			goto ordinary_helper;
+
+		result = &cur_regs(env)[native_load.dst];
+		partial = native_load.width && native_load.width < 4;
+		initialized = result->type == SCALAR_VALUE && !result->native_input_bits;
 
 		if (native_load.fault) {
 			struct bpf_verifier_state *branch;
