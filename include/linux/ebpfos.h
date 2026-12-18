@@ -33,7 +33,6 @@ struct ebpfos_component_call_frame {
 /* A positive count covers this many live elements until the entry returns. */
 struct ebpfos_counted_array {
 	u32 count_off, limit, stride, word_off;
-	const char *count_grant;
 };
 
 /* The resident entry and per-CPU word jointly authorize compare-exchange. */
@@ -57,7 +56,7 @@ struct ebpfos_percpu_borrow {
 struct ebpfos_guarded_member {
 	const void __percpu *record;
 	u32 guard_off;
-	const char *guard_grant, *guard_alias, *grant;
+	const char *grant;
 };
 
 /* An entry may forward a live pair, a locked member or its CPU index. */
@@ -124,7 +123,7 @@ struct ebpfos_member_slot {
 struct ebpfos_list_move {
 	const u32 *link_type;
 	u32 guard_off, queued, node_off;
-	const char *guard_grant, *move_grant;
+	const char *move_grant;
 	const char *next_grant, *prev_grant, *first_grant;
 };
 
@@ -134,7 +133,7 @@ struct ebpfos_list_move {
 struct ebpfos_borrow {
 	const u32 *owner_id, *target_id;
 	u32 owner_size, offset;
-	const char *entry_prefix, *cpu_grant, *cpu_alias;
+	const char *entry_prefix;
 	/* A built-in caller can guarantee a live argument at a specific slot. */
 	bool (*live_arg)(unsigned long address, u32 index);
 	/* A live entry owner can expose a scalar subrecord under its lock. */
@@ -147,7 +146,7 @@ struct ebpfos_borrow {
 	const struct ebpfos_member_slot *selected_slot;
 	const struct ebpfos_list_move *move;
 	const struct ebpfos_trace_contract *trace;
-	bool callback, percpu;
+	bool callback, percpu, cpu_index;
 	struct ebpfos_borrow *next;
 };
 
