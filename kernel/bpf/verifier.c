@@ -23956,6 +23956,16 @@ static int adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 	    dst_reg->type != SCALAR_VALUE)
 		mark_reg_unknown(env, regs, insn->dst_reg);
 
+	/* Address hashes use the bits of a pointer, never its object bounds.
+	 * Start from an unconstrained scalar so the normal ALU transfer can
+	 * bound a shifted index without treating a multiplier as an offset.
+	 */
+	if (!alu32 && (opcode == BPF_MUL || opcode == BPF_LSH ||
+		       opcode == BPF_RSH || opcode == BPF_ARSH) &&
+	    (!src_reg || src_reg->type == SCALAR_VALUE) &&
+	    can_project_address(env, dst_reg))
+		mark_reg_unknown(env, regs, insn->dst_reg);
+
 	if (dst_reg->type != SCALAR_VALUE)
 		ptr_reg = dst_reg;
 
