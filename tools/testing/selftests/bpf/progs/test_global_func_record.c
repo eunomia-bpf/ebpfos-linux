@@ -36,6 +36,15 @@ __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 	return q->nr_queued;
 }
 
+__noinline NATIVE int counted_hook(int (*hook)(void), unsigned int count,
+				   struct task_struct *p __arg_trusted
+				   __attribute__((btf_decl_tag("arg:readonly"))))
+{
+	if (account)
+		p->se.vprot = p->se.deadline;
+	return count && hook;
+}
+
 SEC("component/set_next_task_fair")
 NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 			      struct task_struct *p __arg_trusted, bool first)
@@ -43,7 +52,7 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 	struct __percpu_layout___local *area;
 
 	if (queue)
-		return rq->cpu;
+		return rq->cpu + counted_hook(partial ? (void *)p : NULL, 0, p);
 	if (partial) {
 		struct list_head *node = &p->se.group_node;
 
@@ -51,6 +60,9 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 			node->next->prev = node->prev;
 		return 0;
 	}
+
+	if (account && observe)
+		return p->se.vprot;
 
 	/* Keep the task live across the CPU selection. */
 	asm volatile("" : "+r"(p) :: "r0", "r1", "r2", "r3", "r4", "r5", "memory");

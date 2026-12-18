@@ -142,9 +142,14 @@ enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
+	RECORD_READONLY_TASK, RECORD_READONLY_STORE,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
 	RECORD_SOURCE_CONFLICT, RECORD_OFFSET_CONFLICT, RECORD_RESULT_TYPE,
-	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_SHIFTED,
+	RECORD_SCALAR_RESULT, RECORD_UNION_RESULT, RECORD_USER_FIELD, RECORD_HOOK_RESULT,
+	RECORD_HOOK_ALIAS, RECORD_HOOK_OFFSET, RECORD_USER_ALIAS, RECORD_PERCPU_RESULT,
+	RECORD_SHIFTED,
+	RECORD_SIGNED_COUNT, RECORD_DATA_COUNT, RECORD_SIGNED_SPAN, RECORD_HOOK_SPAN,
+	RECORD_USER_SPAN, RECORD_OPTIONAL_HOOK, RECORD_CALLEE_STORE, RECORD_HOOK_DATA,
 	RECORD_UPDATE, RECORD_ACCOUNT, RECORD_INSTALL,
 	RECORD_WEIGHT, RECORD_WEIGHTED_TIME, RECORD_QUEUE, RECORD_PARTIAL,
 	RECORD_OBSERVE, RECORD_INTERIOR, RECORD_UNGUARDED, RECORD_FIXED_CPU,
@@ -156,6 +161,7 @@ static void subtest_selected_record(enum record_case which)
 	char log[65536] = {};
 	struct test_global_func_record *skel;
 	struct bpf_ebpfos_field_access rows[2] = {};
+	bool bad_count = which >= RECORD_SIGNED_COUNT && which <= RECORD_USER_SPAN;
 	bool bad_request = which < RECORD_BASE;
 	struct bpf_program *prog;
 	struct btf *btf;
@@ -199,16 +205,47 @@ static void subtest_selected_record(enum record_case which)
 	skel = test_global_func_record__open();
 	if (!ASSERT_OK_PTR(skel, "open"))
 		return;
+	if (which == RECORD_QUEUE || bad_count) {
+		bool span = which >= RECORD_SIGNED_SPAN && which <= RECORD_USER_SPAN;
+		const char *tag = span ? "arg:sz:1" : "arg:nonnull-if-count:1";
+		const struct btf_type *proto;
+		int type = 0;
+
+		btf = bpf_object__btf(skel->obj);
+		if (which == RECORD_USER_SPAN) {
+			type = btf__add_type_tag(btf, "user", 0);
+			if (!ASSERT_GT(type, 0, "user tag"))
+				goto out;
+		}
+		if (which == RECORD_DATA_COUNT || which == RECORD_SIGNED_SPAN ||
+		    which == RECORD_USER_SPAN) {
+			type = btf__add_ptr(btf, type);
+			if (!ASSERT_GT(type, 0, "data pointer"))
+				goto out;
+		}
+		err = btf__find_by_name_kind(btf, "counted_hook", BTF_KIND_FUNC);
+		if (!ASSERT_GT(err, 0, "counted hook") ||
+		    !ASSERT_GT(btf__add_decl_tag(btf, tag, err, 0), 0, "count tag"))
+			goto out;
+		proto = btf__type_by_id(btf, btf__type_by_id(btf, err)->type);
+		if (which == RECORD_SIGNED_COUNT || which == RECORD_SIGNED_SPAN)
+			btf_params(proto)[1].type = proto->type;
+		if (type)
+			btf_params(proto)[0].type = type;
+	}
 	skel->rodata->shifted = which == RECORD_SHIFTED;
 	skel->rodata->update = which == RECORD_UPDATE;
 	skel->rodata->unguarded = which == RECORD_UNGUARDED;
 	skel->rodata->weight = which == RECORD_WEIGHT;
 	skel->rodata->weighted_time = which == RECORD_WEIGHTED_TIME;
-	skel->rodata->account = which == RECORD_ACCOUNT;
+	skel->rodata->account = which == RECORD_ACCOUNT || which == RECORD_READONLY_STORE ||
+				which == RECORD_READONLY_TASK || which == RECORD_CALLEE_STORE;
 	skel->rodata->install = which == RECORD_INSTALL;
-	skel->rodata->queue = bad_request || which == RECORD_QUEUE;
-	skel->rodata->partial = which == RECORD_PARTIAL;
-	skel->rodata->observe = which == RECORD_OBSERVE || which == RECORD_INTERIOR;
+	skel->rodata->queue = bad_request || which == RECORD_QUEUE ||
+			      (which >= RECORD_SIGNED_COUNT && which <= RECORD_HOOK_DATA);
+	skel->rodata->partial = which == RECORD_PARTIAL || which == RECORD_HOOK_DATA;
+	skel->rodata->observe = which == RECORD_OBSERVE || which == RECORD_INTERIOR ||
+				which == RECORD_READONLY_TASK;
 	skel->rodata->interior = which == RECORD_INTERIOR;
 	skel->rodata->root = which >= RECORD_ROOT;
 	skel->rodata->adjacent = which == RECORD_ADJACENT;
@@ -221,6 +258,8 @@ static void subtest_selected_record(enum record_case which)
 			[RECORD_MIXED_TRUST] = "arg:untrusted",
 			[RECORD_ADDRESS] = "arg:address",
 			[RECORD_POINTER_MAX] = "arg:max:1",
+			[RECORD_READONLY_TASK] = "arg:readonly",
+			[RECORD_READONLY_STORE] = "arg:readonly",
 			[RECORD_RESULT_INDEX] = "ret:arg:4294967296:0",
 			[RECORD_RESULT_OFFSET] = "ret:arg_or_null:1:-2147483649",
 			[RECORD_RESULT_SUFFIX] = "ret:arg:1:0\n",
@@ -229,7 +268,7 @@ static void subtest_selected_record(enum record_case which)
 			[RECORD_RESULT_TYPE] = "ret:arg:1:0",
 			[RECORD_SCALAR_RESULT] = "ret:record-ro:0:4",
 		};
-		int index = which >= RECORD_MIXED_TRUST && which <= RECORD_POINTER_MAX ? 1 : -1;
+		int index = which >= RECORD_MIXED_TRUST && which <= RECORD_READONLY_STORE ? 1 : -1;
 
 		btf = bpf_object__btf(skel->obj);
 		err = btf__find_by_name_kind(btf, bpf_program__name(prog), BTF_KIND_FUNC);
@@ -240,25 +279,56 @@ static void subtest_selected_record(enum record_case which)
 		    !ASSERT_GT(btf__add_decl_tag(btf, "ret:arg:1:0", err, -1), 0, "paired tag"))
 			goto out;
 	}
-	if (which == RECORD_UNION_RESULT) {
+	if (which >= RECORD_UNION_RESULT && which <= RECORD_PERCPU_RESULT) {
+		const char *tag = "ret:record-ro:0:4";
 		struct btf_type *proto;
-		int func, ptr, result, id;
+		int func, ptr, result, id, type = 0;
 
 		btf = bpf_object__btf(skel->obj);
 		func = btf__find_by_name_kind(btf, "read_queue", BTF_KIND_FUNC);
-		ptr = btf__add_ptr(btf, 0);
-		result = btf__add_union(btf, "mixed_result", 8);
-		if (!ASSERT_GT(func, 0, "callee") || !ASSERT_GT(ptr, 0, "pointer") ||
-		    !ASSERT_GT(result, 0, "union") ||
-		    !ASSERT_OK(btf__add_field(btf, "p", ptr, 0, 0), "pointer field"))
+		if (!ASSERT_GT(func, 0, "callee"))
 			goto out;
 		id = btf__type_by_id(btf, func)->type;
-		err = btf__add_field(btf, "value", btf__type_by_id(btf, id)->type, 0, 0);
-		if (!ASSERT_OK(err, "integer field") ||
-		    !ASSERT_GT(btf__add_decl_tag(btf, "ret:record-ro:0:4", func, -1), 0, "tag"))
+		if (which >= RECORD_HOOK_RESULT && which <= RECORD_HOOK_OFFSET) {
+			tag = which == RECORD_HOOK_RESULT ? "ret:ro_mem:4" :
+			      which == RECORD_HOOK_ALIAS ? "ret:arg:0:0" : "ret:arg:0:1";
+			type = btf__add_func_proto(btf, 0);
+		} else if (which == RECORD_USER_FIELD || which == RECORD_USER_ALIAS) {
+			if (which == RECORD_USER_ALIAS)
+				tag = "ret:arg_or_null:0:0";
+			type = btf__add_type_tag(btf, "user", 0);
+		} else if (which == RECORD_PERCPU_RESULT) {
+			tag = "ret:ro_kernel_btf";
+			type = btf__find_by_name_kind(btf, "cfs_rq", BTF_KIND_STRUCT);
+			if (!ASSERT_GT(type, 0, "record type"))
+				goto out;
+			type = btf__add_type_tag(btf, "percpu", type);
+		}
+		if (!ASSERT_GE(type, 0, "pointee"))
+			goto out;
+		ptr = btf__add_ptr(btf, type);
+		if (!ASSERT_GT(ptr, 0, "pointer"))
+			goto out;
+		result = ptr;
+		if (which == RECORD_UNION_RESULT || which == RECORD_USER_FIELD) {
+			result = which == RECORD_UNION_RESULT ?
+				 btf__add_union(btf, "mixed_result", 8) :
+				 btf__add_struct(btf, "user_result", 8);
+			if (!ASSERT_GT(result, 0, "record") ||
+			    !ASSERT_OK(btf__add_field(btf, "p", ptr, 0, 0), "pointer field"))
+				goto out;
+		}
+		if (which == RECORD_UNION_RESULT) {
+			err = btf__add_field(btf, "value", btf__type_by_id(btf, id)->type, 0, 0);
+			if (!ASSERT_OK(err, "integer field"))
+				goto out;
+		}
+		if (!ASSERT_GT(btf__add_decl_tag(btf, tag, func, -1), 0, "tag"))
 			goto out;
 		proto = (struct btf_type *)btf__type_by_id(btf, id);
 		proto->type = result;
+		if (which == RECORD_HOOK_OFFSET)
+			btf_params(proto)[0].type = result;
 	}
 	if (which == RECORD_FIXED_CPU) {
 		bpf_program__set_autoload(prog, false);
@@ -312,14 +382,33 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which >= RECORD_MIXED_TRUST && which <= RECORD_POINTER_MAX) {
 		ASSERT_EQ(err, -EACCES, "conflicting tags");
 		ASSERT_HAS_SUBSTR(log, "arg#1 has conflicting argument contracts", "task contract");
+	} else if (which == RECORD_READONLY_TASK) {
+		ASSERT_OK(err, "read-only task read");
+	} else if (which == RECORD_READONLY_STORE || which == RECORD_CALLEE_STORE) {
+		ASSERT_EQ(err, -EACCES, "read-only store");
+		if (which == RECORD_CALLEE_STORE)
+			ASSERT_HAS_SUBSTR(log, "in caller context: callback argument", "callee");
+		ASSERT_HAS_SUBSTR(log, "write through a read-only BTF pointer", "task permission");
 	} else if (which >= RECORD_RESULT_INDEX && which <= RECORD_RESULT_TYPE) {
 		ASSERT_EQ(err, -EACCES, "invalid result");
 		ASSERT_HAS_SUBSTR(log, which == RECORD_RESULT_TYPE ?
 				  "invalid argument result prototype" :
 				  "invalid argument result declaration", "argument result");
-	} else if (which == RECORD_SCALAR_RESULT || which == RECORD_UNION_RESULT) {
+	} else if (which >= RECORD_HOOK_ALIAS && which <= RECORD_USER_ALIAS) {
+		ASSERT_EQ(err, -EACCES, "invalid alias");
+		ASSERT_HAS_SUBSTR(log, "invalid argument result prototype", "alias type");
+	} else if (which == RECORD_PERCPU_RESULT) {
+		ASSERT_EQ(err, -EACCES, "percpu result");
+		ASSERT_HAS_SUBSTR(log, "invalid nullable result contract", "typed result");
+	} else if (which == RECORD_HOOK_RESULT) {
+		ASSERT_EQ(err, -EACCES, "callback result");
+		ASSERT_HAS_SUBSTR(log, "conflicting read-only result contract", "byte result");
+	} else if (which >= RECORD_SCALAR_RESULT && which <= RECORD_USER_FIELD) {
 		ASSERT_EQ(err, -EACCES, "invalid record layout");
 		ASSERT_HAS_SUBSTR(log, "invalid read-only record result contract", "record result");
+	} else if (bad_count) {
+		ASSERT_EQ(err, -EACCES, "bad count");
+		ASSERT_HAS_SUBSTR(log, "invalid count contract", "count contract");
 	} else if (which == RECORD_SHIFTED) {
 		ASSERT_EQ(err, -EACCES, "interior pointer");
 		ASSERT_HAS_SUBSTR(log, "access beyond struct cfs_rq at off 8", "offset");
@@ -335,8 +424,13 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_FIXED_CPU) {
 		ASSERT_EQ(err, -EACCES, "unrelated CPU");
 		ASSERT_HAS_SUBSTR(log, "unproven guarded entry CPU", "owner");
-	} else if (which == RECORD_QUEUE) {
+	} else if (which == RECORD_QUEUE || which == RECORD_OPTIONAL_HOOK) {
 		ASSERT_OK(err, "live runqueue");
+		ASSERT_HAS_SUBSTR(log, "in caller context: callback argument", "callback proof");
+	} else if (which == RECORD_HOOK_DATA) {
+		ASSERT_EQ(err, -EACCES, "data as callback");
+		ASSERT_HAS_SUBSTR(log, "unsatisfied argument contract for counted_hook arg#0",
+				  "callback type");
 	} else if (which == RECORD_PARTIAL) {
 		ASSERT_EQ(err, -EACCES, "partial unlink");
 		ASSERT_HAS_SUBSTR(log, "ptr_or_null", "nullable neighbor");
@@ -443,6 +537,12 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_ADDRESS);
 	if (test__start_subtest("scalar_bound_on_task"))
 		subtest_selected_record(RECORD_POINTER_MAX);
+	if (test__start_subtest("read_only_trusted_task"))
+		subtest_selected_record(RECORD_READONLY_TASK);
+	if (test__start_subtest("store_to_read_only_task"))
+		subtest_selected_record(RECORD_READONLY_STORE);
+	if (test__start_subtest("store_to_read_only_callee_argument"))
+		subtest_selected_record(RECORD_CALLEE_STORE);
 	if (test__start_subtest("overflow_result_index"))
 		subtest_selected_record(RECORD_RESULT_INDEX);
 	if (test__start_subtest("overflow_result_offset"))
@@ -459,6 +559,32 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_SCALAR_RESULT);
 	if (test__start_subtest("record_pointer_on_union"))
 		subtest_selected_record(RECORD_UNION_RESULT);
+	if (test__start_subtest("record_bytes_on_user_pointer"))
+		subtest_selected_record(RECORD_USER_FIELD);
+	if (test__start_subtest("bytes_on_callback_result"))
+		subtest_selected_record(RECORD_HOOK_RESULT);
+	if (test__start_subtest("data_argument_as_callback_result"))
+		subtest_selected_record(RECORD_HOOK_ALIAS);
+	if (test__start_subtest("callback_result_with_offset"))
+		subtest_selected_record(RECORD_HOOK_OFFSET);
+	if (test__start_subtest("argument_result_changes_address_space"))
+		subtest_selected_record(RECORD_USER_ALIAS);
+	if (test__start_subtest("percpu_as_permanent_result"))
+		subtest_selected_record(RECORD_PERCPU_RESULT);
+	if (test__start_subtest("data_as_callback"))
+		subtest_selected_record(RECORD_HOOK_DATA);
+	if (test__start_subtest("optional_callback"))
+		subtest_selected_record(RECORD_OPTIONAL_HOOK);
+	if (test__start_subtest("signed_callback_count"))
+		subtest_selected_record(RECORD_SIGNED_COUNT);
+	if (test__start_subtest("count_on_data_pointer"))
+		subtest_selected_record(RECORD_DATA_COUNT);
+	if (test__start_subtest("signed_buffer_size"))
+		subtest_selected_record(RECORD_SIGNED_SPAN);
+	if (test__start_subtest("size_on_callback"))
+		subtest_selected_record(RECORD_HOOK_SPAN);
+	if (test__start_subtest("size_on_user_pointer"))
+		subtest_selected_record(RECORD_USER_SPAN);
 	if (test__start_subtest("shifted_record"))
 		subtest_selected_record(RECORD_SHIFTED);
 	if (test__start_subtest("unrequested_update"))

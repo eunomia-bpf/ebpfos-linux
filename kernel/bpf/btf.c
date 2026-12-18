@@ -8514,6 +8514,38 @@ int btf_native_record_ro_size(struct btf *btf, const struct btf_type *fn,
  return 0;
 }
 
+/* Byte spans and permanent objects both require ordinary data pointers. */
+static bool btf_plain_data_ptr(const struct btf *btf, const struct btf_type *ptr)
+{
+	enum bpf_type_flag flags = 0;
+
+	if (!btf_type_is_ptr(ptr))
+		return false;
+	btf_pointer_flags(btf, ptr->type, &flags, NULL);
+	return !flags && !btf_type_is_func_proto(btf_type_skip_modifiers(btf, ptr->type, NULL));
+}
+
+/* A derived data pointer can name a different member type. It must retain
+ * its address space and lifetime. A callback can only pass through intact.
+ */
+static bool btf_argument_result_matches(const struct btf *btf, const struct btf_type *input,
+					const struct btf_type *result, s32 offset)
+{
+	enum bpf_type_flag in_flags = 0, out_flags = 0;
+
+	if (!input || !btf_type_is_ptr(input) || !btf_type_is_ptr(result))
+		return false;
+	btf_pointer_flags(btf, input->type, &in_flags, NULL);
+	btf_pointer_flags(btf, result->type, &out_flags, NULL);
+	if (in_flags != out_flags)
+		return false;
+	input = btf_type_skip_modifiers(btf, input->type, NULL);
+	result = btf_type_skip_modifiers(btf, result->type, NULL);
+	if (btf_type_is_func_proto(input) || btf_type_is_func_proto(result))
+		return !offset && input == result;
+	return true;
+}
+
 /* Native classification only needs to know whether a pointer touches
  * the word. A safe read-only result needs one unambiguous pointer slot.
  */
@@ -8562,7 +8594,7 @@ static bool btf_result_pointer_slot(const struct btf *btf, const struct btf_type
 		off -= start;
 		t = next;
 	}
-	return !off;
+	return !off && btf_plain_data_ptr(btf, t);
 }
 
 /* Ordinary unread pointer inputs need no memory contract. Liveness is an
@@ -8797,7 +8829,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 
 		if (safe && (tag != ERR_PTR(-ENOENT) || kernel != ERR_PTR(-ENOENT)) &&
 		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
-		     !btf_type_is_ptr(btf_type_skip_modifiers(btf, t->type, NULL)))) {
+		     !btf_plain_data_ptr(btf, btf_type_skip_modifiers(btf, t->type, NULL)))) {
 			bpf_log(log, "safe policy: conflicting read-only result contract\n");
 			return -EACCES;
 		}
@@ -8824,7 +8856,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		if (safe && (null != ERR_PTR(-ENOENT) || tag != ERR_PTR(-ENOENT)) &&
 		    (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
 		     !btf_type_is_ptr(result) || (!IS_ERR(null) && *null) ||
-		     (!IS_ERR(tag) && *tag))) {
+		     (!IS_ERR(tag) && (*tag || !btf_plain_data_ptr(btf, result))))) {
 			bpf_log(log, "safe policy: invalid nullable result contract\n");
 			return -EACCES;
 		}
@@ -8860,7 +8892,7 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 			input = argument < nargs ?
 				btf_type_skip_modifiers(btf, args[argument].type, NULL) : NULL;
 			result = btf_type_skip_modifiers(btf, t->type, NULL);
-			if (!input || !btf_type_is_ptr(input) || !btf_type_is_ptr(result)) {
+			if (!btf_argument_result_matches(btf, input, result, offset)) {
 				bpf_log(log, "safe policy: invalid argument result prototype\n");
 				return -EACCES;
 			}
@@ -8993,6 +9025,10 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				if (!count || !btf_type_is_int(count) ||
 				    (count->size != 4 && count->size != 8))
 					goto bad_count;
+				if (safe && (btf_int_encoding(count) ||
+					     btf_int_offset(count) ||
+					     btf_int_bits(count) != count->size * 8))
+					goto bad_count;
 				if (span) {
 					if (size_arg >= 0 && size_arg != index)
 						goto bad_count;
@@ -9089,7 +9125,12 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 		}
 
 		if (is_global) {
-			btf_pointer_flags(btf, t->type, &pointer_flags, NULL);
+			if (size_arg < 0)
+				btf_pointer_flags(btf, t->type, &pointer_flags, NULL);
+			if (safe && sub->args[i].callback_count_mask &&
+			    (!sub->native_frame || tags || pointer_flags || read_only ||
+			     size_arg >= 0 || !btf_type_resolve_func_ptr(btf, args[i].type, NULL)))
+				goto bad_count;
 			/* An interior argument retains its complete enclosing BTF object.
 			 * Ordinary call checking must establish that object and this exact
 			 * offset; a member type or scalar address alone cannot satisfy it.
@@ -9105,6 +9146,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 				continue;
 			}
 			if (size_arg >= 0) {
+				if (safe && !btf_plain_data_ptr(btf, t))
+					goto bad_count;
 				sub->args[i].arg_type = ARG_PTR_TO_MEM | PTR_MAYBE_NULL;
 				if (tags & ARG_TAG_NONNULL)
 					sub->args[i].arg_type &= ~PTR_MAYBE_NULL;
@@ -9154,6 +9197,8 @@ static int btf_prepare_func_arg_info(struct bpf_prog *prog, int subprog,
 					goto bad_offset;
 			}
 			sub->args[i].arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED | pointer_flags;
+			if (safe && read_only)
+				sub->args[i].arg_type |= MEM_RDONLY;
 			if (tags & ARG_TAG_NULLABLE)
 				sub->args[i].arg_type |= PTR_MAYBE_NULL;
 			sub->args[i].btf_id = kern_type_id;
