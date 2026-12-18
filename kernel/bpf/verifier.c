@@ -9909,6 +9909,7 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 	const struct ebpfos_record_field *field;
 	const struct ebpfos_record_lock *lock;
 	struct bpf_reference_state *held;
+	bool zero = BPF_CLASS(insn->code) == BPF_ST && !insn->imm;
 	int layout;
 
 	if (BPF_MODE(insn->code) != BPF_MEM || !tnum_is_const(reg->var_off))
@@ -9922,7 +9923,7 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 		lock = resident_record_rule(env, reg);
 	if (!lock)
 		return false;
-	if (state->curframe == 1 && BPF_CLASS(insn->code) == BPF_ST && !insn->imm && lock->clears) {
+	if (state->curframe == 1 && state->active_locks && zero && lock->clears) {
 		held = find_lock_state(state, REF_TYPE_NATIVE_LOCK,
 				       reg->resident_record_off + lock->offset + 1,
 				       state->active_lock_ptr);
@@ -9931,10 +9932,16 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 			return false;
 		field = lock->clears;
 	} else if (!state->active_locks && lock->updates &&
-		   ((BPF_CLASS(insn->code) == BPF_STX &&
-		     cur_regs(env)[insn->src_reg].type == SCALAR_VALUE) ||
-		    (state->curframe == 2 && BPF_CLASS(insn->code) == BPF_ST && !insn->imm))) {
-		/* Only the entry lock covers these separate scalar fields. */
+		   (zero || (BPF_CLASS(insn->code) == BPF_STX &&
+			     cur_regs(env)[insn->src_reg].type == SCALAR_VALUE))) {
+		/* A zero immediate is also a scalar update. Never let it reset
+		 * any part of a counter protected by the inner lock.
+		 */
+		if (zero && lock->clears)
+			for (field = lock->clears; field->grant; field++)
+				if ((u64)off < (u64)field->offset + field->size &&
+				    field->offset < (u64)off + size)
+					return false;
 		field = lock->updates;
 	} else {
 		return false;
