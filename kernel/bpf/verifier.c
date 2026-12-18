@@ -9421,36 +9421,43 @@ static const struct btf_type *resident_field_step(const struct btf_type *t, u64 
 /* A guard must stay immutable through every enclosing record. Derive
  * each spelling from the same resident offset, including embedded roots.
  */
-static bool resident_guard_field(u32 id, u32 offset, u32 size)
+static const struct btf_type *resident_guard_leaf(u32 id, u32 offset, u32 size)
 {
 	const struct btf_type *t = btf_type_by_id(btf_vmlinux, id);
 	u64 off = offset;
 
 	if (!t || !__btf_type_is_struct(t) || off + size > t->size)
-		return false;
+		return NULL;
 	while (__btf_type_is_struct(t)) {
 		char *path __free(kfree) = NULL;
 		const struct btf_type *leaf;
 		u64 pos;
 
 		if (!t->name_off)
-			return false;
+			return NULL;
 		t = resident_field_step(t, &off, size, &path);
 		if (!t)
-			return false;
+			return NULL;
 		pos = off;
 		leaf = t;
 		while (__btf_type_is_struct(leaf)) {
 			leaf = resident_field_step(leaf, &pos, size, &path);
 			if (!leaf)
-				return false;
+				return NULL;
 		}
 		if (parse_option_str(ebpfos_safe_writes, path))
-			return false;
+			return NULL;
 	}
 	while (btf_type_is_typedef(t))
 		t = btf_type_by_id(btf_vmlinux, t->type);
-	return !off && btf_type_is_int(t) && t->size == size && !btf_int_offset(t) &&
+	return off ? NULL : t;
+}
+
+static bool resident_guard_field(u32 id, u32 offset, u32 size)
+{
+	const struct btf_type *t = resident_guard_leaf(id, offset, size);
+
+	return t && btf_type_is_int(t) && t->size == size && !btf_int_offset(t) &&
 	       btf_int_bits(t) == size * BITS_PER_BYTE;
 }
 
@@ -10425,9 +10432,14 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	}
 	if (rule->array) {
 		const struct ebpfos_counted_array *a = rule->array;
+		const struct btf_type *slot;
 
 		if (src->resident_path != RESIDENT_FIELD ||
-		    env->prog->insnsi[env->insn_idx].off != off ||
+		    env->prog->insnsi[env->insn_idx].off != off)
+			return false;
+		/* A positive count covers only the array published with it. */
+		slot = resident_guard_leaf(src->btf_id, off, size);
+		if (!slot || !btf_type_is_ptr(slot) || slot->type != id ||
 		    !resident_guard_field(src->btf_id, a->count_off, sizeof(u32)) ||
 		    !resident_counted_array(env, id, a))
 			return false;
