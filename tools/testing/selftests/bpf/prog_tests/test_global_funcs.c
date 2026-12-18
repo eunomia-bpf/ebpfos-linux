@@ -141,7 +141,8 @@ out:
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
-	RECORD_BASE, RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
+	RECORD_BASE, RECORD_STACK_VALUE, RECORD_STACK_CONFLICT, RECORD_STACK_OVERFLOW,
+	RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
 	RECORD_READONLY_TASK, RECORD_READONLY_STORE,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
 	RECORD_SOURCE_CONFLICT, RECORD_OFFSET_CONFLICT, RECORD_RESULT_TYPE,
@@ -252,6 +253,22 @@ static void subtest_selected_record(enum record_case which)
 	skel->rodata->other = which == RECORD_OTHER;
 	skel->rodata->unchecked = which == RECORD_UNCHECKED;
 	prog = skel->progs.set_next_task_fair;
+	if (which >= RECORD_STACK_VALUE && which <= RECORD_STACK_OVERFLOW) {
+		const struct btf_type *proto;
+		int func, record;
+
+		btf = bpf_object__btf(skel->obj);
+		func = btf__find_by_name_kind(btf, bpf_program__name(prog), BTF_KIND_FUNC);
+		record = btf__add_struct(btf, "stack_value", which == RECORD_STACK_OVERFLOW ? ~0U : 32);
+		if (!ASSERT_GT(func, 0, "entry") || !ASSERT_GT(record, 0, "stack record") ||
+		    !ASSERT_GT(btf__add_decl_tag(btf, "bpf:abi-align:8", record, -1), 0, "alignment"))
+			goto out;
+		if (which == RECORD_STACK_CONFLICT &&
+		    !ASSERT_GT(btf__add_decl_tag(btf, "bpf:abi-align:16", record, -1), 0, "second alignment"))
+			goto out;
+		proto = btf__type_by_id(btf, btf__type_by_id(btf, func)->type);
+		btf_params(proto)[2].type = record;
+	}
 	if (which >= RECORD_EXTRA_FRAME && which <= RECORD_SCALAR_RESULT) {
 		static const char * const tags[] = {
 			[RECORD_EXTRA_FRAME] = "bpf:stack-args:8:0:0:16",
@@ -376,6 +393,12 @@ static void subtest_selected_record(enum record_case which)
 	if (bad_request) {
 		ASSERT_EQ(err, -EINVAL, "malformed request");
 		ASSERT_HAS_SUBSTR(log, "invalid field request #1", "second request");
+	} else if (which == RECORD_STACK_VALUE) {
+		ASSERT_EQ(err, -EINVAL, "missing stack bytes");
+		ASSERT_HAS_SUBSTR(log, "native input size differs from ABI", "stack extent");
+	} else if (which == RECORD_STACK_CONFLICT || which == RECORD_STACK_OVERFLOW) {
+		ASSERT_EQ(err, which == RECORD_STACK_CONFLICT ? -EINVAL : -EOVERFLOW, "stack layout");
+		ASSERT_HAS_SUBSTR(log, "invalid native ABI layout", "stack declaration");
 	} else if (which == RECORD_EXTRA_FRAME) {
 		ASSERT_EQ(err, -EINVAL, "conflicting frames");
 		ASSERT_HAS_SUBSTR(log, "invalid native frame declaration", "duplicate frame");
@@ -529,6 +552,12 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_CONST_SLOT);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
+	if (test__start_subtest("native_stack_value"))
+		subtest_selected_record(RECORD_STACK_VALUE);
+	if (test__start_subtest("conflicting_stack_alignment"))
+		subtest_selected_record(RECORD_STACK_CONFLICT);
+	if (test__start_subtest("native_stack_extent_overflow"))
+		subtest_selected_record(RECORD_STACK_OVERFLOW);
 	if (test__start_subtest("conflicting_native_frames"))
 		subtest_selected_record(RECORD_EXTRA_FRAME);
 	if (test__start_subtest("conflicting_task_trust"))
