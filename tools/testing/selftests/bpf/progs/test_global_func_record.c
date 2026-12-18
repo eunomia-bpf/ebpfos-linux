@@ -171,4 +171,26 @@ int scalar_output(__u64 *ctx)
 	return 0;
 }
 
+/* Load only. Each pair differs by a single use of the result as a pointer. */
+#define PROJECTION(name, ops)							\
+	SEC("?component/double_rq_lock")					\
+	__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))		\
+	void name(struct rq *a __arg_trusted, struct rq *b __arg_trusted)	\
+	{									\
+		asm volatile(ops ::: "r0", "r1", "r2", "r3", "memory");	\
+	}
+
+#define PROJECTION_PAIR(name, ops)			\
+	PROJECTION(name, ops)				\
+	PROJECTION(name##_read, ops "; r0 = *(u32 *)(r1 + 0)")
+
+PROJECTION_PAIR(mixed_spill, "*(u64 *)(r10 - 8) = r1; *(u16 *)(r10 - 8) = r2; "
+			    "r1 = *(u64 *)(r10 - 8)")
+PROJECTION_PAIR(word_spill, "*(u32 *)(r10 - 4) = r1; r1 = *(u32 *)(r10 - 4)")
+PROJECTION_PAIR(word_alu, "w1 += 1; *(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 8)")
+PROJECTION_PAIR(variable_mask, "r3 = *(u32 *)(r2 + 0); r3 |= r1; r1 = r3")
+PROJECTION_PAIR(address_product, "r1 *= 7")
+PROJECTION_PAIR(address_shift, "r1 >>= 32")
+PROJECTION(intact_spill, "*(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 8); r0 = *(u32 *)(r1 + 0)")
+
 char _license[] SEC("license") = "GPL";
