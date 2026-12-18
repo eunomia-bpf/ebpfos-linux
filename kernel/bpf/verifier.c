@@ -7603,15 +7603,15 @@ static int check_mem_region_access(struct bpf_verifier_env *env, u32 regno,
 	return 0;
 }
 
-/* If any possible destination overlaps a boolean, prove every byte
- * of the store is zero or one. A delegated write has no source value
- * here, and a read-modify-write operand is not its stored result.
+/* A delegated write has no source value here, and a read-modify-write
+ * operand is not its stored result. Both need a separate boolean proof.
  */
 static bool valid_scalar_store(struct bpf_verifier_env *env, u32 id, u32 off, u32 span)
 {
 	struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
-	const struct tnum bytes = { .mask = 0x0101010101010101ULL };
 	struct tnum value;
+	u64 possible;
+	u32 width, i;
 	bool has_bool;
 
 	if (!btf_writable_scalar_region(btf_vmlinux, id, off, span, &has_bool))
@@ -7629,8 +7629,25 @@ static bool valid_scalar_store(struct bpf_verifier_env *env, u32 id, u32 off, u3
 	else
 		goto invalid;
 
-	if (tnum_in(bytes, tnum_cast(value, bpf_size_to_bytes(BPF_SIZE(insn->code)))))
-		return is_bpf_st_mem(insn) || !mark_chain_precision(env, insn->src_reg);
+	/* The whole span is writable. For a store starting anywhere in
+	 * [off, off + span - width], each byte can reach a shifted copy
+	 * of that interval. Only bytes that may exceed one need a walk.
+	 */
+	width = bpf_size_to_bytes(BPF_SIZE(insn->code));
+	if (!width || width > BPF_REG_SIZE || width > span)
+		goto invalid;
+	possible = value.value | value.mask;
+	for (i = 0; i < width; i++, possible >>= BITS_PER_BYTE) {
+		u32 pos = IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) ? width - 1 - i : i;
+
+		if (!(possible & 0xfe))
+			continue;
+		if (width == 1 ||
+		    !btf_writable_scalar_region(btf_vmlinux, id, off + pos,
+						span - width + 1, &has_bool) || has_bool)
+			goto invalid;
+	}
+	return is_bpf_st_mem(insn) || !mark_chain_precision(env, insn->src_reg);
 invalid:
 	verbose(env, "safe policy: invalid boolean store type_id=%u off=%u span=%u\n", id, off, span);
 	return false;
