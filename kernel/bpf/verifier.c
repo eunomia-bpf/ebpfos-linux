@@ -11482,14 +11482,15 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			 * with a fault-handled load. A compiled definition may
 			 * dereference it, as the native function did.
 			 */
-			if (value_regno >= 0) {
+			/* STX consumes the value register. Only a load defines it. */
+			if (t == BPF_READ && value_regno >= 0) {
 				mark_reg_unknown(env, regs, value_regno);
 				regs[value_regno].address_word = livepatch && size == BPF_REG_SIZE;
 			}
 			return 0;
 		}
 		err = check_mem_window(env, regno, off, size, t, false);
-		if (!err && value_regno >= 0 && (t == BPF_READ || rdonly_mem)) {
+		if (!err && t == BPF_READ && value_regno >= 0) {
 			bool displacement = resident_cpu_displacement(env, reg, off, size);
 
 			mark_reg_unknown(env, regs, value_regno);
@@ -11499,7 +11500,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			 * word read out of it is an address the kernel supplied,
 			 * and the native function simply loaded through it.
 			 */
-			if (livepatch && t == BPF_READ && size == BPF_REG_SIZE)
+			if (livepatch && size == BPF_REG_SIZE)
 				regs[value_regno].address_word = true;
 		}
 	} else if (reg->type == PTR_TO_CTX) {
