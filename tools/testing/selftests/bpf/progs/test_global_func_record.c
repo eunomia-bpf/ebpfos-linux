@@ -134,6 +134,12 @@ NATIVE int update_rq_clock(struct rq *rq __arg_trusted)
 	return 0;
 }
 
+SEC("?component/bpf_fexit_test_ret_ppfile")
+NATIVE __u64 bpf_fexit_test_ret_ppfile(void)
+{
+	return pointer_result;
+}
+
 SEC("?component/bpf_fentry_test1")
 NATIVE __u8 narrow_result(int value)
 {

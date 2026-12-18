@@ -25713,8 +25713,6 @@ static const struct btf_type *resident_result_type(const struct bpf_prog_aux *au
  */
 static u32 resident_const_result_size(const struct bpf_prog_aux *aux, const struct btf_type *t)
 {
-	if (!t || !btf_type_is_ptr(t))
-		return 0;
 	t = btf_type_by_id(aux->attach_btf, t->type);
 	if (!t || BTF_INFO_KIND(t->info) != BTF_KIND_CONST)
 		return 0;
@@ -25786,15 +25784,20 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		}
 		if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
 			continue;
-		if (!frame->subprogno && count == 1 && result && btf_type_is_int(result) &&
-		    result->size == BPF_REG_SIZE) {
+		/* A scalar return slot supplies no address provenance. Only a
+		 * proven zero or the checked const-storage case can fill it
+		 * when the resident caller expects a pointer.
+		 */
+		if (resident && btf_type_is_ptr(resident)) {
 			u32 size = resident_const_result_size(env->prog->aux, resident);
 
-			if (size) {
-				if (bpf_register_is_null(reg))
-					return mark_chain_precision(env, regno);
+			if (bpf_register_is_null(reg))
+				return mark_chain_precision(env, regno);
+			if (size && result && btf_type_is_int(result) &&
+			    result->size == BPF_REG_SIZE)
 				return check_readonly_byte_result(env, regno, size, false);
-			}
+			verbose(env, "safe policy: unproven resident pointer result\n");
+			return -EACCES;
 		}
 		/* Callers receive an unknown scalar for each remaining word. */
 		if (reg->type != SCALAR_VALUE) {
