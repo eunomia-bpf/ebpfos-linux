@@ -140,7 +140,7 @@ out:
 
 enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
-	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
+	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT, RECORD_UNION_FIELD,
 	RECORD_BASE, RECORD_WIDE_BOOL, RECORD_PARTIAL_INT,
 	RECORD_CHAR, RECORD_CHAR_EXCESS, RECORD_POINTER_WORD,
 	RECORD_SIGNED_ENUM, RECORD_UNSIGNED_ENUM, RECORD_POINTER_ENUM,
@@ -185,6 +185,8 @@ static void subtest_selected_record(enum record_case which)
 		err = btf__find_by_name_kind(btf, "bpf_insn", BTF_KIND_STRUCT);
 	else if (err > 0 && which == RECORD_CALLBACK)
 		err = btf__find_by_name_kind(btf, "callback_head", BTF_KIND_STRUCT);
+	else if (err > 0 && which == RECORD_UNION_FIELD)
+		err = btf__find_by_name_kind(btf, "btf_type", BTF_KIND_STRUCT);
 	else if (err > 0 && bad_request)
 		err = btf__find_by_name_kind(btf, "list_head", BTF_KIND_STRUCT);
 	if (err > 0 && (which == RECORD_OBSERVE || which == RECORD_INTERIOR))
@@ -459,6 +461,11 @@ static void subtest_selected_record(enum record_case which)
 			rows[1].size = sizeof(void *);
 		else
 			rows[1] = rows[0];
+		if (which == RECORD_UNION_FIELD) {
+			/* name_off is unique. size and type share the same word. */
+			rows[0].size = rows[1].size = sizeof(__u32);
+			rows[1].offset = offsetof(struct btf_type, size);
+		}
 		if (which == RECORD_BAD_OWNER)
 			rows[1].func_info_idx = ~0U;
 		if (which == RECORD_BAD_TYPE)
@@ -685,6 +692,8 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_CALLBACK);
 	if (test__start_subtest("const_pointer_request"))
 		subtest_selected_record(RECORD_CONST_SLOT);
+	if (test__start_subtest("union_field_request"))
+		subtest_selected_record(RECORD_UNION_FIELD);
 	if (test__start_subtest("selected_record"))
 		subtest_selected_record(RECORD_BASE);
 	if (test__start_subtest("wide_boolean_input"))

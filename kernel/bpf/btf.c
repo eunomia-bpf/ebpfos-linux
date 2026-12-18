@@ -2318,7 +2318,11 @@ static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
 		       (last == first + 1 ||
 			btf_check_region(btf, array->type, 0, bytes, access, has_bool));
 	}
-	if (!btf_type_is_struct(t) || (access == BTF_SLOT_WRITE && btf_kind(t) == BTF_KIND_UNION))
+	if (!btf_type_is_struct(t))
+		return false;
+	/* A field request has no discriminator for a union member. */
+	if ((access == BTF_FIELD_WRITE || access == BTF_SLOT_WRITE) &&
+	    btf_kind(t) == BTF_KIND_UNION)
 		return false;
 	meta = btf_find_struct_meta(btf, id);
 	if (meta && meta->record)
