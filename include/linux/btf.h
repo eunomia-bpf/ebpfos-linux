@@ -180,7 +180,7 @@ const struct btf_type *btf_type_id_size(const struct btf *btf,
 bool btf_type_is_scalar_region(const struct btf *btf, u32 type_id,
 			      u32 off, u32 size);
 bool btf_writable_scalar_region(const struct btf *btf, u32 type_id,
-				u32 off, u32 size);
+				u32 off, u32 size, bool *has_bool);
 bool btf_writable_scalar_field(const struct btf *btf, u32 type_id,
 			       u32 off, u32 size);
 bool btf_writable_pointer_slot(const struct btf *btf, u32 type_id, u32 off);

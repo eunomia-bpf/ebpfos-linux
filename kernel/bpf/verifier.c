@@ -7603,6 +7603,39 @@ static int check_mem_region_access(struct bpf_verifier_env *env, u32 regno,
 	return 0;
 }
 
+/* If any possible destination overlaps a boolean, prove every byte
+ * of the store is zero or one. A delegated write has no source value
+ * here, and a read-modify-write operand is not its stored result.
+ */
+static bool valid_scalar_store(struct bpf_verifier_env *env, u32 id, u32 off, u32 span)
+{
+	struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	const struct tnum bytes = { .mask = 0x0101010101010101ULL };
+	struct tnum value;
+	bool has_bool;
+
+	if (!btf_writable_scalar_region(btf_vmlinux, id, off, span, &has_bool))
+		return false;
+	if (!has_bool)
+		return true;
+
+	if (is_bpf_st_mem(insn))
+		value = tnum_const((s64)insn->imm);
+	else if (BPF_CLASS(insn->code) == BPF_STX &&
+		 (BPF_MODE(insn->code) == BPF_MEM ||
+		  (BPF_MODE(insn->code) == BPF_ATOMIC && insn->imm == BPF_STORE_REL)) &&
+		 cur_regs(env)[insn->src_reg].type == SCALAR_VALUE)
+		value = cur_regs(env)[insn->src_reg].var_off;
+	else
+		goto invalid;
+
+	if (tnum_in(bytes, tnum_cast(value, bpf_size_to_bytes(BPF_SIZE(insn->code)))))
+		return is_bpf_st_mem(insn) || !mark_chain_precision(env, insn->src_reg);
+invalid:
+	verbose(env, "safe policy: invalid boolean store type_id=%u off=%u span=%u\n", id, off, span);
+	return false;
+}
+
 /* A safe entry may describe a resident argument as bytes. Check the
  * whole possible write span, including writes delegated to another call.
  */
@@ -7618,7 +7651,7 @@ static int check_mem_window(struct bpf_verifier_env *env, u32 regno, int off,
 		return err;
 	begin = reg->smin_value + off;
 	end = reg->umax_value + off + size;
-	if (!btf_writable_scalar_region(btf_vmlinux, reg->mem_btf_id, begin, end - begin)) {
+	if (!valid_scalar_store(env, reg->mem_btf_id, begin, end - begin)) {
 		verbose(env, "safe policy: R%u write outside mutable scalar storage off=%u end=%u\n",
 			regno, begin, end);
 		return -EACCES;
@@ -9538,25 +9571,6 @@ static bool resident_owner_clear(struct bpf_verifier_env *env, const struct bpf_
 static bool resident_record_write(struct bpf_verifier_env *env,
 				  const struct bpf_reg_state *reg, int off, int size);
 
-/* A field grant authorizes the destination. The stored byte must
- * independently satisfy the resident boolean representation.
- */
-static bool valid_bool_store(struct bpf_verifier_env *env, const struct bpf_insn *insn)
-{
-	const struct bpf_reg_state *src;
-
-	if (insn->code == (BPF_ST | BPF_MEM | BPF_B))
-		return (u8)insn->imm <= 1;
-	if (insn->code != (BPF_STX | BPF_MEM | BPF_B) &&
-	    !(insn->code == (BPF_STX | BPF_ATOMIC | BPF_B) && insn->imm == BPF_STORE_REL))
-		return false;
-
-	src = &cur_regs(env)[insn->src_reg];
-	return src->type == SCALAR_VALUE &&
-	       tnum_in(tnum_range(0, 1), tnum_cast(src->var_off, 1)) &&
-	       !mark_chain_precision(env, insn->src_reg);
-}
-
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				       const struct bpf_reg_state *reg,
 				       int off, int size)
@@ -9585,7 +9599,7 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 	 * stores need writable storage throughout the resident layout.
 	 */
 	if (reg->resident_path != RESIDENT_OWNER_CPU &&
-	    !btf_writable_scalar_region(reg->btf, reg->btf_id, off, size))
+	    !valid_scalar_store(env, reg->btf_id, off, size))
 		return false;
 
 	if (reg->resident_path == RESIDENT_OWNER_RECORD)
@@ -9641,10 +9655,6 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
 		if (!field || !parse_option_str(ebpfos_safe_writes, field))
 			return false;
-		if ((btf_int_encoding(leaf) & BTF_INT_BOOL) && !valid_bool_store(env, insn)) {
-			verbose(env, "safe policy: invalid boolean store to %s\n", field);
-			return false;
-		}
 		if (!ebpfos_counter_access(reg->btf, reg->btf_id, off, field, count))
 			return false;
 		return !count || check_native_preempt_pair(env);
