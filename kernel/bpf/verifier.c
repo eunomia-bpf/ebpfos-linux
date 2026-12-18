@@ -14986,6 +14986,7 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	 * reference identity or RCU scope. Prove that trust at the call.
 	 */
 	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID && (arg->arg_type & PTR_TRUSTED)) {
+		u32 qualifiers = PTR_MAYBE_NULL | (arg->arg_type & MEM_RDONLY);
 		u32 offset = arg->btf_offset;
 
 		if (!(reg->type & PTR_TRUSTED) || reg->ref_obj_id ||
@@ -14994,7 +14995,7 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 		if (!arg->has_btf_offset)
 			return 0;
 		/* Prove the displacement before normalizing the copy. */
-		if ((reg->type & ~PTR_MAYBE_NULL) != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
+		if ((reg->type & ~qualifiers) != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
 		    reg->btf != arg->btf || reg->btf_id != arg->btf_id ||
 		    !tnum_is_const(reg->var_off) || reg->var_off.value != offset ||
 		    offset >= btf_type_by_id(reg->btf, reg->btf_id)->size)
@@ -15260,6 +15261,7 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			if (ret)
 				return ret;
 		} else if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID) {
+			bool read_only = safe_global && (arg->arg_type & MEM_RDONLY);
 			struct bpf_call_arg_meta meta;
 			struct bpf_reg_state object;
 			struct bpf_reg_state *checked = reg;
@@ -15279,18 +15281,18 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			 */
 
 			memset(&meta, 0, sizeof(meta)); /* leave func_id as zero */
-			if (arg->has_btf_offset) {
-				/* The exact interior offset was checked above. Reuse the
-				 * ordinary type/offset checker on its unchanged BTF base;
-				 * never retag or modify the actual caller register.
-				 */
+			/* Check the base type on a copy after proving any displacement.
+			 * A read-only parameter accepts a read-only source without
+			 * changing permissions in either frame.
+			 */
+			if (arg->has_btf_offset || (read_only && type_is_rdonly_mem(reg->type))) {
 				object = *reg;
-				___mark_reg_known(&object, 0);
+				if (arg->has_btf_offset)
+					___mark_reg_known(&object, 0);
+				if (read_only)
+					object.type &= ~MEM_RDONLY;
 				checked = &object;
 			}
-			/* A read-only declaration restricts the callee. Keep the
-			 * existing trusted pointer requirements at the call site.
-			 */
 			err = check_reg_type_with_state(env, checked, regno,
 							arg->arg_type & ~MEM_RDONLY,
 							&arg->btf_id, &meta, true, arg->btf);
