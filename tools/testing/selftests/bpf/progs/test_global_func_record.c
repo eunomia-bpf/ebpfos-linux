@@ -2,6 +2,7 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 
+#define READ_ONLY __attribute__((btf_decl_tag("arg:readonly")))
 #define NATIVE __attribute__((btf_decl_tag("bpf:stack-args:0:0:0:16")))
 
 struct __percpu_layout___local {
@@ -37,9 +38,13 @@ __noinline NATIVE int read_queue(struct cfs_rq *q __arg_nonnull)
 }
 
 __noinline NATIVE int counted_hook(int (*hook)(void), unsigned int count,
-				   struct task_struct *p __arg_trusted
-				   __attribute__((btf_decl_tag("arg:readonly"))))
+				   struct task_struct *p __arg_trusted READ_ONLY,
+				   u64 *field __arg_nonnull READ_ONLY)
 {
+	if (update)
+		*field = p->se.deadline;
+	if (observe)
+		return *field;
 	if (account)
 		p->se.vprot = p->se.deadline;
 	return count && hook;
@@ -52,7 +57,7 @@ NATIVE int set_next_task_fair(struct rq *rq __arg_trusted __arg_nullable,
 	struct __percpu_layout___local *area;
 
 	if (queue)
-		return rq->cpu + counted_hook(partial ? (void *)p : NULL, 0, p);
+		return rq->cpu + counted_hook(partial ? (void *)p : NULL, 0, p, &p->se.vprot);
 	if (partial) {
 		struct list_head *node = &p->se.group_node;
 

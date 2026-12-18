@@ -15806,25 +15806,27 @@ static int set_callee_state(struct bpf_verifier_env *env,
 	    !bpf_subprog_is_global(env, callee->subprogno))
 		return 0;
 
-	/* Caller-context verification copies the actual pointer. Restrict
-	 * only the callee's copy, using its physical argument register.
+	/* A byte parameter can receive a field of a typed object. Keep
+	 * the actual pointer class and restrict only the callee's copy.
 	 */
 	for (i = 0; i < sub->arg_cnt; i++) {
 		enum bpf_arg_type type = sub->args[i].arg_type;
 		struct bpf_reg_state *reg;
 		int slot = i;
 
-		if (base_type(type) != ARG_PTR_TO_BTF_ID || !(type & MEM_RDONLY))
+		if (!(type & MEM_RDONLY) ||
+		    (base_type(type) != ARG_PTR_TO_BTF_ID && base_type(type) != ARG_PTR_TO_MEM))
 			continue;
 		if (sub->native_frame)
 			slot = sub->native_abi.args[i + sub->native_abi.result_buffer].reg;
 		if (slot < 0)
 			continue;
 		reg = &callee->regs[bpf_arg_regno(slot)];
-		if (base_type(reg->type) == PTR_TO_BTF_ID)
-			reg->type |= MEM_RDONLY;
-		else if (!bpf_register_is_null(reg))
+		if (base_type(type) == ARG_PTR_TO_BTF_ID &&
+		    base_type(reg->type) != PTR_TO_BTF_ID && !bpf_register_is_null(reg))
 			return -EACCES;
+		if (base_type(reg->type) == PTR_TO_BTF_ID || base_type(reg->type) == PTR_TO_MEM)
+			reg->type |= MEM_RDONLY;
 	}
 	if (sub->result_argument)
 		return prepare_stack_result(env, caller, callee);
