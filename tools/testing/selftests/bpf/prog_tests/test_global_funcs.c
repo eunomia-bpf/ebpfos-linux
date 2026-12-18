@@ -143,6 +143,7 @@ enum record_case {
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_WIDE_BOOL, RECORD_PARTIAL_INT,
 	RECORD_CHAR, RECORD_CHAR_EXCESS, RECORD_POINTER_WORD,
+	RECORD_SIGNED_ENUM, RECORD_UNSIGNED_ENUM, RECORD_POINTER_ENUM,
 	RECORD_NARROW_RESULT, RECORD_RESIDENT_BOOL,
 	RECORD_RESIDENT_NULL, RECORD_RESIDENT_ADDRESS, RECORD_LOCAL_SLOT,
 	RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
@@ -412,10 +413,26 @@ static void subtest_selected_record(enum record_case which)
 	if (which == RECORD_RESIDENT_NULL || which == RECORD_RESIDENT_ADDRESS) {
 		skel->rodata->pointer_result = which == RECORD_RESIDENT_ADDRESS;
 		prog = skel->progs.bpf_fexit_test_ret_ppfile;
-	} else if (which >= RECORD_CHAR && which <= RECORD_POINTER_WORD) {
-		target = which == RECORD_POINTER_WORD ? "bpf_fentry_test7" : "bpf_fentry_test3";
+	} else if (which >= RECORD_CHAR && which <= RECORD_POINTER_ENUM) {
+		bool pointer = which == RECORD_POINTER_WORD || which == RECORD_POINTER_ENUM;
+
+		target = pointer ? "bpf_fentry_test7" : "bpf_fentry_test3";
 		skel->rodata->wide = which == RECORD_CHAR_EXCESS ? 256 : 127;
 		prog = skel->progs.promoted_char;
+		if (which >= RECORD_SIGNED_ENUM) {
+			const struct btf_type *proto;
+			int fn, id;
+
+			btf = bpf_object__btf(skel->obj);
+			fn = btf__find_by_name_kind(btf, bpf_program__name(prog), BTF_KIND_FUNC);
+			id = btf__add_enum64(btf, "native_enum", pointer ? 8 : 1,
+					     which == RECORD_SIGNED_ENUM);
+			if (!ASSERT_GT(fn, 0, "entry") || !ASSERT_GT(id, 0, "enum type") ||
+			    !ASSERT_OK(btf__add_enum64_value(btf, "ZERO", 0), "enum value"))
+				goto out;
+			proto = btf__type_by_id(btf, btf__type_by_id(btf, fn)->type);
+			btf_params(proto)[0].type = id;
+		}
 	} else if (which == RECORD_FIXED_CPU) {
 		prog = skel->progs.update_rq_clock;
 	} else if (target) {
@@ -485,13 +502,14 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_RESIDENT_ADDRESS) {
 		ASSERT_EQ(err, -EACCES, "resident integer");
 		ASSERT_HAS_SUBSTR(log, "unproven resident pointer result", "resident address");
-	} else if (which == RECORD_CHAR) {
+	} else if (which == RECORD_CHAR || which == RECORD_UNSIGNED_ENUM) {
 		ASSERT_OK(err, "promoted character");
 	} else if (which == RECORD_CHAR_EXCESS) {
 		ASSERT_EQ(err, -EACCES, "wide character");
 		ASSERT_HAS_SUBSTR(log, "arg#1 outside native scalar range", "resident character range");
-	} else if (which == RECORD_POINTER_WORD) {
-		ASSERT_EQ(err, -EACCES, "pointer as integer");
+	} else if (which == RECORD_POINTER_WORD || which == RECORD_POINTER_ENUM ||
+		   which == RECORD_SIGNED_ENUM) {
+		ASSERT_EQ(err, -EACCES, "resident scalar mismatch");
 		ASSERT_HAS_SUBSTR(log, "arg#0 does not match resident scalar range",
 				  "scalar input");
 	} else if (which == RECORD_NARROW_RESULT) {
@@ -679,6 +697,12 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_CHAR_EXCESS);
 	if (test__start_subtest("pointer_as_integer"))
 		subtest_selected_record(RECORD_POINTER_WORD);
+	if (test__start_subtest("signed_enum_input"))
+		subtest_selected_record(RECORD_SIGNED_ENUM);
+	if (test__start_subtest("unsigned_enum_input"))
+		subtest_selected_record(RECORD_UNSIGNED_ENUM);
+	if (test__start_subtest("pointer_as_enum"))
+		subtest_selected_record(RECORD_POINTER_ENUM);
 	if (test__start_subtest("narrow_entry_result"))
 		subtest_selected_record(RECORD_NARROW_RESULT);
 	if (test__start_subtest("resident_boolean_result"))
