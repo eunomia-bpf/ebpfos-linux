@@ -14419,6 +14419,22 @@ static void native_value_scope(struct bpf_verifier_env *env,
  env->native_arg_temps |= BIT(regno);
 }
 
+/* A call needs the complete stack area even when individual scalar
+ * arguments carry no pointer or range contract.
+ */
+static int check_native_call_stack(struct bpf_verifier_env *env, u32 required)
+{
+	const struct bpf_subprog_info *caller = &env->subprog_info[cur_func(env)->subprogno];
+
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    required > caller->native_arg_out) {
+		verbose(env, "safe policy: native call needs %u stack bytes, caller reserves %u\n",
+			required, caller->native_arg_out);
+		return -EACCES;
+	}
+	return 0;
+}
+
 static int native_stack_arg_at(struct bpf_verifier_env *env,
 				   const struct bpf_native_arg *arg,
 				   struct native_arg_scope *scope, u32 regno, u32 input_bytes)
@@ -15442,8 +15458,12 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	struct bpf_subprog_info *sub = &env->subprog_info[subprog];
 	struct bpf_reg_state result_buffer = {};
 
-	if (sub->native_frame && sub->native_abi.result_buffer) {
-		result_buffer = caller->regs[BPF_REG_1];
+	if (sub->native_frame) {
+		err = check_native_call_stack(env, sub->native_abi.stack_size);
+		if (err)
+			return err;
+		if (sub->native_abi.result_buffer)
+			result_buffer = caller->regs[BPF_REG_1];
 	}
 	env->insn_aux_data[*insn_idx].returns_two_regs = bpf_subprog_returns_two_regs(env, subprog);
 	env->insn_aux_data[*insn_idx].rcu_call_seen = true;
@@ -19457,7 +19477,10 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 		return -EACCES;
 	if (native) {
 		ret = native_call_abi(env, meta, &abi);
-		if (ret) return ret;
+		if (!ret)
+			ret = check_native_call_stack(env, abi.stack_size);
+		if (ret)
+			return ret;
 		if (abi.result_buffer) {
 			struct bpf_reg_state *buffer = &cur_regs(env)[BPF_REG_1];
 
