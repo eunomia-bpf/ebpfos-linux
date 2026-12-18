@@ -9418,30 +9418,47 @@ static const struct btf_type *resident_field_step(const struct btf_type *t, u64 
 	return NULL;
 }
 
+/* A typedef can provide the only name for an embedded record. */
+static const struct btf_type *resident_guard_record(const struct btf_type *t)
+{
+	if (btf_type_is_typedef(t)) {
+		t = btf_type_by_id(btf_vmlinux, t->type);
+		if (!t || t->name_off)
+			return NULL;
+	}
+	return __btf_type_is_struct(t) ? t : NULL;
+}
+
 /* A guard must stay immutable through every enclosing record. Derive
  * each spelling from the same resident offset, including embedded roots.
  */
 static const struct btf_type *resident_guard_leaf(u32 id, u32 offset, u32 size)
 {
 	const struct btf_type *t = btf_type_by_id(btf_vmlinux, id);
+	const struct btf_type *record;
 	u64 off = offset;
 
 	if (!t || !__btf_type_is_struct(t) || off + size > t->size)
 		return NULL;
-	while (__btf_type_is_struct(t)) {
+	while ((record = resident_guard_record(t))) {
 		char *path __free(kfree) = NULL;
 		const struct btf_type *leaf;
 		u64 pos;
 
 		if (!t->name_off)
 			return NULL;
-		t = resident_field_step(t, &off, size, &path);
+		if (record != t) {
+			path = kstrdup(btf_name_by_offset(btf_vmlinux, t->name_off), GFP_KERNEL);
+			if (!path)
+				return NULL;
+		}
+		t = resident_field_step(record, &off, size, &path);
 		if (!t)
 			return NULL;
 		pos = off;
 		leaf = t;
-		while (__btf_type_is_struct(leaf)) {
-			leaf = resident_field_step(leaf, &pos, size, &path);
+		while ((record = resident_guard_record(leaf))) {
+			leaf = resident_field_step(record, &pos, size, &path);
 			if (!leaf)
 				return NULL;
 		}
@@ -9469,8 +9486,8 @@ static bool resident_guard_slot(u32 id, u32 offset, u32 target)
 	return slot && btf_type_is_ptr(slot) && slot->type == target;
 }
 
-/* The callback pins the allocation, not a replacement pointer. */
-static bool resident_percpu_slot(u32 id, u32 offset, u32 target)
+/* Preserve the registered pointer and its address space at each callback hop. */
+static bool resident_callback_slot(u32 id, u32 offset, u32 target, enum bpf_type_flag expected)
 {
 	const struct btf_type *slot = resident_guard_leaf(id, offset, sizeof(void *));
 	enum bpf_type_flag flags = 0;
@@ -9479,7 +9496,7 @@ static bool resident_percpu_slot(u32 id, u32 offset, u32 target)
 	if (!slot || !btf_type_is_ptr(slot) || !target)
 		return false;
 	btf_pointer_flags(btf_vmlinux, slot->type, &flags, NULL);
-	return flags == MEM_PERCPU &&
+	return flags == expected &&
 	       btf_type_skip_modifiers(btf_vmlinux, slot->type, &pointee) && pointee == target;
 }
 
@@ -10454,6 +10471,8 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	} else if (kind != PTR_TO_BTF_ID || id != *rule->target_id) {
 		return false;
 	}
+	if (rule->callback && !resident_callback_slot(src->btf_id, off, id, flags))
+		return false;
 	if (rule->array) {
 		const struct ebpfos_counted_array *a = rule->array;
 
@@ -10909,7 +10928,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			const struct ebpfos_borrow *rule = resident_rule(env, &source, off);
 
 			if (rule && rule->percpu && rule->target_id && btf_id == *rule->target_id &&
-			    resident_percpu_slot(source.btf_id, off, btf_id))
+			    resident_callback_slot(source.btf_id, off, btf_id, MEM_PERCPU))
 				regs[value_regno].resident_path = RESIDENT_PERCPU;
 		}
 		if (regs[value_regno].type == SCALAR_VALUE) {
