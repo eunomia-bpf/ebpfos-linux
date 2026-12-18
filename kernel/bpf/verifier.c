@@ -9538,6 +9538,25 @@ static bool resident_owner_clear(struct bpf_verifier_env *env, const struct bpf_
 static bool resident_record_write(struct bpf_verifier_env *env,
 				  const struct bpf_reg_state *reg, int off, int size);
 
+/* A field grant authorizes the destination. The stored byte must
+ * independently satisfy the resident boolean representation.
+ */
+static bool valid_bool_store(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_reg_state *src;
+
+	if (insn->code == (BPF_ST | BPF_MEM | BPF_B))
+		return (u8)insn->imm <= 1;
+	if (insn->code != (BPF_STX | BPF_MEM | BPF_B) &&
+	    !(insn->code == (BPF_STX | BPF_ATOMIC | BPF_B) && insn->imm == BPF_STORE_REL))
+		return false;
+
+	src = &cur_regs(env)[insn->src_reg];
+	return src->type == SCALAR_VALUE &&
+	       tnum_in(tnum_range(0, 1), tnum_cast(src->var_off, 1)) &&
+	       !mark_chain_precision(env, insn->src_reg);
+}
+
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				       const struct bpf_reg_state *reg,
 				       int off, int size)
@@ -9622,6 +9641,10 @@ static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				  btf_name_by_offset(btf_vmlinux, member->name_off));
 		if (!field || !parse_option_str(ebpfos_safe_writes, field))
 			return false;
+		if ((btf_int_encoding(leaf) & BTF_INT_BOOL) && !valid_bool_store(env, insn)) {
+			verbose(env, "safe policy: invalid boolean store to %s\n", field);
+			return false;
+		}
 		if (!ebpfos_counter_access(reg->btf, reg->btf_id, off, field, count))
 			return false;
 		return !count || check_native_preempt_pair(env);
