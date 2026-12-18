@@ -10911,21 +10911,30 @@ static int check_stack_access_within_bounds(
 		max_off = reg->smax_value + off + access_size;
 	}
 
-	if (env->subprog_info[state->subprogno].native_frame) {
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    env->subprog_info[state->subprogno].native_frame) {
 		const struct bpf_subprog_info *sub = &env->subprog_info[state->subprogno];
 		s64 low = -sub->native_local_stack, high = 0;
 
+		/* Adjacent verifier slots can have different physical bases.
+		 * Rounding reserves slots, it does not grant access to padding.
+		 */
 		if (reg->native_stack_region) {
-			high = low;
 			low -= round_up(sub->native_arg_out, 8);
+			high = low + sub->native_arg_out;
 			if (reg->native_stack_region >= 2) {
-				high = low;
 				low -= round_up(sub->native_arg_in, 8);
+				high = low + sub->native_arg_in;
 				if (reg->native_stack_region == 3) {
-					high = low;
 					low -= round_up(sub->native_abi.args[0].size, 8);
+					high = low + sub->native_abi.args[0].size;
 				}
 			}
+		}
+		if (min_off < low || max_off > high) {
+			verbose(env, "safe policy: R%d access outside native stack region %u\n",
+				regno, reg->native_stack_region);
+			return -EACCES;
 		}
 	}
 	err = check_stack_slot_within_bounds(env, min_off, state, type);
@@ -27379,6 +27388,16 @@ static int check_native_frames(struct bpf_verifier_env *env)
 			    incoming != sub->native_abi.stack_size) {
 				verbose(env, "safe policy: native input size differs from ABI for func#%u\n", i);
 				return -EINVAL;
+			}
+			if (aux->safety_policy == BPF_POLICY_SAFE) {
+				u64 tracked = local + round_up(outgoing, 8) + round_up(incoming, 8);
+
+				if (sub->native_abi.result_buffer)
+					tracked += round_up((u64)sub->native_abi.args[0].size, 8);
+				if (tracked > BPF_TRACKED_STACK) {
+					verbose(env, "safe policy: native frame exceeds tracked stack for func#%u\n", i);
+					return -E2BIG;
+				}
 			}
 			sub->native_frame = true;
 			sub->native_arg_in = incoming;
