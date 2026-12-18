@@ -10911,23 +10911,6 @@ static int check_stack_access_within_bounds(
 		max_off = reg->smax_value + off + access_size;
 	}
 
-	if (env->subprog_info[state->subprogno].native_frame) {
-		const struct bpf_subprog_info *sub = &env->subprog_info[state->subprogno];
-		s64 low = -sub->native_local_stack, high = 0;
-
-		if (reg->native_stack_region) {
-			high = low;
-			low -= round_up(sub->native_arg_out, 8);
-			if (reg->native_stack_region >= 2) {
-				high = low;
-				low -= round_up(sub->native_arg_in, 8);
-				if (reg->native_stack_region == 3) {
-					high = low;
-					low -= round_up(sub->native_abi.args[0].size, 8);
-				}
-			}
-		}
-	}
 	err = check_stack_slot_within_bounds(env, min_off, state, type);
 	if (!err && max_off > 0)
 		err = -EINVAL; /* out of stack access into non-negative offsets */
@@ -10949,6 +10932,33 @@ static int check_stack_access_within_bounds(
 				err_extra, regno, tn_buf, off, access_size);
 		}
 		return err;
+	}
+
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    env->subprog_info[state->subprogno].native_frame) {
+		const struct bpf_subprog_info *sub = &env->subprog_info[state->subprogno];
+		s64 low = -sub->native_local_stack, high = 0;
+
+		/* Adjacent verifier slots can have different physical bases.
+		 * Rounding reserves slots without granting access to padding.
+		 */
+		if (reg->native_stack_region) {
+			low -= round_up(sub->native_arg_out, 8);
+			high = low + sub->native_arg_out;
+			if (reg->native_stack_region >= 2) {
+				low -= round_up(sub->native_arg_in, 8);
+				high = low + sub->native_arg_in;
+				if (reg->native_stack_region == 3) {
+					low -= round_up(sub->native_abi.args[0].size, 8);
+					high = low + sub->native_abi.args[0].size;
+				}
+			}
+		}
+		if (min_off < low || max_off > high) {
+			verbose(env, "safe policy: R%d access outside native stack region %u\n",
+				regno, reg->native_stack_region);
+			return -EACCES;
+		}
 	}
 
 	/* Note that there is no stack access with offset zero, so the needed stack
@@ -14409,6 +14419,22 @@ static void native_value_scope(struct bpf_verifier_env *env,
  env->native_arg_temps |= BIT(regno);
 }
 
+/* A call needs the complete stack area even when individual scalar
+ * arguments carry no pointer or range contract.
+ */
+static int check_native_call_stack(struct bpf_verifier_env *env, u32 required)
+{
+	const struct bpf_subprog_info *caller = &env->subprog_info[cur_func(env)->subprogno];
+
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    required > caller->native_arg_out) {
+		verbose(env, "safe policy: native call needs %u stack bytes, caller reserves %u\n",
+			required, caller->native_arg_out);
+		return -EACCES;
+	}
+	return 0;
+}
+
 static int native_stack_arg_at(struct bpf_verifier_env *env,
 				   const struct bpf_native_arg *arg,
 				   struct native_arg_scope *scope, u32 regno, u32 input_bytes)
@@ -14441,6 +14467,8 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	off = (s64)sp->var_off.value + arg->stack_offset;
 	/* A slot the frame never grew to has no recorded value. */
 	if (off >= 0 || -off > frame->allocated_stack) {
+		if (safe)
+			return -EACCES;
 		native_value_scope(env, scope, regno);
 		__mark_reg_unknown(env, scope->reg);
 		env->native_arg_temps |= BIT(regno);
@@ -14450,8 +14478,15 @@ static int native_stack_arg_at(struct bpf_verifier_env *env,
 	for (u32 byte = 0; byte < input_bytes; byte++) {
 		u8 type = slot->slot_type[7 - byte];
 
-		if (safe && bpf_is_spilled_reg(slot) && type != STACK_SPILL)
+		/* A reservation proves capacity, not that the caller supplied
+		 * the argument. Check its input width, excluding ABI padding.
+		 */
+		if (safe && (bpf_is_spilled_reg(slot) ? type != STACK_SPILL :
+			     type != STACK_ZERO && type != STACK_MISC)) {
+			verbose(env, "safe policy: missing native argument byte at stack offset %u\n",
+				arg->stack_offset + byte);
 			return -EACCES;
+		}
 		if (type != STACK_ZERO) zero = false;
 	}
 	native_value_scope(env, scope, regno);
@@ -14590,6 +14625,9 @@ static int check_native_scalar_tail(struct bpf_verifier_env *env,
    err = native_stack_arg_at(env, &arg, &temporary, 13, arg.size);regno = 13;
   }
   if (err) return err;
+  if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+      cur_regs(env)[regno].type != SCALAR_VALUE)
+   return -EACCES;
  }
  return 0;
 }
@@ -14996,8 +15034,7 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 			}
 			if (location->reg < 0) {
 				if (arg->arg_type == ARG_ANYTHING) {
-					if (env->prog->aux->safety_policy != BPF_POLICY_SAFE ||
-					    (!arg->has_scalar_max && !bits))
+					if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
 						continue;
 					if ((u64)location->stack_offset + bytes > sub->native_arg_in)
 						return -EACCES;
@@ -15005,6 +15042,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				ret = native_stack_arg_at(env, location, &temporary, 13, bytes);
 				if (ret)
 					return ret;
+				if (arg->arg_type == ARG_ANYTHING && temporary.reg->type != SCALAR_VALUE)
+					return -EACCES;
 				regno = 13;
 				goto native_argument;
 			}
@@ -15432,8 +15471,12 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	struct bpf_subprog_info *sub = &env->subprog_info[subprog];
 	struct bpf_reg_state result_buffer = {};
 
-	if (sub->native_frame && sub->native_abi.result_buffer) {
-		result_buffer = caller->regs[BPF_REG_1];
+	if (sub->native_frame) {
+		err = check_native_call_stack(env, sub->native_abi.stack_size);
+		if (err)
+			return err;
+		if (sub->native_abi.result_buffer)
+			result_buffer = caller->regs[BPF_REG_1];
 	}
 	env->insn_aux_data[*insn_idx].returns_two_regs = bpf_subprog_returns_two_regs(env, subprog);
 	env->insn_aux_data[*insn_idx].rcu_call_seen = true;
@@ -19447,7 +19490,10 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 		return -EACCES;
 	if (native) {
 		ret = native_call_abi(env, meta, &abi);
-		if (ret) return ret;
+		if (!ret)
+			ret = check_native_call_stack(env, abi.stack_size);
+		if (ret)
+			return ret;
 		if (abi.result_buffer) {
 			struct bpf_reg_state *buffer = &cur_regs(env)[BPF_REG_1];
 
@@ -19531,6 +19577,8 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 		if (btf_type_is_scalar(t)) {
 			ret = __check_reg_arg(env, regs, regno, SRC_OP,
 				native ? native_named_input_bytes(btf, &abi.args[i + abi.result_buffer]) : 8);
+			if (ret && native && env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+				return ret;
 			if (reg->type != SCALAR_VALUE) {
 				verbose(env, "R%d is not a scalar\n", regno);
 				return -EINVAL;
@@ -27366,10 +27414,12 @@ static int check_native_frames(struct bpf_verifier_env *env)
 			}
 			proto = btf_type_by_id(btf, fn->type);
 			err = bpf_native_abi_plan(btf, proto, &sub->native_abi, aux->trusted_kernel);
-			if (err)
+			if (!err)
+				err = bpf_native_abi_tail(btf, fn, &sub->native_abi);
+			if (err) {
+				verbose(env, "invalid native ABI layout for func#%u\n", i);
 				return err;
-			err = bpf_native_abi_tail(btf, fn, &sub->native_abi);
-			if (err) return err;
+			}
 			/* Include the typed variadic tail in the incoming extent.
 			 * A trusted physical frame may differ from the source ABI.
 			 */
@@ -27377,6 +27427,16 @@ static int check_native_frames(struct bpf_verifier_env *env)
 			    incoming != sub->native_abi.stack_size) {
 				verbose(env, "safe policy: native input size differs from ABI for func#%u\n", i);
 				return -EINVAL;
+			}
+			if (aux->safety_policy == BPF_POLICY_SAFE) {
+				u64 tracked = local + round_up(outgoing, 8) + round_up(incoming, 8);
+
+				if (sub->native_abi.result_buffer)
+					tracked += round_up((u64)sub->native_abi.args[0].size, 8);
+				if (tracked > BPF_TRACKED_STACK) {
+					verbose(env, "safe policy: native frame exceeds tracked stack for func#%u\n", i);
+					return -E2BIG;
+				}
 			}
 			sub->native_frame = true;
 			sub->native_arg_in = incoming;
