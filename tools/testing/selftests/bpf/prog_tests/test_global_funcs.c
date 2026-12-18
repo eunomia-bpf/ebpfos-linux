@@ -142,7 +142,8 @@ enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_LOCAL_SLOT, RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
-	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS, RECORD_BOOL_RESULT,
+	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS,
+	RECORD_BOOL_RESULT, RECORD_WIDE_RESULT, RECORD_POINTER_RESULT,
 	RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
 	RECORD_READONLY_TASK, RECORD_READONLY_STORE,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
@@ -237,19 +238,21 @@ static void subtest_selected_record(enum record_case which)
 			btf_params(proto)[0].type = type;
 	}
 	skel->rodata->wide = which == RECORD_WIDE ? 1 : which == RECORD_WIDE_EXCESS ? 2 : 0;
-	if (which == RECORD_BOOL_RESULT) {
+	if (which >= RECORD_BOOL_RESULT && which <= RECORD_POINTER_RESULT) {
 		const struct btf_type *proto;
 		int id;
 
-		/* The argument is in range, but its sum need not be a boolean. */
+		/* Keep the input in range and vary only the return contract and R3. */
+		skel->rodata->pointer_result = which == RECORD_POINTER_RESULT;
 		skel->rodata->wide = 1;
 		btf = bpf_object__btf(skel->obj);
 		id = btf__find_by_name_kind(btf, "bounded_wide", BTF_KIND_FUNC);
 		if (!ASSERT_GT(id, 0, "wide function"))
 			goto out;
 		proto = btf__type_by_id(btf, btf__type_by_id(btf, id)->type);
-		id = btf__find_by_name_kind(btf, "_Bool", BTF_KIND_INT);
-		if (!ASSERT_GT(id, 0, "boolean type"))
+		id = which == RECORD_BOOL_RESULT ?
+		     btf__find_by_name_kind(btf, "_Bool", BTF_KIND_INT) : btf_params(proto)[0].type;
+		if (!ASSERT_GT(id, 0, "result type"))
 			goto out;
 		((struct btf_type *)proto)->type = id;
 	}
@@ -424,6 +427,11 @@ static void subtest_selected_record(enum record_case which)
 	} else if (which == RECORD_BOOL_RESULT) {
 		ASSERT_EQ(err, -EACCES, "boolean result");
 		ASSERT_HAS_SUBSTR(log, "invalid native boolean result", "boolean range");
+	} else if (which == RECORD_WIDE_RESULT) {
+		ASSERT_OK(err, "scalar high result");
+	} else if (which == RECORD_POINTER_RESULT) {
+		ASSERT_EQ(err, -EACCES, "pointer high result");
+		ASSERT_HAS_SUBSTR(log, "non-scalar result in R3", "high result type");
 	} else if (which == RECORD_LOCAL_SLOT) {
 		ASSERT_EQ(err, -EACCES, "undeclared local");
 		ASSERT_HAS_SUBSTR(log, "outside native stack region 0", "local bounds");
@@ -603,6 +611,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_WIDE_EXCESS);
 	if (test__start_subtest("native_boolean_result"))
 		subtest_selected_record(RECORD_BOOL_RESULT);
+	if (test__start_subtest("wide_scalar_result"))
+		subtest_selected_record(RECORD_WIDE_RESULT);
+	if (test__start_subtest("wide_pointer_result"))
+		subtest_selected_record(RECORD_POINTER_RESULT);
 	if (test__start_subtest("native_stack_value"))
 		subtest_selected_record(RECORD_STACK_VALUE);
 	if (test__start_subtest("conflicting_stack_alignment"))

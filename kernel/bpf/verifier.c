@@ -25691,6 +25691,27 @@ static int check_nullable_result(struct bpf_verifier_env *env,
 	return -EACCES;
 }
 
+static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux);
+
+/* A native entry can carry an address in an integer return slot. Only
+ * the resident prototype can identify a pointer to a const scalar.
+ */
+static u32 resident_const_result_size(const struct bpf_prog_aux *aux)
+{
+	const struct btf_type *t = ebpfos_entry_proto(aux);
+
+	if (!t)
+		return 0;
+	t = btf_type_skip_modifiers(aux->attach_btf, t->type, NULL);
+	if (!t || !btf_type_is_ptr(t))
+		return 0;
+	t = btf_type_by_id(aux->attach_btf, t->type);
+	if (!t || BTF_INFO_KIND(t->info) != BTF_KIND_CONST)
+		return 0;
+	t = btf_type_by_id(aux->attach_btf, t->type);
+	return t && btf_type_is_scalar(t) ? t->size : 0;
+}
+
 static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 {
 	struct bpf_func_state *frame = cur_func(env);
@@ -25730,17 +25751,6 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		err = __check_reg_arg(env, frame->regs, regno, SRC_OP, bytes);
 		if (err)
 			return err;
-		/* Callers narrow a native boolean to 0..1. Prove the returned
-		 * byte at every exit without constraining the upper bytes.
-		 */
-		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && native_bool_result(result)) {
-			if (reg->type != SCALAR_VALUE ||
-			    !tnum_in(tnum_range(0, 1), tnum_cast(reg->var_off, 1))) {
-				verbose(env, "safe policy: invalid native boolean result\n");
-				return -EACCES;
-			}
-			return mark_chain_precision(env, regno);
-		}
 		if (sub->readonly_record_result_size[i]) {
 			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
 				err = check_readonly_byte_result(env, regno,
@@ -25760,6 +25770,34 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 					reg_type_str(env, reg->type));
 				return -EINVAL;
 			}
+			continue;
+		}
+		if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+			continue;
+		if (!frame->subprogno && count == 1 && result && btf_type_is_int(result) &&
+		    result->size == BPF_REG_SIZE) {
+			u32 size = resident_const_result_size(env->prog->aux);
+
+			if (size) {
+				if (bpf_register_is_null(reg))
+					return mark_chain_precision(env, regno);
+				return check_readonly_byte_result(env, regno, size, false);
+			}
+		}
+		/* Callers receive an unknown scalar for each remaining word. */
+		if (reg->type != SCALAR_VALUE) {
+			verbose(env, "safe policy: non-scalar result in R%u\n", regno);
+			return -EACCES;
+		}
+		/* Callers narrow a native boolean to 0..1. Prove the returned
+		 * byte at every exit without constraining the upper bytes.
+		 */
+		if (native_bool_result(result)) {
+			if (!tnum_in(tnum_range(0, 1), tnum_cast(reg->var_off, 1))) {
+				verbose(env, "safe policy: invalid native boolean result\n");
+				return -EACCES;
+			}
+			return mark_chain_precision(env, regno);
 		}
 	}
 	return 0;
