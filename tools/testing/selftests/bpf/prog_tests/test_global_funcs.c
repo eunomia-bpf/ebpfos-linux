@@ -142,7 +142,7 @@ enum record_case {
 	RECORD_BAD_OWNER, RECORD_BAD_TYPE, RECORD_BAD_SPAN, RECORD_BAD_WIDTH, RECORD_SPLIT_PTR,
 	RECORD_BITFIELD, RECORD_CALLBACK, RECORD_CONST_SLOT,
 	RECORD_BASE, RECORD_LOCAL_SLOT, RECORD_STACK_VALUE, RECORD_STACK_CONFLICT,
-	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT,
+	RECORD_STACK_OVERFLOW, RECORD_STACK_RESULT, RECORD_WIDE, RECORD_WIDE_EXCESS,
 	RECORD_EXTRA_FRAME, RECORD_MIXED_TRUST, RECORD_ADDRESS, RECORD_POINTER_MAX,
 	RECORD_READONLY_TASK, RECORD_READONLY_STORE,
 	RECORD_RESULT_INDEX, RECORD_RESULT_OFFSET, RECORD_RESULT_SUFFIX,
@@ -236,6 +236,7 @@ static void subtest_selected_record(enum record_case which)
 		if (type)
 			btf_params(proto)[0].type = type;
 	}
+	skel->rodata->wide = which == RECORD_WIDE ? 1 : which == RECORD_WIDE_EXCESS ? 2 : 0;
 	skel->rodata->local_slot = which == RECORD_LOCAL_SLOT;
 	skel->rodata->shifted = which == RECORD_SHIFTED;
 	skel->rodata->update = which == RECORD_UPDATE || which == RECORD_FIELD_STORE;
@@ -399,6 +400,11 @@ static void subtest_selected_record(enum record_case which)
 	if (bad_request) {
 		ASSERT_EQ(err, -EINVAL, "malformed request");
 		ASSERT_HAS_SUBSTR(log, "invalid field request #1", "second request");
+	} else if (which == RECORD_WIDE) {
+		ASSERT_OK(err, "bounded wide argument");
+	} else if (which == RECORD_WIDE_EXCESS) {
+		ASSERT_EQ(err, -EACCES, "wide high word");
+		ASSERT_HAS_SUBSTR(log, "native argument exceeds maximum at byte 8", "high word bound");
 	} else if (which == RECORD_LOCAL_SLOT) {
 		ASSERT_EQ(err, -EACCES, "undeclared local");
 		ASSERT_HAS_SUBSTR(log, "outside native stack region 0", "local bounds");
@@ -572,6 +578,10 @@ void test_test_global_funcs(void)
 		subtest_selected_record(RECORD_LOCAL_SLOT);
 	if (test__start_subtest("native_result_extent"))
 		subtest_selected_record(RECORD_STACK_RESULT);
+	if (test__start_subtest("bounded_wide_argument"))
+		subtest_selected_record(RECORD_WIDE);
+	if (test__start_subtest("excess_wide_argument"))
+		subtest_selected_record(RECORD_WIDE_EXCESS);
 	if (test__start_subtest("native_stack_value"))
 		subtest_selected_record(RECORD_STACK_VALUE);
 	if (test__start_subtest("conflicting_stack_alignment"))
