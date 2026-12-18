@@ -14898,17 +14898,24 @@ static int check_safe_global_arg(struct bpf_verifier_env *env, struct bpf_subpro
 	    !bpf_register_is_null(reg) &&
 	    ((arg->arg_type ^ reg->type) & (MEM_USER | MEM_PERCPU)))
 		return -EACCES;
-	/* The type check below compares enclosing objects at offset zero.
-	 * Prove the original displacement before normalizing the copy.
+	/* An independent entry receives PTR_TRUSTED without the caller's
+	 * reference identity or RCU scope. Prove that trust at the call.
+	 * Callback targets are checked in the caller's context above.
 	 */
-	if (arg->has_btf_offset && base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
-	    (arg->arg_type & PTR_TRUSTED)) {
+	if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID &&
+	    (arg->arg_type & PTR_TRUSTED) && !native_callback_arg(arg)) {
 		u32 offset = arg->btf_offset;
 
-		if (type_may_be_null(arg->arg_type) && bpf_register_is_null(reg))
+		if (bpf_register_is_null(reg))
+			return mark_chain_precision(env, regno);
+		if (!(reg->type & PTR_TRUSTED) || reg->ref_obj_id ||
+		    (reg->type & (MEM_RCU | NON_OWN_REF)))
+			return -EACCES;
+		if (!arg->has_btf_offset)
 			return 0;
+		/* Prove the displacement before normalizing the copy. */
 		if ((reg->type & ~PTR_MAYBE_NULL) != (PTR_TO_BTF_ID | PTR_TRUSTED) ||
-		    reg->ref_obj_id || reg->btf != arg->btf || reg->btf_id != arg->btf_id ||
+		    reg->btf != arg->btf || reg->btf_id != arg->btf_id ||
 		    !tnum_is_const(reg->var_off) || reg->var_off.value != offset ||
 		    offset >= btf_type_by_id(reg->btf, reg->btf_id)->size)
 			return -EACCES;
@@ -15115,18 +15122,6 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 		if (location && location->words == 2) {
 			ret = __check_reg_arg(env, regs, bpf_arg_regno(location->reg + 1), SRC_OP, 8);
 		}
-
-
-		/* Independent globals cannot inherit the caller's reference identity
-		 * or RCU scope. An ordinary writable contract would turn a scoped or
-		 * owned value into a freely publishable trusted pointer. Read-only
-		 * untrusted contracts grant no such store capability.
-		 */
-
-		/* BTF qualifiers restrict every ordinary pointer contract, including
-		 * trusted and bounded memory arguments. NULL has no address space;
-		 * its admissibility is still governed by the argument's nullability.
-		 */
 
 		if (arg->user_address) {
 			/* Address bits are never a dereferenceable global input. */
