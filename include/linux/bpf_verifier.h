@@ -390,6 +390,7 @@ struct bpf_reference_state {
 	int insn_idx;
 	/* The verifier frame that acquired this lock under safe admission. */
 	u32 lock_frameno;
+	u32 lock_off; /* exact native lock offset within the tracked object */
 	/* Use to keep track of the source object of a lock, to ensure
 	 * it matches on unlock.
 	 */

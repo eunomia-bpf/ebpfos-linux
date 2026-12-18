@@ -1469,7 +1469,7 @@ static int acquire_reference(struct bpf_verifier_env *env, int insn_idx)
 }
 
 static int acquire_lock_state(struct bpf_verifier_env *env, int insn_idx, enum ref_state_type type,
-			      int id, void *ptr)
+			      int id, void *ptr, u32 off)
 {
 	struct bpf_verifier_state *state = env->cur_state;
 	struct bpf_reference_state *s;
@@ -1480,6 +1480,7 @@ static int acquire_lock_state(struct bpf_verifier_env *env, int insn_idx, enum r
 	s->type = type;
 	s->id = id;
 	s->ptr = ptr;
+	s->lock_off = off;
 	s->lock_frameno = env->prog->aux->safety_policy == BPF_POLICY_SAFE ? state->curframe : 0;
 
 	state->active_locks++;
@@ -10100,10 +10101,9 @@ static bool resident_record_write(struct bpf_verifier_env *env,
 	if (!lock)
 		return false;
 	if (state->curframe == 1 && state->active_locks && zero && lock->clears) {
-		held = find_lock_state(state, REF_TYPE_NATIVE_LOCK,
-				       reg->resident_record_off + lock->offset + 1,
-				       state->active_lock_ptr);
-		if (!held || held->lock_frameno != state->curframe ||
+		held = find_lock_state(state, REF_TYPE_NATIVE_LOCK, 0, state->active_lock_ptr);
+		if (!held || held->lock_off != reg->resident_record_off + lock->offset + 1 ||
+		    held->lock_frameno != state->curframe ||
 		    kallsyms_lookup_name(held->ptr) != lock->acquire)
 			return false;
 		field = lock->clears;
@@ -12486,7 +12486,7 @@ static int process_spin_lock(struct bpf_verifier_env *env, int regno, int flags)
 			type = REF_TYPE_RES_LOCK;
 		else
 			type = REF_TYPE_LOCK;
-		err = acquire_lock_state(env, env->insn_idx, type, reg->id, ptr);
+		err = acquire_lock_state(env, env->insn_idx, type, reg->id, ptr, 0);
 		if (err < 0) {
 			verbose(env, "Failed to acquire lock state\n");
 			return err;
@@ -20601,7 +20601,7 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					    struct btf *btf,
 					    const struct bpf_kfunc_desc *desc,
 					    const struct btf_type *declaration,
-					    u32 arg_id, u32 lock_id)
+					    u32 arg_id, u32 lock_id, u32 lock_off)
 {
 	const char *name, *lock, *unlock;
 
@@ -20622,17 +20622,16 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 		return -EACCES;
 	}
 
-	/* Mutex entry points share a release, but only for the same object.
-	 * Argument-free locks such as console_lock retain their singleton key.
-	 */
 	lock = ebpfos_native_lock_acquire(name);
 	unlock = ebpfos_native_lock_release(name);
-	if ((lock || unlock) && !strcmp(lock ?: unlock, "mutex_lock")) {
-		if (!arg_id) {
-			verbose(env, "safe policy: %s requires a tracked mutex\n", name);
+	if (lock || unlock) {
+		if (!btf_type_vlen(btf_type_by_id(btf, declaration->type))) {
+			lock_id = 0;
+			lock_off = 0;
+		} else if (!lock_id && !lock_off) {
+			verbose(env, "safe policy: %s requires a tracked lock object\n", name);
 			return -EINVAL;
 		}
-		lock_id = arg_id;
 	}
 	if (lock) {
 		if (find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id, (void *)lock)) {
@@ -20641,10 +20640,14 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 			return -EINVAL;
 		}
 		return acquire_lock_state(env, env->insn_idx, REF_TYPE_NATIVE_LOCK, lock_id,
-					  (void *)lock);
+					  (void *)lock, lock_off);
 	}
 	if (unlock) {
-		if (!find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id, (void *)unlock)) {
+		struct bpf_reference_state *held;
+
+		held = find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id,
+				       (void *)unlock);
+		if (!held || held->lock_off != lock_off) {
 			verbose(env, "safe policy: %s without a matching acquire of the same lock in this function\n",
 				name);
 			return -EINVAL;
@@ -20660,15 +20663,25 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
                                       const struct btf_type *declaration,
                                       struct bpf_kfunc_desc *desc)
 {
-	/* Preserve the selected slot across the prototype check. Zero
-	 * belongs to the ordinary name-only lock domain.
-	 */
 	const struct bpf_reg_state *arg = &cur_regs(env)[BPF_REG_1];
-	u32 arg_id = env->prog->aux->safety_policy == BPF_POLICY_SAFE ? native_ref_id(arg) : 0;
-	u32 lock_id = arg->resident_path == RESIDENT_OWNER_RECORD ?
-		      arg->resident_record_off + arg->var_off.value + 1 : 0;
 	u32 owner = cur_func(env)->subprogno;
+	u32 arg_id = 0, lock_id = 0, lock_off = 0;
 	int err;
+
+	/* Save the object and constant member offset before R1 is clobbered.
+	 * Resident locks use a one-based CPU slot with no pointer ID.
+	 * The all-zero key is reserved for argument-free locks.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    base_type(arg->type) == PTR_TO_BTF_ID && tnum_is_const(arg->var_off)) {
+		arg_id = native_ref_id(arg);
+		if (arg->resident_path == RESIDENT_OWNER_RECORD) {
+			lock_off = arg->resident_record_off + arg->var_off.value + 1;
+		} else if (arg->id) {
+			lock_id = arg->id;
+			lock_off = arg->var_off.value;
+		}
+	}
 
 	/* An implicit current-task or global argument can also consume a
 	 * resource. A memory contract does not describe those effects.
@@ -20681,7 +20694,8 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
 			owner, bpf_verifier_subprog_name(env, owner));
 	}
 	if (!err)
-		err = check_ebpfos_safe_native_effects(env, btf, desc, declaration, arg_id, lock_id);
+		err = check_ebpfos_safe_native_effects(env, btf, desc, declaration, arg_id,
+						       lock_id, lock_off);
 	return err;
 }
 

@@ -896,6 +896,7 @@ static bool refsafe(struct bpf_verifier_state *old, struct bpf_verifier_state *c
 		case REF_TYPE_RES_LOCK_IRQ:
 		case REF_TYPE_NATIVE_LOCK:
 			if (old->refs[i].ptr != cur->refs[i].ptr ||
+			    old->refs[i].lock_off != cur->refs[i].lock_off ||
 			    old->refs[i].lock_frameno != cur->refs[i].lock_frameno)
 				return false;
 			break;
