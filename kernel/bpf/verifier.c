@@ -25701,16 +25701,18 @@ static int check_nullable_result(struct bpf_verifier_env *env,
 
 static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux);
 
+static const struct btf_type *resident_result_type(const struct bpf_prog_aux *aux)
+{
+	const struct btf_type *proto = ebpfos_entry_proto(aux);
+
+	return proto ? btf_type_skip_modifiers(aux->attach_btf, proto->type, NULL) : NULL;
+}
+
 /* A native entry can carry an address in an integer return slot. Only
  * the resident prototype can identify a pointer to a const scalar.
  */
-static u32 resident_const_result_size(const struct bpf_prog_aux *aux)
+static u32 resident_const_result_size(const struct bpf_prog_aux *aux, const struct btf_type *t)
 {
-	const struct btf_type *t = ebpfos_entry_proto(aux);
-
-	if (!t)
-		return 0;
-	t = btf_type_skip_modifiers(aux->attach_btf, t->type, NULL);
 	if (!t || !btf_type_is_ptr(t))
 		return 0;
 	t = btf_type_by_id(aux->attach_btf, t->type);
@@ -25724,10 +25726,12 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 {
 	struct bpf_func_state *frame = cur_func(env);
 	unsigned int i, count = bpf_subprog_returns_two_regs(env, frame->subprogno) ? 2 : 1;
+	const struct bpf_subprog_info *sub = &env->subprog_info[frame->subprogno];
+	const struct btf_type *resident = NULL;
 	int err;
 
-	const struct bpf_subprog_info *sub = &env->subprog_info[frame->subprogno];
-
+	if (!frame->subprogno && env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+		resident = resident_result_type(env->prog->aux);
 	if (sub->native_frame && sub->native_abi.result_buffer)
 		return 0;
 	if (sub->result_argument)
@@ -25784,7 +25788,7 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 			continue;
 		if (!frame->subprogno && count == 1 && result && btf_type_is_int(result) &&
 		    result->size == BPF_REG_SIZE) {
-			u32 size = resident_const_result_size(env->prog->aux);
+			u32 size = resident_const_result_size(env->prog->aux, resident);
 
 			if (size) {
 				if (bpf_register_is_null(reg))
@@ -25800,7 +25804,7 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		/* Callers narrow a native boolean to 0..1. Prove the returned
 		 * byte at every exit without constraining the upper bytes.
 		 */
-		if (native_bool_result(result)) {
+		if (native_bool_result(result) || native_bool_result(resident)) {
 			if (!tnum_in(tnum_range(0, 1), tnum_cast(reg->var_off, 1))) {
 				verbose(env, "safe policy: invalid native boolean result\n");
 				return -EACCES;
@@ -27947,10 +27951,15 @@ static int ebpfos_check_entry_slots(struct bpf_verifier_env *env,
 			goto bad_result;
 	} else if (resident.result_words) {
 		const struct btf_type *result = native_subprog_result_type(env, 0);
-		const struct btf_type *target = btf_type_by_id(aux->attach_btf, proto->type);
+		const struct btf_type *target = btf_type_skip_modifiers(aux->attach_btf,
+									     proto->type, NULL);
 		u32 supplied, required;
 
+		/* A resident boolean needs a scalar whose low byte can be
+		 * proved at exit, even when the entry declares a wider integer.
+		 */
 		if (!result || !target || entry->result_word_mask != resident.result_word_mask ||
+		    (native_bool_result(target) && !btf_type_is_scalar(result)) ||
 		    IS_ERR(btf_resolve_size(aux->btf, result, &supplied)) ||
 		    IS_ERR(btf_resolve_size(aux->attach_btf, target, &required)))
 			goto bad_result;
