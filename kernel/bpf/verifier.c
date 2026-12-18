@@ -15164,8 +15164,8 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog,
 				continue;
 			}
 			bytes = native_named_input_bytes(btf, location);
-			if (safe_global && bytes == 4 && arg->arg_type == ARG_ANYTHING &&
-			    !arg->has_scalar_max)
+			/* An explicit maximum can narrow but never replace the C range. */
+			if (safe_global && bytes == 4 && arg->arg_type == ARG_ANYTHING)
 				promoted = type;
 			if (location->reg < 0) {
 				if (arg->arg_type == ARG_ANYTHING) {
