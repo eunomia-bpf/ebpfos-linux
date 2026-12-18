@@ -9461,6 +9461,14 @@ static bool resident_guard_field(u32 id, u32 offset, u32 size)
 	       btf_int_bits(t) == size * BITS_PER_BYTE;
 }
 
+/* A borrowed pointer must still designate the registered object type. */
+static bool resident_guard_slot(u32 id, u32 offset, u32 target)
+{
+	const struct btf_type *slot = resident_guard_leaf(id, offset, sizeof(void *));
+
+	return slot && btf_type_is_ptr(slot) && slot->type == target;
+}
+
 /* A registered grant must name the same leaf as the store. */
 static bool ebpfos_nested_write_allowed(u32 id, u64 pos, u32 size, u32 kind,
 					const char *grant)
@@ -10397,7 +10405,9 @@ static void resident_member_load(struct bpf_verifier_env *env,
 		    !rule->live_arg(entry, src->resident_arg) ||
 		    (unsigned long)read->slot - (unsigned long)__per_cpu_start != off)
 			continue;
-		if (!*read->container || read->word_off > INT_MAX || read->member_off > INT_MAX ||
+		if (src->btf_id != ebpfos_percpu_layout(btf_vmlinux, 0) ||
+		    !resident_guard_slot(src->btf_id, off, dst->btf_id) ||
+		    !*read->container || read->word_off > INT_MAX || read->member_off > INT_MAX ||
 		    !btf_struct_ids_match(&env->log, btf_vmlinux, *read->container,
 					  read->member_off, btf_vmlinux, dst->btf_id, false) ||
 		    !btf_int_word_field(btf_vmlinux, *read->container, read->word_off, sizeof(u64)))
@@ -10432,14 +10442,12 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	}
 	if (rule->array) {
 		const struct ebpfos_counted_array *a = rule->array;
-		const struct btf_type *slot;
 
 		if (src->resident_path != RESIDENT_FIELD ||
 		    env->prog->insnsi[env->insn_idx].off != off)
 			return false;
 		/* A positive count covers only the array published with it. */
-		slot = resident_guard_leaf(src->btf_id, off, size);
-		if (!slot || !btf_type_is_ptr(slot) || slot->type != id ||
+		if (!resident_guard_slot(src->btf_id, off, id) ||
 		    !resident_guard_field(src->btf_id, a->count_off, sizeof(u32)) ||
 		    !resident_counted_array(env, id, a))
 			return false;
