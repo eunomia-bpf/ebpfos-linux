@@ -231,6 +231,9 @@ CPU_SUM(cpu_delayed, "r3 = *(u64 *)(r3 + 0); r0 = r3; r0 *= 8; r2 += r3")
 CPU_SUM(cpu_overwrite, "r3 = *(u64 *)(r3 + 0); r0 = r3; r3 *= 8; r2 += r3")
 CPU_SUM(cpu_reload, "r3 = *(u64 *)(r3 + 0); *(u64 *)(r10 -8) = r3; "
 		    "r3 = *(u64 *)(r10 -8); r2 += r3")
+CPU_SUM(cpu_stack_copy, "r0 = 1; r3 = *(u64 *)(r3 + 0); *(u32 *)(r10 -8) = r0; "
+			"r0 = *(u32 *)(r10 -8); w0 &= 1; *(u32 *)(r10 -8) = r0; r2 += r3")
+CPU_SUM(cpu_spill_offset, "r3 = *(u64 *)(r3 + 0); *(u64 *)(r10 -8) = r3; r2 += r3")
 
 #undef CPU_SUM
 #undef CPU_SUM_AT

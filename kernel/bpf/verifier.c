@@ -10545,9 +10545,11 @@ static bool livepatch_cpu_offset(struct bpf_verifier_env *env,
  */
 static bool cpu_offset_reaches_add(struct bpf_verifier_env *env, int regno, u32 load)
 {
-	int pc = env->insn_idx;
+	u32 pc = env->insn_idx;
 
-	while (pc > 0 && env->insn_idx - pc < 12 && !bpf_is_jmp_point(env, pc)) {
+	if (load >= pc || env->prog->insnsi[load].dst_reg != regno)
+		return false;
+	while (pc > load && !bpf_is_jmp_point(env, pc)) {
 		const struct bpf_insn *p = &env->prog->insnsi[--pc];
 
 		switch (p->code) {
@@ -10567,7 +10569,15 @@ static bool cpu_offset_reaches_add(struct bpf_verifier_env *env, int regno, u32 
 			fallthrough;
 		case BPF_ALU64 | BPF_MOV | BPF_X:
 		case BPF_ALU64 | BPF_MUL | BPF_K:
+		case BPF_ALU | BPF_AND | BPF_K:
+		case BPF_LDX | BPF_MEM | BPF_W:
 			if (p->dst_reg == regno)
+				return false;
+			break;
+		case BPF_STX | BPF_MEM | BPF_W:
+		case BPF_STX | BPF_MEM | BPF_DW:
+			/* An unrelated stack copy cannot change the displacement. */
+			if (p->dst_reg != BPF_REG_FP || p->src_reg == regno)
 				return false;
 			break;
 		case BPF_ST | BPF_MEM | BPF_DW:
