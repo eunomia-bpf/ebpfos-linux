@@ -203,6 +203,11 @@ WORD_SOURCE(word_source_sub, u64, "r1 -= r2")
 WORD_SOURCE(word_source_add32, u64, "w1 += w2")
 WORD_SOURCE(narrow_source_add, u32, "r1 += r2")
 
+/* Reach the same add with a truncated source on either branch. */
+WORD_SOURCE(word_both_paths, u64, "if r1 == 1 goto +1; r2 += 8; r1 += r2")
+WORD_SOURCE(word_trunc_first, u64, "if r1 == 1 goto +1; w2 = w2; r1 += r2")
+WORD_SOURCE(word_trunc_last, u64, "if r1 == 1 goto +1; goto +1; w2 = w2; r1 += r2")
+
 /* Load only. Each pair differs by a single use of the result as a pointer. */
 #define PROJECTION(name, ops)							\
 	SEC("?component/double_rq_lock")					\
