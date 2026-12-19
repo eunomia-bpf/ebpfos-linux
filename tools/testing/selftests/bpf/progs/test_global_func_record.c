@@ -209,6 +209,12 @@ CPU_SUM(cpu_narrow, "r3 = *(u32 *)(r3 + 0); r2 += r3")
 CPU_SUM(cpu_modified, "r3 = *(u64 *)(r3 + 0); r3 += 1; r2 += r3")
 CPU_SUM(cpu_reused, "r0 = r2; r3 = *(u64 *)(r3 + 0); r0 += r3; r2 += r3")
 
+/* A join before the load preserves its proof. A jump to the add skips it. */
+CPU_SUM(cpu_join_load, "r0 = *(u64 *)(r3 + 0); if r0 == 0 goto +1; r0 = 0; "
+		       "r0 = *(u64 *)(r3 + 0); r2 += r0")
+CPU_SUM(cpu_join_add, "r0 = *(u64 *)(r3 + 0); if r0 == 0 goto +1; "
+		      "r0 = *(u64 *)(r3 + 0); r2 += r0")
+
 #undef CPU_SUM
 
 /* Load only. Check both inputs before varying the load and ALU widths. */
