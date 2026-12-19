@@ -196,11 +196,13 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 	{									\
 		struct __percpu_layout___local *area = bpf_this_cpu_ptr(&__percpu_area); \
 		unsigned long off = __builtin_preserve_field_info(area->this_cpu_off, 0); \
+		unsigned long size = __builtin_preserve_type_info(*area, 1);	\
 										\
 		asm volatile("r2 = %[base]; r3 = %[area]; r3 += %[off]; " ops	\
 			     "; r2 += %[off]; r0 = *(u64 *)(r2 + 0)"		\
 			     :: [base] "r" (&__percpu_area), [area] "r" (area),	\
-				[off] "r" (off) : "r0", "r2", "r3", "memory");	\
+				[off] "r" (off), [size] "r" (size)		\
+			     : "r0", "r2", "r3", "memory");			\
 	}
 
 CPU_SUM(cpu_sum, "r3 = *(u64 *)(r3 + 0); r2 += r3")
@@ -208,6 +210,11 @@ CPU_SUM(cpu_reverse, "r3 = *(u64 *)(r3 + 0); r3 += r2; r2 = r3")
 CPU_SUM(cpu_narrow, "r3 = *(u32 *)(r3 + 0); r2 += r3")
 CPU_SUM(cpu_modified, "r3 = *(u64 *)(r3 + 0); r3 += 1; r2 += r3")
 CPU_SUM(cpu_reused, "r0 = r2; r3 = *(u64 *)(r3 + 0); r0 += r3; r2 += r3")
+
+/* Both reads end at the same field. Only the template offset at the add differs. */
+CPU_SUM(cpu_last_byte, "r2 += %[size]; r2 -= 1; r3 = *(u64 *)(r3 + 0); r2 += r3; "
+		       "r2 += 1; r2 -= %[size]")
+CPU_SUM(cpu_one_past, "r2 += %[size]; r3 = *(u64 *)(r3 + 0); r2 += r3; r2 -= %[size]")
 
 /* A join before the load preserves its proof. A jump to the add skips it. */
 CPU_SUM(cpu_join_load, "r0 = *(u64 *)(r3 + 0); if r0 == 0 goto +1; r0 = 0; "

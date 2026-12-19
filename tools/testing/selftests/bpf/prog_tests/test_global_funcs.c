@@ -711,6 +711,9 @@ static void subtest_address_projections(bool safe)
 			 "invalid mem access 'scalar'");
 	check_projection("cpu_reused", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
+	check_projection("cpu_last_byte", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_one_past", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
 	check_projection("cpu_join_load", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_join_add", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
