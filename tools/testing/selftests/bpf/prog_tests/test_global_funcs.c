@@ -764,6 +764,16 @@ static void subtest_address_projections(bool safe)
 	check_projection("object_or_stack", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("object_or_oob", safe, "invalid read from stack R2 off=0 size=4");
 	check_projection("stack_or_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("input_last", safe, safe ? "invalid mem access 'mem_or_null'" : NULL);
+	check_projection("input_copy", safe, safe ? "invalid mem access 'mem_or_null'" : NULL);
+	check_projection("input_before", safe, "invalid mem access 'mem_or_null'");
+	check_projection("input_past", safe, "invalid mem access 'mem_or_null'");
+	check_projection("input_oversized", safe, safe ? "exceeds resident record extent" :
+			 "invalid mem access 'mem_or_null'");
+	check_projection("input_store", safe, "invalid mem access 'mem_or_null'");
+	check_projection("input_atomic", safe, "invalid mem access 'mem_or_null'");
+	check_projection("input_deref", safe, safe ? "invalid mem access 'mem_or_null'" :
+			 "invalid mem access 'scalar'");
 	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
 		check_projection(cases[i].name, safe, safe ? cases[i].denial : NULL);
 		check_projection(cases[i].read, safe,
