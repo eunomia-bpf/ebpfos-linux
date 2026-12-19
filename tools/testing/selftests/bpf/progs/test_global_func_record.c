@@ -8,6 +8,7 @@
 
 struct __percpu_layout___local {
 	struct rq runqueues;
+	unsigned long this_cpu_off;
 } __attribute__((preserve_access_index));
 
 extern struct __percpu_layout___local __percpu_area __ksym;
@@ -187,6 +188,28 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 	asm volatile("r3 = *(u32 *)(r1 + 0); *(u64 *)(r2 + 0) = r3; r0 = *(u32 *)(r3 + 0)"
 		     ::: "r0", "r3", "memory");
 }
+
+/* Use the resident field offset even when it exceeds the LDX displacement. */
+#define CPU_SUM(name, ops)							\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(struct rq *a __arg_trusted, struct rq *b __arg_trusted)	\
+	{									\
+		struct __percpu_layout___local *area = bpf_this_cpu_ptr(&__percpu_area); \
+		unsigned long off = __builtin_preserve_field_info(area->this_cpu_off, 0); \
+										\
+		asm volatile("r2 = %[base]; r3 = %[area]; r3 += %[off]; " ops	\
+			     "; r2 += %[off]; r0 = *(u64 *)(r2 + 0)"		\
+			     :: [base] "r" (&__percpu_area), [area] "r" (area),	\
+				[off] "r" (off) : "r0", "r2", "r3", "memory");	\
+	}
+
+CPU_SUM(cpu_sum, "r3 = *(u64 *)(r3 + 0); r2 += r3")
+CPU_SUM(cpu_reverse, "r3 = *(u64 *)(r3 + 0); r3 += r2; r2 = r3")
+CPU_SUM(cpu_narrow, "r3 = *(u32 *)(r3 + 0); r2 += r3")
+CPU_SUM(cpu_modified, "r3 = *(u64 *)(r3 + 0); r3 += 1; r2 += r3")
+CPU_SUM(cpu_reused, "r0 = r2; r3 = *(u64 *)(r3 + 0); r0 += r3; r2 += r3")
+
+#undef CPU_SUM
 
 /* Load only. Check both inputs before varying the load and ALU widths. */
 #define WORD_SOURCE(name, width, op)						\
