@@ -193,7 +193,7 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 /* Use the resident field offset even when it exceeds the LDX displacement. */
 #define CPU_SUM_AT(name, field, ops)						\
 	SEC("?component/double_rq_lock")					\
-	NATIVE void name(struct rq *a __arg_trusted, struct rq *b __arg_trusted)	\
+	NATIVE void name(struct rq *a, struct rq *b)				\
 	{									\
 		struct __percpu_layout___local *area = bpf_this_cpu_ptr(&__percpu_area); \
 		unsigned long off = __builtin_preserve_field_info(area->field, 0); \
