@@ -22732,6 +22732,15 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 			return 0;
 		if (ptr_reg->resident_path)
 			return -EACCES;
+		/* An untrusted pointer contributes unknown bits to the sum.
+		 * A branch on the result must not refine the original scalar
+		 * or replace its provenance through a stale shared ID.
+		 */
+		if (dst_reg == off_reg && opcode == BPF_ADD &&
+		    is_livepatch_address_word(env, dst_reg)) {
+			__mark_reg_unknown(env, dst_reg);
+			dst_reg->address_word = true;
+		}
 		return 0;
 	}
 
