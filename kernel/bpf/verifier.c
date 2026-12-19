@@ -11053,6 +11053,10 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		ret = mark_btf_ld_reg(env, regs, value_regno, ret, reg->btf, btf_id, flag);
 		if (ret < 0)
 			return ret;
+		if (is_livepatch_component(env) && source.btf == btf_vmlinux &&
+		    size == sizeof(void *) && !outside_field_view &&
+		    regs[value_regno].type == (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL))
+			regs[value_regno].nullable_field = true;
 		if (source.resident_path == RESIDENT_OWNER_CPU && !array_access &&
 		    size == sizeof(void *) && flag == PTR_MAYBE_NULL)
 			resident_member_load(env, &source, off, &regs[value_regno]);
@@ -11481,7 +11485,8 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 {
 	const struct btf_type *type;
 
-	if (reg->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL) ||
+	if (!reg->nullable_field ||
+	    reg->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL) ||
 	    !is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
 	    reg->ref_obj_id || off < 0 || !tnum_equals_const(reg->var_off, 0))
@@ -24549,6 +24554,10 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		err = err ?: adjust_reg_min_max_vals(env, insn);
 		if (err)
 			return err;
+		/* Untrusted pointer arithmetic can leave var_off unchanged.
+		 * Only an intact copy can still use the field's record extent.
+		 */
+		regs[insn->dst_reg].nullable_field = false;
 		if (normalizes_native)
 			regs[insn->dst_reg].native_input_bits = 0;
 		else if (transport_bits)
