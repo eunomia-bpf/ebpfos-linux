@@ -137,6 +137,7 @@ struct bpf_reg_state {
 		} raw;
 
 		u32 subprogno; /* for PTR_TO_FUNC */
+		u32 resident_load; /* defining instruction for RESIDENT_CPU_OFFSET */
 	};
 	/* For scalar types (SCALAR_VALUE), this represents our knowledge of
 	 * the actual value.
