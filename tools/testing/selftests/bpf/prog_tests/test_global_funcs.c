@@ -716,6 +716,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("word_source_add", safe, safe ? "R1 invalid mem access 'scalar'" : NULL);
 	check_projection("word_source_sub", safe, "R1 invalid mem access 'scalar'");
 	check_projection("word_source_add32", safe, "R1 invalid mem access 'scalar'");
+	check_projection("narrow_source_add", safe, "R1 invalid mem access 'scalar'");
 	check_projection("intact_spill", safe, NULL);
 	check_projection("stack_or_object", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("object_or_stack", safe, safe ? "write to non-allowlisted shared field" : NULL);

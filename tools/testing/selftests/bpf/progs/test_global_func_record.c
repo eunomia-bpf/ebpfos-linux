@@ -188,19 +188,20 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 		     ::: "r0", "r3", "memory");
 }
 
-/* Load only. Keep the full word in the source register of the ALU op. */
-#define WORD_SOURCE(name, op)							\
+/* Load only. Vary the source width independently of the ALU width. */
+#define WORD_SOURCE(name, width, op)						\
 	SEC("?component/double_rq_lock")					\
 	NATIVE void name(struct rq *a __arg_trusted, __u64 *word __arg_nonnull READ_ONLY) \
 	{									\
-		asm volatile("r1 = *(u32 *)(r1 + 0); r2 = *(u64 *)(r2 + 0); "	\
+		asm volatile("r1 = *(u32 *)(r1 + 0); r2 = *(" #width " *)(r2 + 0); " \
 			     op "; r0 = *(u32 *)(r1 + 0)"			\
 			     ::: "r0", "r1", "r2", "memory");			\
 	}
 
-WORD_SOURCE(word_source_add, "r1 += r2")
-WORD_SOURCE(word_source_sub, "r1 -= r2")
-WORD_SOURCE(word_source_add32, "w1 += w2")
+WORD_SOURCE(word_source_add, u64, "r1 += r2")
+WORD_SOURCE(word_source_sub, u64, "r1 -= r2")
+WORD_SOURCE(word_source_add32, u64, "w1 += w2")
+WORD_SOURCE(narrow_source_add, u32, "r1 += r2")
 
 /* Load only. Each pair differs by a single use of the result as a pointer. */
 #define PROJECTION(name, ops)							\
