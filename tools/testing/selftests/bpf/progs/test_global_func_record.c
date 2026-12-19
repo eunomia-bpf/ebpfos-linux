@@ -8,6 +8,7 @@
 
 struct __percpu_layout___local {
 	struct rq runqueues;
+	unsigned long cpu_current_top_of_stack;
 	unsigned long this_cpu_off;
 } __attribute__((preserve_access_index));
 
@@ -190,12 +191,12 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 }
 
 /* Use the resident field offset even when it exceeds the LDX displacement. */
-#define CPU_SUM(name, ops)							\
+#define CPU_SUM_AT(name, field, ops)						\
 	SEC("?component/double_rq_lock")					\
 	NATIVE void name(struct rq *a __arg_trusted, struct rq *b __arg_trusted)	\
 	{									\
 		struct __percpu_layout___local *area = bpf_this_cpu_ptr(&__percpu_area); \
-		unsigned long off = __builtin_preserve_field_info(area->this_cpu_off, 0); \
+		unsigned long off = __builtin_preserve_field_info(area->field, 0); \
 		unsigned long size = __builtin_preserve_type_info(*area, 1);	\
 										\
 		asm volatile("r2 = %[base]; r3 = %[area]; r3 += %[off]; " ops	\
@@ -205,7 +206,10 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 			     : "r0", "r2", "r3", "memory");			\
 	}
 
+#define CPU_SUM(name, ops) CPU_SUM_AT(name, this_cpu_off, ops)
+
 CPU_SUM(cpu_sum, "r3 = *(u64 *)(r3 + 0); r2 += r3")
+CPU_SUM_AT(cpu_wrong_field, cpu_current_top_of_stack, "r3 = *(u64 *)(r3 + 0); r2 += r3")
 CPU_SUM(cpu_reverse, "r3 = *(u64 *)(r3 + 0); r3 += r2; r2 = r3")
 CPU_SUM(cpu_narrow, "r3 = *(u32 *)(r3 + 0); r2 += r3")
 CPU_SUM(cpu_modified, "r3 = *(u64 *)(r3 + 0); r3 += 1; r2 += r3")
@@ -223,6 +227,7 @@ CPU_SUM(cpu_join_add, "r0 = *(u64 *)(r3 + 0); if r0 == 0 goto +1; "
 		      "r0 = *(u64 *)(r3 + 0); r2 += r0")
 
 #undef CPU_SUM
+#undef CPU_SUM_AT
 
 /* Load only. Check both inputs before varying the load and ALU widths. */
 #define WORD_SOURCE(name, width, op)						\

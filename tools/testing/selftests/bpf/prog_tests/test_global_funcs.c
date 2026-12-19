@@ -704,6 +704,8 @@ static void subtest_address_projections(bool safe)
 	};
 
 	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
 	check_projection("cpu_reverse", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_narrow", safe, safe ? "access outside verified __percpu_layout object" :
 			 "invalid variable offset");
