@@ -767,10 +767,13 @@ static void subtest_address_projections(bool safe)
 	check_projection("input_last", safe, safe ? "invalid mem access 'mem_or_null'" : NULL);
 	check_projection("input_copy", safe, safe ? "invalid mem access 'mem_or_null'" : NULL);
 	check_projection("input_before", safe, "invalid mem access 'mem_or_null'");
+	check_projection("input_cross", safe, "invalid mem access 'mem_or_null'");
 	check_projection("input_past", safe, "invalid mem access 'mem_or_null'");
 	check_projection("input_oversized", safe, safe ? "exceeds resident record extent" :
 			 "invalid mem access 'mem_or_null'");
 	check_projection("input_store", safe, "invalid mem access 'mem_or_null'");
+	check_projection("input_alias_store", safe, safe ? "R1 invalid mem access 'mem_or_null'" :
+			 "R2 invalid mem access 'mem_or_null'");
 	check_projection("input_atomic", safe, "invalid mem access 'mem_or_null'");
 	check_projection("input_deref", safe, safe ? "invalid mem access 'mem_or_null'" :
 			 "invalid mem access 'scalar'");
