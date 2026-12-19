@@ -23764,16 +23764,18 @@ static int adjust_scalar_min_max_vals(struct bpf_verifier_env *env,
 	u8 opcode = BPF_OP(insn->code);
 	s16 off = insn->off;
 	bool alu32 = (BPF_CLASS(insn->code) != BPF_ALU64);
-	/* Native adds an index to the address it loaded, and masks one to
-	 * clear the flag bits its pointer format keeps below the alignment:
-	 * both name an address inside the same object, and any other
-	 * operation yields a value, not an address.
+	/* A full-width sum can have the livepatch address word on either
+	 * side. Subtraction and tag removal require it on the left. This
+	 * scalar marker carries no object bounds or pointer trust.
 	 */
 	bool address = dst_reg->address_word && !alu32 &&
 		       (opcode == BPF_ADD || opcode == BPF_SUB ||
 			(tnum_is_const(src_reg.var_off) &&
 			 mask_keeps_address(opcode, src_reg.var_off.value)));
 	int ret;
+
+	if (!alu32 && opcode == BPF_ADD && is_livepatch_address_word(env, &src_reg))
+		address = true;
 
 	if (!is_safe_to_compute_dst_reg_range(insn, &src_reg)) {
 		__mark_reg_unknown(env, dst_reg);

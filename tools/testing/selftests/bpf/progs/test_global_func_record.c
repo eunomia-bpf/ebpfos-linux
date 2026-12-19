@@ -188,6 +188,27 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 		     ::: "r0", "r3", "memory");
 }
 
+/* Load only. Check both inputs before varying the load and ALU widths. */
+#define WORD_SOURCE(name, width, op)						\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(__u32 *index, __u64 *word)				\
+	{									\
+		asm volatile("if r1 == 0 goto 1f; if r2 == 0 goto 1f; "		\
+			     "r1 = *(u32 *)(r1 + 0); r2 = *(" #width " *)(r2 + 0); " \
+			     op "; r0 = *(u32 *)(r1 + 0); 1:"			\
+			     ::: "r0", "r1", "r2", "memory");			\
+	}
+
+WORD_SOURCE(word_source_add, u64, "r1 += r2")
+WORD_SOURCE(word_source_sub, u64, "r1 -= r2")
+WORD_SOURCE(word_source_add32, u64, "w1 += w2")
+WORD_SOURCE(narrow_source_add, u32, "r1 += r2")
+
+/* Reach the same add with a truncated source on either branch. */
+WORD_SOURCE(word_both_paths, u64, "if r1 == 1 goto +1; r2 += 8; r1 += r2")
+WORD_SOURCE(word_trunc_first, u64, "if r1 == 1 goto +1; w2 = w2; r1 += r2")
+WORD_SOURCE(word_trunc_last, u64, "if r1 == 1 goto +1; goto +1; w2 = w2; r1 += r2")
+
 /* Load only. Each pair differs by a single use of the result as a pointer. */
 #define PROJECTION(name, ops)							\
 	SEC("?component/double_rq_lock")					\
