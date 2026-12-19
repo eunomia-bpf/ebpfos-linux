@@ -731,6 +731,12 @@ static void subtest_address_projections(bool safe)
 	check_projection("cpu_index_last", safe, safe ? "verified -> unverified" : NULL);
 	check_projection("cpu_index_past", safe, safe ? "verified -> unverified" :
 			 "invalid variable offset");
+	check_projection("cpu_index_before", safe, safe ? "verified -> unverified" :
+			 "invalid variable offset");
+	check_projection("cpu_index_unaligned", safe, safe ? "verified -> unverified" :
+			 "invalid variable offset");
+	check_projection("cpu_index_scaled", safe, safe ? "verified -> unverified" :
+			 "invalid variable offset");
 	check_projection("cpu_index_negative", safe, safe ? "verified -> unverified" :
 			 "invalid mem access 'scalar'");
 	check_projection("join_imm", safe, safe ? "write to non-allowlisted shared field" : NULL);

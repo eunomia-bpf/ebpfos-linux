@@ -280,6 +280,9 @@ NATIVE void cpu_test_sum(struct rq *a, struct rq *b)
 
 CPU_ARRAY(cpu_index_last, "if w1 s< 0 goto 1f; ", sizeof(struct pt_regs) - 8)
 CPU_ARRAY(cpu_index_past, "if w1 s< 0 goto 1f; ", sizeof(struct pt_regs))
+CPU_ARRAY(cpu_index_before, "if w1 s< 0 goto 1f; ", -8)
+CPU_ARRAY(cpu_index_unaligned, "if w1 s< 0 goto 1f; ", 4)
+CPU_ARRAY(cpu_index_scaled, "if w1 s< 0 goto 1f; w1 <<= 1; ", 0)
 CPU_ARRAY(cpu_index_negative, "", 0)
 #undef CPU_ARRAY
 
