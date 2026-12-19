@@ -707,6 +707,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("stack_or_object", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("object_or_stack", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("object_or_oob", safe, "invalid read from stack R2 off=0 size=4");
+	check_projection("stack_or_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
 	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
 		check_projection(cases[i].name, safe, safe ? cases[i].denial : NULL);
 		check_projection(cases[i].read, safe,
