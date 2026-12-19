@@ -10,9 +10,11 @@ struct __percpu_layout___local {
 	struct rq runqueues;
 	unsigned long cpu_current_top_of_stack;
 	unsigned long this_cpu_off;
+	struct pt_regs __perf_regs[4];
 } __attribute__((preserve_access_index));
 
 extern struct __percpu_layout___local __percpu_area __ksym;
+extern int perf_swevent_get_recursion_context(void) __ksym;
 const volatile unsigned int wide;
 const volatile bool pointer_result;
 const volatile bool shifted, update, root, adjacent, other, unchecked, account, install;
@@ -225,9 +227,40 @@ CPU_SUM(cpu_join_load, "r0 = *(u64 *)(r3 + 0); if r0 == 0 goto +1; r0 = 0; "
 		       "r0 = *(u64 *)(r3 + 0); r2 += r0")
 CPU_SUM(cpu_join_add, "r0 = *(u64 *)(r3 + 0); if r0 == 0 goto +1; "
 		      "r0 = *(u64 *)(r3 + 0); r2 += r0")
+CPU_SUM(cpu_delayed, "r3 = *(u64 *)(r3 + 0); r0 = r3; r0 *= 8; r2 += r3")
+CPU_SUM(cpu_overwrite, "r3 = *(u64 *)(r3 + 0); r0 = r3; r3 *= 8; r2 += r3")
+CPU_SUM(cpu_reload, "r3 = *(u64 *)(r3 + 0); *(u64 *)(r10 -8) = r3; "
+		    "r3 = *(u64 *)(r10 -8); r2 += r3")
 
 #undef CPU_SUM
 #undef CPU_SUM_AT
+
+/* Load only. Keep the signed failure path and the array endpoint distinct. */
+#define CPU_ARRAY(name, check, delta)						\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(struct rq *a, struct rq *b)				\
+	{									\
+		int index = perf_swevent_get_recursion_context();		\
+		struct __percpu_layout___local *area = bpf_this_cpu_ptr(&__percpu_area); \
+		unsigned long off = __builtin_preserve_field_info(area->this_cpu_off, 0); \
+		unsigned long start = __builtin_preserve_field_info(area->__perf_regs, 0); \
+										\
+		asm volatile("r1 = %[index]; w1 = w1; " check				\
+			     "r2 = %[base]; r3 = %[area]; r3 += %[off]; "	\
+			     "r3 = *(u64 *)(r3 + 0); r1 *= %[stride]; r2 += r1; " \
+			     "r2 += r3; r2 += %[start]; r2 += %[shift]; "	\
+			     "*(u64 *)(r2 + 0) = 0; 1:"			\
+			     :: [index] "r" (index), [base] "r" (&__percpu_area), \
+				[area] "r" (area), [off] "r" (off), [start] "r" (start), \
+				[stride] "i" (sizeof(struct pt_regs)),		\
+				[shift] "i" (delta)				\
+			     : "r1", "r2", "r3", "memory");			\
+	}
+
+CPU_ARRAY(cpu_index_last, "if w1 s< 0 goto 1f; ", sizeof(struct pt_regs) - 8)
+CPU_ARRAY(cpu_index_past, "if w1 s< 0 goto 1f; ", sizeof(struct pt_regs))
+CPU_ARRAY(cpu_index_negative, "", 0)
+#undef CPU_ARRAY
 
 /* Load only. Check both inputs before varying the load and ALU widths. */
 #define WORD_SOURCE(name, width, op)						\

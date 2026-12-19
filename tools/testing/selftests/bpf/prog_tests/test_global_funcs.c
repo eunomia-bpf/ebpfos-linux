@@ -719,6 +719,16 @@ static void subtest_address_projections(bool safe)
 	check_projection("cpu_join_load", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_join_add", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
+	check_projection("cpu_delayed", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_overwrite", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
+	check_projection("cpu_reload", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
+	check_projection("cpu_index_last", safe, safe ? "verified -> unverified" : NULL);
+	check_projection("cpu_index_past", safe, safe ? "verified -> unverified" :
+			 "invalid variable offset");
+	check_projection("cpu_index_negative", safe, safe ? "verified -> unverified" :
+			 "invalid mem access 'scalar'");
 	check_projection("join_imm", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("join_reg", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("join_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
