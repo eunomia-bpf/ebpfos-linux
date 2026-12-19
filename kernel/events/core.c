@@ -36,6 +36,7 @@
 #include <linux/kernel_stat.h>
 #include <linux/cgroup.h>
 #include <linux/perf_event.h>
+#include <linux/ebpfos.h>
 #include <linux/trace_events.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/mm_types.h>
@@ -11057,6 +11058,17 @@ int perf_swevent_get_recursion_context(void)
 }
 EXPORT_SYMBOL_GPL(perf_swevent_get_recursion_context);
 
+#ifdef CONFIG_EBPFOS
+/* get_recursion_context returns -1 or interrupt_context_level(), the
+ * sum of three predicates. The same index selects the saved registers.
+ */
+static_assert(ARRAY_SIZE(__perf_regs) == 4);
+static struct ebpfos_index_result perf_recursion_index __ro_after_init = {
+	.get = perf_swevent_get_recursion_context,
+	.count = ARRAY_SIZE(__perf_regs),
+};
+#endif
+
 void perf_swevent_put_recursion_context(int rctx)
 {
 	put_recursion_context(current->perf_recursion, rctx);
@@ -15275,6 +15287,9 @@ void __init perf_event_init(void)
 {
 	int ret;
 
+#ifdef CONFIG_EBPFOS
+	ebpfos_register_index_result(&perf_recursion_index);
+#endif
 	idr_init(&pmu_idr);
 
 	unwind_deferred_init(&perf_unwind_work,

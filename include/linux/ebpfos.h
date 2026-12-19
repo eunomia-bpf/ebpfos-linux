@@ -35,6 +35,13 @@ struct ebpfos_counted_array {
 	u32 count_off, limit, stride, word_off;
 };
 
+/* A resident int(void) result is either negative or an index below count. */
+struct ebpfos_index_result {
+	int (*get)(void);
+	u32 count;
+	struct ebpfos_index_result *next;
+};
+
 /* The resident entry and per-CPU word jointly authorize compare-exchange. */
 struct ebpfos_percpu_atomic {
 	const u64 __percpu *field;
@@ -163,6 +170,7 @@ static inline int ebpfos_preempt_delta(const struct bpf_kop *kop, u64 payload) {
 #endif
 
 #ifdef CONFIG_EBPFOS
+void ebpfos_register_index_result(struct ebpfos_index_result *rule);
 int ebpfos_register_guarded_call(struct ebpfos_guarded_call *rule);
 int ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule);
 void ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule);
