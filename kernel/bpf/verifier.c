@@ -26511,6 +26511,17 @@ static bool is_ptr_to_mem(enum bpf_reg_type type)
 	return base_type(type) == PTR_TO_MEM;
 }
 
+static bool stack_and_plain_btf(enum bpf_reg_type a, enum bpf_reg_type b)
+{
+	enum bpf_reg_type other;
+
+	if (a != PTR_TO_STACK && b != PTR_TO_STACK)
+		return false;
+	other = a == PTR_TO_STACK ? b : a;
+	return other == (PTR_TO_BTF_ID | PTR_TRUSTED) ||
+	       other == (PTR_TO_BTF_ID | PTR_UNTRUSTED);
+}
+
 static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type type,
 			     bool allow_trust_mismatch)
 {
@@ -26539,6 +26550,15 @@ static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type typ
 		    (is_ptr_to_mem_or_btf_id(type) ||
 		     is_ptr_to_mem_or_btf_id(*prev_type))) {
 			if (type != SCALAR_VALUE)
+				*prev_type = type;
+		} else if (is_livepatch_component(env) &&
+			   BPF_MODE(env->prog->insnsi[env->insn_idx].code) == BPF_MEM &&
+			   stack_and_plain_btf(type, *prev_type)) {
+			/* Both paths passed check_mem_access(). A stack access
+			 * needs no pointer fixup. Keep the BTF type for later
+			 * visits, without merging register or spill state.
+			 */
+			if (type != PTR_TO_STACK)
 				*prev_type = type;
 		} else if (allow_trust_mismatch &&
 		    is_ptr_to_mem_or_btf_id(type) &&
