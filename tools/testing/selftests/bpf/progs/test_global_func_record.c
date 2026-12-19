@@ -212,6 +212,33 @@ PROJECTION_PAIR(address_sum, "r3 = r2; r3 -= r1; r1 += r3")
 PROJECTION_PAIR(reverse_sum, "r3 = r2; r3 -= r1; r3 += r1; r1 = r3")
 PROJECTION_PAIR(address_delta, "r1 -= 536870912")
 PROJECTION_PAIR(negative_offset, "r1 += -536870912")
+PROJECTION_PAIR(address_union, "r1 |= r2")
+PROJECTION_PAIR(two_addresses, "r1 += r2")
+PROJECTION_PAIR(reverse_delta, "r3 = 8; r3 -= r1; r1 = r3")
 PROJECTION(intact_spill, "*(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 8); r0 = *(u32 *)(r1 + 0)")
+
+SEC("?component/double_rq_lock")
+__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
+void nullable_union(struct rq *a __arg_trusted __arg_nullable,
+		    struct rq *b __arg_trusted __arg_nullable)
+{
+	asm volatile("r3 = r1; r3 |= r2; if r3 == 0 goto +1; r0 = *(u32 *)(r1 + 0)"
+		     ::: "r0", "r3", "memory");
+}
+
+/* Reach one store with both trust qualifiers, in either visit order. */
+#define JOIN_STORE(name, qualifier, store)					\
+	SEC("?component/double_rq_lock")					\
+	__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))		\
+	void name(struct rq *a __arg_trusted, struct rq *b qualifier)		\
+	{									\
+		asm volatile("r3 = *(u32 *)(r1 + 0); if r3 == 0 goto +1; " store \
+			     ::: "r1", "r2", "r3", "memory");			\
+	}
+
+JOIN_STORE(join_imm, __arg_untrusted, "r1 = r2; *(u32 *)(r1 + 0) = 1")
+JOIN_STORE(join_reg, __arg_untrusted, "r2 = r1; *(u32 *)(r2 + 0) = r3")
+JOIN_STORE(join_nullable, __arg_trusted __arg_nullable, "r1 = r2; *(u32 *)(r1 + 0) = 1")
+JOIN_STORE(join_nullable_reg, __arg_trusted __arg_nullable, "r2 = r1; *(u32 *)(r2 + 0) = r3")
 
 char _license[] SEC("license") = "GPL";

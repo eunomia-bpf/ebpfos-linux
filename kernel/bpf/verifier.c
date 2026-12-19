@@ -23986,6 +23986,18 @@ static int adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 
 	if (BPF_SRC(insn->code) == BPF_X) {
 		if (src_reg->type != SCALAR_VALUE) {
+			/* A sum or union of address bits identifies neither
+			 * object. In particular, a nonzero OR proves nothing
+			 * about either nullable input. A scalar minus an
+			 * address is likewise just an integer.
+			 */
+			if (!alu32 && can_project_address(env, src_reg) &&
+			    (((opcode == BPF_OR || opcode == BPF_ADD) &&
+			      can_project_address(env, dst_reg)) ||
+			     (opcode == BPF_SUB && dst_reg->type == SCALAR_VALUE))) {
+				mark_reg_unknown(env, regs, insn->dst_reg);
+				return 0;
+			}
 			if (dst_reg->type != SCALAR_VALUE) {
 				/* Combining two pointers by any ALU op yields
 				 * an arbitrary scalar. Disallow all math except
@@ -26524,6 +26536,23 @@ static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type typ
 		 */
 		*prev_type = type;
 	} else if (reg_type_mismatch(type, *prev_type)) {
+		const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+		const u32 qualifiers = PTR_TRUSTED | PTR_UNTRUSTED | PTR_MAYBE_NULL;
+
+		/* The saved types precede check_mem_access(). Both paths
+		 * passed it independently, even if a destination entered
+		 * the check as nullable. Plain BTF stores need no fixup.
+		 * Retain possible nullness in the instruction metadata.
+		 */
+		if (is_livepatch_component(env) && BPF_MODE(insn->code) == BPF_MEM &&
+		    (BPF_CLASS(insn->code) == BPF_ST || BPF_CLASS(insn->code) == BPF_STX) &&
+		    (type & ~qualifiers) == PTR_TO_BTF_ID &&
+		    (*prev_type & ~qualifiers) == PTR_TO_BTF_ID) {
+			*prev_type = PTR_TO_BTF_ID | PTR_UNTRUSTED |
+				     ((*prev_type | type) & PTR_MAYBE_NULL);
+			return 0;
+		}
+
 		/* Abuser program is trying to use the same insn
 		 * dst_reg = *(u32*) (src_reg + off)
 		 * with different pointer types:
