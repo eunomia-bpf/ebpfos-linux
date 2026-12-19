@@ -188,13 +188,14 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 		     ::: "r0", "r3", "memory");
 }
 
-/* Load only. Vary the source width independently of the ALU width. */
+/* Load only. Check both inputs before varying the load and ALU widths. */
 #define WORD_SOURCE(name, width, op)						\
 	SEC("?component/double_rq_lock")					\
-	NATIVE void name(struct rq *a __arg_trusted, __u64 *word __arg_nonnull READ_ONLY) \
+	NATIVE void name(__u32 *index, __u64 *word)				\
 	{									\
-		asm volatile("r1 = *(u32 *)(r1 + 0); r2 = *(" #width " *)(r2 + 0); " \
-			     op "; r0 = *(u32 *)(r1 + 0)"			\
+		asm volatile("if r1 == 0 goto 1f; if r2 == 0 goto 1f; "		\
+			     "r1 = *(u32 *)(r1 + 0); r2 = *(" #width " *)(r2 + 0); " \
+			     op "; r0 = *(u32 *)(r1 + 0); 1:"			\
 			     ::: "r0", "r1", "r2", "memory");			\
 	}
 
