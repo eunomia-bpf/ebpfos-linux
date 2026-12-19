@@ -650,6 +650,67 @@ out:
 	test_global_func_record__destroy(skel);
 }
 
+static void check_projection(const char *name, bool safe, const char *reason)
+{
+	struct test_global_func_record *skel;
+	struct bpf_program *prog;
+	char log[65536] = {};
+	int err;
+
+	skel = test_global_func_record__open();
+	if (!ASSERT_OK_PTR(skel, "open"))
+		return;
+	prog = bpf_object__find_program_by_name(skel->obj, name);
+	if (!ASSERT_OK_PTR(prog, name) ||
+	    !ASSERT_OK(bpf_program__set_autoload(skel->progs.set_next_task_fair, false), "disable") ||
+	    !ASSERT_OK(bpf_program__set_autoload(prog, true), "enable") ||
+	    !ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
+	    !ASSERT_OK(bpf_program__set_attach_target(prog, 0, "double_rq_lock"), "target") ||
+	    !ASSERT_OK(bpf_program__set_log_buf(prog, log, sizeof(log)), "log") ||
+	    !ASSERT_OK(bpf_program__set_log_level(prog, 2), "log level"))
+		goto out;
+	if (safe && !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
+		goto out;
+
+	err = test_global_func_record__load(skel);
+	if (reason) {
+		ASSERT_ERR(err, name);
+		ASSERT_HAS_SUBSTR(log, reason, name);
+	} else {
+		ASSERT_OK(err, name);
+	}
+out:
+	test_global_func_record__destroy(skel);
+}
+
+static void subtest_address_projections(bool safe)
+{
+	static const struct {
+		const char *name, *read, *denial;
+	} cases[] = {
+		{ "mixed_spill", "mixed_spill_read", "invalid size of register spill" },
+		{ "word_spill", "word_spill_read", "invalid size of register spill" },
+		{ "word_alu", "word_alu_read", "32-bit pointer arithmetic prohibited" },
+		{ "variable_mask", "variable_mask_read", "bitwise operator |= on pointer prohibited" },
+		{ "address_product", "address_product_read", "pointer arithmetic with *= operator prohibited" },
+		{ "address_shift", "address_shift_read", "pointer arithmetic with >>= operator prohibited" },
+		{ "address_sum", "address_sum_read", "register with unbounded min value" },
+		{ "reverse_sum", "reverse_sum_read", "register with unbounded min value" },
+		{ "address_delta", "address_delta_read", "pointer and 536870912 is not allowed" },
+		{ "negative_offset", "negative_offset_read", "pointer and -536870912 is not allowed" },
+	};
+
+	check_projection("store_pointer", safe, safe ? "cannot write into rdonly_mem" : NULL);
+	check_projection("store_scalar", safe, safe ? "cannot write into rdonly_mem" :
+			 "R3 invalid mem access 'scalar'");
+	check_projection("intact_spill", safe, NULL);
+	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+		check_projection(cases[i].name, safe, safe ? cases[i].denial : NULL);
+		check_projection(cases[i].read, safe,
+				 safe ? cases[i].denial : "invalid mem access 'scalar'");
+	}
+}
+
 void test_test_global_funcs(void)
 {
 	RUN_TESTS(test_global_func1);
@@ -672,6 +733,10 @@ void test_test_global_funcs(void)
 	RUN_TESTS(test_global_func_deep_stack);
 	RUN_TESTS(test_global_func_ctx_args);
 
+	if (test__start_subtest("safe_address_projections"))
+		subtest_address_projections(true);
+	if (test__start_subtest("livepatch_address_projections"))
+		subtest_address_projections(false);
 	if (test__start_subtest("safe_scalar_output"))
 		subtest_scalar_output(true);
 	if (test__start_subtest("livepatch_scalar_output"))
