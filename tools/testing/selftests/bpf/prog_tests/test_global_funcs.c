@@ -698,8 +698,18 @@ static void subtest_address_projections(bool safe)
 		{ "reverse_sum", "reverse_sum_read", "register with unbounded min value" },
 		{ "address_delta", "address_delta_read", "pointer and 536870912 is not allowed" },
 		{ "negative_offset", "negative_offset_read", "pointer and -536870912 is not allowed" },
+		{ "address_union", "address_union_read", "pointer |= pointer prohibited" },
+		{ "two_addresses", "two_addresses_read", "pointer += pointer prohibited" },
+		{ "reverse_delta", "reverse_delta_read", "tried to subtract pointer from scalar" },
 	};
 
+	check_projection("join_imm", safe, safe ? "write to non-allowlisted shared field" : NULL);
+	check_projection("join_reg", safe, safe ? "write to non-allowlisted shared field" : NULL);
+	check_projection("join_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("join_nullable_reg", safe, safe ? "write to non-allowlisted shared field" :
+			 "invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("nullable_union", safe, safe ? "pointer |= pointer prohibited" :
+			 "invalid mem access 'trusted_ptr_or_null_'");
 	check_projection("store_pointer", safe, safe ? "cannot write into rdonly_mem" : NULL);
 	check_projection("store_scalar", safe, safe ? "cannot write into rdonly_mem" :
 			 "R3 invalid mem access 'scalar'");
