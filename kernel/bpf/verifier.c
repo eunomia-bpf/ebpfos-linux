@@ -11473,6 +11473,24 @@ static bool resident_cpu_displacement(struct bpf_verifier_env *env,
 	       env->insn_aux_data[pc - 3].btf_var.resident_var;
 }
 
+/* A probe supplies bits (zero on fault), never a non-NULL or lifetime
+ * proof. Limit it to a fixed read within the resident record layout.
+ */
+static bool livepatch_nullable_load(struct bpf_verifier_env *env,
+				    const struct bpf_reg_state *reg, int off, int size)
+{
+	const struct btf_type *type;
+
+	if (reg->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL) ||
+	    !is_livepatch_component(env) || !env->allow_ptr_leaks ||
+	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
+	    reg->ref_obj_id || off < 0 || !tnum_equals_const(reg->var_off, 0))
+		return false;
+
+	type = btf_type_by_id(reg->btf, reg->btf_id);
+	return type && btf_type_is_struct(type) && off + size <= type->size;
+}
+
 static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regno,
 			    int off, int bpf_size, enum bpf_access_type t,
 			    int value_regno, bool strict_alignment_once, bool is_ldsx,
@@ -11755,6 +11773,14 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		err = check_ptr_to_btf_access(env, regs, regno, off, size, t,
 					      value_regno, probe_read, probe_scalar,
 					      source_invariant, move);
+	} else if (t == BPF_READ && probe_scalar &&
+		   livepatch_nullable_load(env, reg, off, size)) {
+		/* Only LDX passes probe_scalar. Force the fault-handled fixup
+		 * even if another path reached this load with a checked base.
+		 */
+		env->insn_aux_data[insn_idx].probe_load = true;
+		note_probe_read_scope(env);
+		mark_reg_unknown(env, regs, value_regno);
 	} else if (reg->type == CONST_PTR_TO_MAP) {
 		err = check_ptr_to_map_access(env, regs, regno, off, size, t,
 					      value_regno);
