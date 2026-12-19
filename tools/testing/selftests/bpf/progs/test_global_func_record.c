@@ -201,6 +201,23 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 	PROJECTION(name, ops)				\
 	PROJECTION(name##_read, ops "; r0 = *(u32 *)(r1 + 0)")
 
+SEC("?component/double_rq_lock")
+__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
+void stack_or_nullable(struct rq *a __arg_trusted, struct rq *b __arg_trusted __arg_nullable)
+{
+	asm volatile("r3 = *(u32 *)(r1 + 0); if r3 == 0 goto +2; "
+		     "r2 = r10; r2 += -4; *(u32 *)(r2 + 0) = r3"
+		     ::: "r2", "r3", "memory");
+}
+
+/* The shared access sees both a local slot and a typed object. */
+PROJECTION(stack_or_object, "*(u32 *)(r10 - 4) = 0; r3 = *(u32 *)(r1 + 0); "
+			    "if r3 == 0 goto +2; r2 = r10; r2 += -4; r0 = *(u32 *)(r2 + 0)")
+PROJECTION(object_or_stack, "r3 = *(u32 *)(r1 + 0); r2 = r10; r2 += -4; "
+			    "if r3 == 0 goto +1; r2 = r1; *(u32 *)(r2 + 0) = r3")
+PROJECTION(object_or_oob, "r3 = *(u32 *)(r1 + 0); r2 = r10; "
+			  "if r3 == 0 goto +1; r2 = r1; r0 = *(u32 *)(r2 + 0)")
+
 PROJECTION_PAIR(mixed_spill, "*(u64 *)(r10 - 8) = r1; *(u16 *)(r10 - 8) = r2; "
 			    "r1 = *(u64 *)(r10 - 8)")
 PROJECTION_PAIR(word_spill, "*(u32 *)(r10 - 4) = r1; r1 = *(u32 *)(r10 - 4)")
