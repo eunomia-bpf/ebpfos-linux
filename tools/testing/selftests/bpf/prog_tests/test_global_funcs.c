@@ -705,6 +705,9 @@ static void subtest_address_projections(bool safe)
 
 	check_projection("probe_field", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_alias", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_copy", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_adjusted", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_copy_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_atomic", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_then_store", safe, "untrusted_ptr_or_null_");

@@ -327,6 +327,9 @@ WORD_SOURCE(word_trunc_last, u64, "if r1 == 1 goto +1; goto +1; w2 = w2; r1 += r
 
 NULLABLE_READ(probe_field, "r0 = *(u32 *)(r1 + %[state])")
 NULLABLE_READ(probe_alias, "r1 = *(u64 *)(r1 + 0)")
+NULLABLE_READ(probe_copy, "r2 = r1; r0 = *(u32 *)(r2 + %[state])")
+NULLABLE_READ(probe_adjusted, "r1 += 32760; r0 = *(u32 *)(r1 + 0)")
+NULLABLE_READ(probe_copy_store, "r2 = r1; r0 = *(u32 *)(r2 + %[state]); *(u32 *)(r1 + %[state]) = r0")
 NULLABLE_READ(probe_store, "*(u32 *)(r1 + %[state]) = 1")
 NULLABLE_READ(probe_atomic, "r2 = 1; lock *(u32 *)(r1 + %[state]) += r2")
 NULLABLE_READ(probe_then_store, "r0 = *(u32 *)(r1 + %[state]); *(u32 *)(r1 + %[state]) = r0")
