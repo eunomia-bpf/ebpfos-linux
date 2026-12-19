@@ -728,6 +728,9 @@ static void subtest_address_projections(bool safe)
 	check_projection("cpu_stack_copy", safe, safe ? "access outside native stack region" : NULL);
 	check_projection("cpu_spill_offset", safe, safe ? "access outside native stack region" :
 			 "invalid mem access 'scalar'");
+	check_projection("cpu_mask_four", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_mask_eight", safe, safe ? "register with unbounded min value" :
+			 "invalid variable offset");
 	check_projection("cpu_index_last", safe, safe ? "verified -> unverified" : NULL);
 	check_projection("cpu_index_past", safe, safe ? "verified -> unverified" :
 			 "invalid variable offset");

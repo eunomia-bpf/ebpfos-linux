@@ -257,11 +257,11 @@ NATIVE void cpu_test_sum(struct rq *a, struct rq *b)
 }
 
 /* Load only. Keep the signed failure path and the array endpoint distinct. */
-#define CPU_ARRAY(name, check, delta)						\
+#define CPU_ARRAY_FROM(name, input, check, delta)				\
 	SEC("?component/double_rq_lock")						\
 	NATIVE void name(struct rq *a, struct rq *b)				\
 	{									\
-		int index = perf_swevent_get_recursion_context();		\
+		int index = (input);						\
 		struct __percpu_layout___local *area = bpf_this_cpu_ptr(&__percpu_area); \
 		unsigned long off = __builtin_preserve_field_info(area->this_cpu_off, 0); \
 		unsigned long start = __builtin_preserve_field_info(area->__perf_regs, 0); \
@@ -278,6 +278,12 @@ NATIVE void cpu_test_sum(struct rq *a, struct rq *b)
 			     : "r1", "r2", "r3", "memory");			\
 	}
 
+/* A mask can prove the range without any resident call result. */
+CPU_ARRAY_FROM(cpu_mask_four, a ? a->nr_running : 0, "w1 &= 3; ", sizeof(struct pt_regs) - 8)
+CPU_ARRAY_FROM(cpu_mask_eight, a ? a->nr_running : 0, "w1 &= 7; ", sizeof(struct pt_regs) - 8)
+
+#define CPU_ARRAY(name, check, delta)						\
+	CPU_ARRAY_FROM(name, perf_swevent_get_recursion_context(), check, delta)
 CPU_ARRAY(cpu_index_last, "if w1 s< 0 goto 1f; ", sizeof(struct pt_regs) - 8)
 CPU_ARRAY(cpu_index_past, "if w1 s< 0 goto 1f; ", sizeof(struct pt_regs))
 CPU_ARRAY(cpu_index_before, "if w1 s< 0 goto 1f; ", -8)
@@ -285,6 +291,7 @@ CPU_ARRAY(cpu_index_unaligned, "if w1 s< 0 goto 1f; ", 4)
 CPU_ARRAY(cpu_index_scaled, "if w1 s< 0 goto 1f; w1 <<= 1; ", 0)
 CPU_ARRAY(cpu_index_negative, "", 0)
 #undef CPU_ARRAY
+#undef CPU_ARRAY_FROM
 
 /* Load only. Check both inputs before varying the load and ALU widths. */
 #define WORD_SOURCE(name, width, op)						\
