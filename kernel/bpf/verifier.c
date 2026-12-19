@@ -10521,6 +10521,31 @@ static bool resident_pointer_load(struct bpf_verifier_env *env,
 	return true;
 }
 
+/* A full load of the current CPU displacement followed by an add to
+ * the template is the address calculation performed by this_cpu_ptr().
+ * Only record the displacement for the immediately consuming add.
+ */
+static bool livepatch_cpu_offset(struct bpf_verifier_env *env,
+				 const struct bpf_reg_state *source, int dst)
+{
+#if defined(CONFIG_X86_64) && defined(CONFIG_SMP)
+	const struct bpf_insn *load = &env->prog->insnsi[env->insn_idx];
+	unsigned long offset = (unsigned long)&this_cpu_off - (unsigned long)__per_cpu_start;
+
+	return source->resident_path == RESIDENT_INSTANCE && is_livepatch_component(env) &&
+	       source->type == PTR_TO_BTF_ID && source->btf == btf_vmlinux &&
+	       !env->cur_state->speculative && tnum_is_const(source->var_off) &&
+	       source->var_off.value <= INT_MAX && (s64)source->var_off.value + load->off == offset &&
+	       load->code == (BPF_LDX | BPF_MEM | BPF_DW) && load->dst_reg == dst &&
+	       env->insn_idx + 1 < env->prog->len &&
+	       load[1].code == (BPF_ALU64 | BPF_ADD | BPF_X) &&
+	       (load[1].dst_reg == dst || load[1].src_reg == dst) &&
+	       !bpf_is_jmp_point(env, env->insn_idx + 1);
+#else
+	return false;
+#endif
+}
+
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs,
 				   int regno, int off, int size,
@@ -10957,6 +10982,9 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 					       &regs[value_regno], stored_max);
 			if (!array_access && !outside_field_view)
 				resident_cpu_index(env, &source, off, size, &regs[value_regno]);
+			if (atype == BPF_READ && !outside_field_view && !array_access &&
+			    livepatch_cpu_offset(env, &source, value_regno))
+				regs[value_regno].resident_path = RESIDENT_CPU_OFFSET;
 			/* A full-word read of kernel memory is an address the
 			 * kernel supplies; a compiled definition may dereference
 			 * it, as the native function did.
@@ -17889,6 +17917,12 @@ ordinary_helper:
 		struct bpf_reg_state *reg = &regs[BPF_REG_1];
 		const struct btf_type *type;
 
+		if (IS_ENABLED(CONFIG_X86_64) && IS_ENABLED(CONFIG_SMP) &&
+		    func_id == BPF_FUNC_this_cpu_ptr && is_livepatch_component(env) &&
+		    reg->resident_path == RESIDENT_TEMPLATE && reg->btf == btf_vmlinux &&
+		    reg->type == (PTR_TO_BTF_ID | MEM_PERCPU) && tnum_equals_const(reg->var_off, 0))
+			cpu_instance = true;
+
 		if (env->prog->aux->ebpfos_component &&
 		    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
 			/* The template spans every possible CPU. per_cpu_ptr
@@ -23944,6 +23978,33 @@ static int adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 	else
 		src_reg = NULL;
 
+	/* Consume the displacement on this instruction even if the other
+	 * operand fails the template check. It cannot survive a different
+	 * addition, a spill or an intervening branch.
+	 */
+	if (!alu32 && opcode == BPF_ADD && src_reg &&
+	    (dst_reg->resident_path == RESIDENT_CPU_OFFSET ||
+	     src_reg->resident_path == RESIDENT_CPU_OFFSET)) {
+		struct bpf_reg_state *offset = dst_reg->resident_path == RESIDENT_CPU_OFFSET ?
+					       dst_reg : src_reg;
+		const struct bpf_reg_state *base = offset == dst_reg ? src_reg : dst_reg;
+
+		offset->resident_path = RESIDENT_NONE;
+		if (offset->type == SCALAR_VALUE && base->resident_path == RESIDENT_TEMPLATE &&
+		    base->type == (PTR_TO_BTF_ID | MEM_PERCPU) && base->btf == btf_vmlinux &&
+		    can_project_address(env, base) && tnum_is_const(base->var_off) &&
+		    base->var_off.value < btf_type_by_id(base->btf, base->btf_id)->size) {
+			err = mark_chain_precision(env, offset - regs);
+			if (err)
+				return err;
+			if (dst_reg != base)
+				copy_register_state(dst_reg, base);
+			dst_reg->type = PTR_TO_BTF_ID;
+			dst_reg->resident_path = RESIDENT_NONE;
+			return 0;
+		}
+	}
+
 	/* Case where at least one operand is an arena. */
 	if (dst_reg->type == PTR_TO_ARENA || (src_reg && src_reg->type == PTR_TO_ARENA)) {
 		struct bpf_insn_aux_data *aux = cur_aux(env);
@@ -27373,7 +27434,9 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 	    env->prog->aux->safety_policy == BPF_POLICY_SAFE && bpf_native_func_entry(env->prog))
 		aux->btf_var.resident_var = true;
 #ifdef CONFIG_SMP
-	if (aux->btf_var.resident_var && percpu && addr == (unsigned long)__per_cpu_start &&
+	if ((aux->btf_var.resident_var || (!source_btf && btf == btf_vmlinux &&
+					   is_livepatch_component(env))) &&
+	    percpu && addr == (unsigned long)__per_cpu_start &&
 	    type && type == ebpfos_percpu_layout(btf, id))
 		aux->btf_var.cpu_template = true;
 #endif

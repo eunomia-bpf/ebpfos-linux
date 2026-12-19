@@ -703,6 +703,22 @@ static void subtest_address_projections(bool safe)
 		{ "reverse_delta", "reverse_delta_read", "tried to subtract pointer from scalar" },
 	};
 
+	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
+	check_projection("cpu_reverse", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_narrow", safe, safe ? "access outside verified __percpu_layout object" :
+			 "invalid variable offset");
+	check_projection("cpu_modified", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
+	check_projection("cpu_reused", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
+	check_projection("cpu_last_byte", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_one_past", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
+	check_projection("cpu_join_load", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_join_add", safe, safe ? "register with unbounded min value" :
+			 "invalid mem access 'scalar'");
 	check_projection("join_imm", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("join_reg", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("join_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
