@@ -703,6 +703,15 @@ static void subtest_address_projections(bool safe)
 		{ "reverse_delta", "reverse_delta_read", "tried to subtract pointer from scalar" },
 	};
 
+	check_projection("probe_field", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_alias", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_store", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_atomic", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_then_store", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_as_ptr", safe, safe ? "untrusted_ptr_or_null_" :
+			 "invalid mem access 'scalar'");
+	check_projection("probe_before", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_past", safe, "untrusted_ptr_or_null_");
 	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");

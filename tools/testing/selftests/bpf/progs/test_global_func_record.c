@@ -314,6 +314,27 @@ WORD_SOURCE(word_both_paths, u64, "if r1 == 1 goto +1; r2 += 8; r1 += r2")
 WORD_SOURCE(word_trunc_first, u64, "if r1 == 1 goto +1; w2 = w2; r1 += r2")
 WORD_SOURCE(word_trunc_last, u64, "if r1 == 1 goto +1; goto +1; w2 = w2; r1 += r2")
 
+/* A read of rq->idle must leave the nullable base unchanged. */
+#define NULLABLE_READ(name, ops)							\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(struct rq *a __arg_trusted, struct rq *b)			\
+	{										\
+		asm volatile("r1 = *(u64 *)(r1 + %[idle]); " ops			\
+			     :: [idle] "i" (__builtin_offsetof(struct rq, idle)),	\
+				[state] "i" (__builtin_offsetof(struct task_struct, __state))	\
+			     : "r0", "r1", "r2", "memory");				\
+	}
+
+NULLABLE_READ(probe_field, "r0 = *(u32 *)(r1 + %[state])")
+NULLABLE_READ(probe_alias, "r1 = *(u64 *)(r1 + 0)")
+NULLABLE_READ(probe_store, "*(u32 *)(r1 + %[state]) = 1")
+NULLABLE_READ(probe_atomic, "r2 = 1; lock *(u32 *)(r1 + %[state]) += r2")
+NULLABLE_READ(probe_then_store, "r0 = *(u32 *)(r1 + %[state]); *(u32 *)(r1 + %[state]) = r0")
+NULLABLE_READ(probe_as_ptr, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
+NULLABLE_READ(probe_before, "r0 = *(u32 *)(r1 - 4)")
+NULLABLE_READ(probe_past, "r0 = *(u32 *)(r1 + 32760)")
+#undef NULLABLE_READ
+
 /* Load only. Each pair differs by a single use of the result as a pointer. */
 #define PROJECTION(name, ops)							\
 	SEC("?component/double_rq_lock")					\
