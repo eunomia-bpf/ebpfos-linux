@@ -235,6 +235,24 @@ CPU_SUM(cpu_reload, "r3 = *(u64 *)(r3 + 0); *(u64 *)(r10 -8) = r3; "
 #undef CPU_SUM
 #undef CPU_SUM_AT
 
+/* Testing the sum must leave the original CPU displacement intact. */
+SEC("?component/double_rq_lock")
+NATIVE void cpu_test_sum(struct rq *a, struct rq *b)
+{
+	struct __percpu_layout___local *area = bpf_this_cpu_ptr(&__percpu_area);
+	unsigned long off = __builtin_preserve_field_info(area->this_cpu_off, 0);
+
+	if (!a)
+		return;
+	asm volatile("r2 = %[base]; r3 = %[area]; r3 += %[off]; "
+		     "r3 = *(u64 *)(r3 + 0); r0 = r3; r0 += %[ptr]; "
+		     "if r0 == 0 goto 1f; r2 += r3; r2 += %[off]; "
+		     "r0 = *(u64 *)(r2 + 0); 1:"
+		     :: [base] "r" (&__percpu_area), [area] "r" (area),
+			[off] "r" (off), [ptr] "r" (a->idle)
+		     : "r0", "r2", "r3", "memory");
+}
+
 /* Load only. Keep the signed failure path and the array endpoint distinct. */
 #define CPU_ARRAY(name, check, delta)						\
 	SEC("?component/double_rq_lock")						\

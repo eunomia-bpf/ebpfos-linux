@@ -720,6 +720,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("cpu_join_add", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
 	check_projection("cpu_delayed", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_test_sum", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_overwrite", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
 	check_projection("cpu_reload", safe, safe ? "access outside native stack region" :
