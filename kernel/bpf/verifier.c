@@ -10715,7 +10715,17 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			verbose(env, "safe policy: write to non-allowlisted global\n");
 			return -EACCES;
 		}
-		return check_btf_global_access(env, regs, regno, off, size, atype, value_regno);
+		ret = check_btf_global_access(env, regs, regno, off, size, atype, value_regno);
+		/* A full pointer cell at the start of a vmlinux VAR uses the
+		 * same pointee layout as a field. The load may replace its base.
+		 */
+		if (!ret && atype == BPF_READ && value_regno >= 0 &&
+		    is_livepatch_component(env) && source.btf == btf_vmlinux &&
+		    source.type == (PTR_TO_BTF_ID | PTR_TRUSTED | MEM_RDONLY) &&
+		    !off && tnum_equals_const(source.var_off, 0) && size == sizeof(void *) &&
+		    regs[value_regno].type == (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL))
+			regs[value_regno].nullable_field = true;
+		return ret;
 	}
 
 	if (atype == BPF_READ && value_regno >= 0) {
