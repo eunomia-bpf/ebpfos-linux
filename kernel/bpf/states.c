@@ -554,7 +554,8 @@ static bool regsafe(struct bpf_verifier_env *env, struct bpf_reg_state *rold,
 	if (rold->resident_path != rcur->resident_path ||
 	    (rold->resident_path == RESIDENT_CPU_OFFSET &&
 	     rold->resident_load != rcur->resident_load) ||
-	    rold->address_word != rcur->address_word)
+	    rold->address_word != rcur->address_word ||
+	    rold->nullable_field != rcur->nullable_field)
 		return false;
 	if (!check_ids(rold->mem_size_id, rcur->mem_size_id, idmap))
 		return false;

@@ -11506,7 +11506,8 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 		   reg->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL)) {
 		return false;
 	}
-	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
+	if (reg->smin_value || reg->smax_value ||
+	    !is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
 	    reg->ref_obj_id || off < 0 || !tnum_equals_const(reg->var_off, 0))
 		return false;
@@ -28601,7 +28602,8 @@ static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux)
  * one. Match the physical argument too, including any hidden result.
  */
 static bool livepatch_input_window(struct bpf_verifier_env *env, u32 index,
-				   const struct bpf_native_arg *arg, u32 bytes, u32 record_id)
+				   const struct bpf_native_arg *arg,
+				   const struct bpf_reg_state *reg)
 {
 	const struct bpf_prog_aux *aux = env->prog->aux;
 	const struct btf_type *proto, *ptr, *record;
@@ -28628,9 +28630,13 @@ static bool livepatch_input_window(struct bpf_verifier_env *env, u32 index,
 	/* A typed input must name the resident record itself. A byte
 	 * window instead supplies only a smaller bound on the same slot.
 	 */
-	if (record_id ? record != btf_type_by_id(btf_vmlinux, record_id) :
-			!bytes || bytes > record->size)
+	if (reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)) {
+		if (reg->btf != btf_vmlinux || record != btf_type_by_id(reg->btf, reg->btf_id))
+			return false;
+	} else if (reg->type != (PTR_TO_MEM | PTR_MAYBE_NULL) ||
+		   !reg->mem_size || reg->mem_size > record->size) {
 		return false;
+	}
 
 	if (bpf_native_abi_plan(btf_vmlinux, proto, &abi, false) ||
 	    index + abi.result_buffer >= abi.nr_args)
@@ -29112,10 +29118,6 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 					      MEM_USER | MEM_PERCPU);
 				mark_reg_known_zero(env, regs, i);
 				reg->mem_size = arg->mem_size;
-				if (!subprog && reg->type == (PTR_TO_MEM | PTR_MAYBE_NULL) &&
-				    !arg->mem_size_reg &&
-				    livepatch_input_window(env, ai, location, reg->mem_size, 0))
-					reg->resident_path = RESIDENT_INPUT_WINDOW;
 				if (arg->arg_type & PTR_MAYBE_NULL)
 					reg->id = ++env->id_gen;
 			} else if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID) {
@@ -29134,10 +29136,6 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 					reg->type = (reg->type & ~BPF_BASE_TYPE_MASK) | PTR_TO_BTF_FUNC;
 				if (arg->has_btf_offset)
 					___mark_reg_known(reg, arg->btf_offset);
-				if (!subprog && !arg->has_btf_offset && reg->btf == btf_vmlinux &&
-				    reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL) &&
-				    livepatch_input_window(env, ai, location, 0, reg->btf_id))
-					reg->resident_path = RESIDENT_INPUT_WINDOW;
 				reg->id = ++env->id_gen;
 			} else if (base_type(arg->arg_type) == ARG_PTR_TO_ARENA) {
 				/* caller can pass either PTR_TO_ARENA or SCALAR */
@@ -29150,6 +29148,9 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			}
 			if (!subprog && (base_type(arg->arg_type) == ARG_PTR_TO_MEM ||
 					 base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID)) {
+				if (!arg->mem_size_reg && !arg->has_btf_offset &&
+				    livepatch_input_window(env, ai, location, reg))
+					reg->resident_path = RESIDENT_INPUT_WINDOW;
 				ret = ebpfos_check_entry_arg(env, ai, -1, arg, reg, &records);
 				if (ret)
 					goto out;
