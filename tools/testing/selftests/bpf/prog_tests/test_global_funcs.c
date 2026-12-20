@@ -705,6 +705,14 @@ static void subtest_address_projections(bool safe)
 		{ "reverse_delta", "reverse_delta_read", "tried to subtract pointer from scalar" },
 	};
 
+	check_projection("typed_last", safe, safe ? "trusted_ptr_or_null_" : NULL);
+	check_projection("typed_cross", safe, "trusted_ptr_or_null_");
+	check_projection("typed_other", safe, safe ? "safe policy:" : "trusted_ptr_or_null_");
+	check_projection("typed_adjust", safe, "trusted_ptr_or_null_");
+	check_projection("typed_store", safe, "trusted_ptr_or_null_");
+	check_projection("typed_atomic", safe, "trusted_ptr_or_null_");
+	check_projection("typed_chain", safe, safe ? "trusted_ptr_or_null_" :
+			 "R2 invalid mem access 'scalar'");
 	check_projection("probe_field", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_alias", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_copy", safe, safe ? "untrusted_ptr_or_null_" : NULL);

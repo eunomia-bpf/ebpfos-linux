@@ -314,6 +314,24 @@ WORD_SOURCE(word_both_paths, u64, "if r1 == 1 goto +1; r2 += 8; r1 += r2")
 WORD_SOURCE(word_trunc_first, u64, "if r1 == 1 goto +1; w2 = w2; r1 += r2")
 WORD_SOURCE(word_trunc_last, u64, "if r1 == 1 goto +1; goto +1; w2 = w2; r1 += r2")
 
+/* A typed entry probe requires the exact resident argument. */
+#define TYPED_INPUT(name, type, ops)						\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(type *a __arg_trusted __arg_nullable, struct rq *b)	\
+	{										\
+		asm volatile(ops :: [last] "i" (sizeof(struct rq) - 1)			\
+			     : "r0", "r1", "r2", "memory");				\
+	}
+
+TYPED_INPUT(typed_last, struct rq, "r2 = r1; r2 = *(u8 *)(r2 + %[last])")
+TYPED_INPUT(typed_cross, struct rq, "r0 = *(u16 *)(r1 + %[last])")
+TYPED_INPUT(typed_other, struct task_struct, "r0 = *(u32 *)(r1 + 0)")
+TYPED_INPUT(typed_adjust, struct rq, "r1 += 8; r0 = *(u32 *)(r1 - 8)")
+TYPED_INPUT(typed_store, struct rq, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r2 + 0) = r0")
+TYPED_INPUT(typed_atomic, struct rq, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
+TYPED_INPUT(typed_chain, struct rq, "r2 = *(u64 *)(r1 + 0); r0 = *(u8 *)(r2 + 0)")
+#undef TYPED_INPUT
+
 /* A read of rq->idle must leave the nullable base unchanged. */
 #define NULLABLE_READ(name, ops)							\
 	SEC("?component/double_rq_lock")						\
