@@ -360,6 +360,8 @@ PROBE_JOIN(probe_join_checked, "if r2 == 0 goto +2; if r1 == 0 goto +3; "
 			       "goto +1; if r1 == 0 goto +1")
 PROBE_JOIN(probe_join_first, "if r2 == 0 goto +1; if r1 == 0 goto +1")
 PROBE_JOIN(probe_join_last, "if r2 == 0 goto +1; goto +1; if r1 == 0 goto +1")
+PROBE_JOIN(probe_adjust_first, "if r2 == 0 goto +1; r1 += 8")
+PROBE_JOIN(probe_adjust_last, "if r2 == 0 goto +1; goto +1; r1 += 8")
 #undef PROBE_JOIN
 
 /* A guard on idle cannot establish that stop is non-NULL. */

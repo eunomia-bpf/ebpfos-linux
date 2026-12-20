@@ -11064,7 +11064,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		if (ret < 0)
 			return ret;
 		if (is_livepatch_component(env) && source.btf == btf_vmlinux &&
-		    size == sizeof(void *) && !outside_field_view &&
+		    size == sizeof(void *) && !array_access && !outside_field_view &&
 		    regs[value_regno].type == (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL))
 			regs[value_regno].nullable_field = true;
 		if (source.resident_path == RESIDENT_OWNER_CPU && !array_access &&
@@ -11118,7 +11118,11 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			 * "invalid mem access 'scalar'" rows read such a word
 			 * from a trusted field.
 			 */
+			/* A misaligned probe across fields can splice parts of
+			 * different values. Keep its bits scalar.
+			 */
 			if (atype == BPF_READ && size == BPF_REG_SIZE &&
+			    (!outside_field_view || IS_ALIGNED(off, BPF_REG_SIZE)) &&
 			    is_livepatch_component(env) &&
 			    (outside_field_view || probe_read ||
 			     (source.type & PTR_UNTRUSTED) ||
@@ -11495,7 +11499,7 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 {
 	const struct btf_type *type;
 
-	if (!reg->nullable_field ||
+	if (!reg->nullable_field || reg->smin_value || reg->smax_value ||
 	    reg->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL) ||
 	    !is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
