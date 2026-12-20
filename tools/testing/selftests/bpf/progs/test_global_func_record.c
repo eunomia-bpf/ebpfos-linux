@@ -357,6 +357,27 @@ GLOBAL_READ(global_store, u64, "r0 = *(u64 *)(r1 + 0); *(u64 *)(r1 + 0) = r0")
 GLOBAL_READ(global_past, u64, "r0 = *(u64 *)(r1 + 32760)")
 #undef GLOBAL_READ
 
+/* Load only. An indirect call must read its target, and the caller's
+ * return type alone cannot give a result pointer authority.
+ */
+SEC("?component/double_rq_lock")
+NATIVE void callx_unreadable(struct rq *a, struct rq *b)
+{
+	register void (*fn)(void) asm("r6");
+
+	asm volatile("" : "=r"(fn));
+	fn();
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void callx_unknown_result(struct rq *a, struct rq *b)
+{
+	struct rq *(*fn)(void) = (void *)a;
+
+	asm volatile("" : "+r"(fn));
+	asm volatile("r1 = *(u32 *)(%0 + 0);" :: "r"(fn()) : "r1");
+}
+
 /* Load only. Each pair differs by a single use of the result as a pointer. */
 #define PROJECTION(name, ops)							\
 	SEC("?component/double_rq_lock")					\
