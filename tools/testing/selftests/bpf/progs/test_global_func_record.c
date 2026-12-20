@@ -321,21 +321,25 @@ WORD_SOURCE(word_trunc_last, u64, "if r1 == 1 goto +1; goto +1; w2 = w2; r1 += r
 	{										\
 		asm volatile("r1 = *(u64 *)(r1 + %[idle]); " ops			\
 			     :: [idle] "i" (__builtin_offsetof(struct rq, idle)),	\
-				[state] "i" (__builtin_offsetof(struct task_struct, __state))	\
+				[state] "i" (__builtin_offsetof(struct task_struct, __state)),	\
+				[last] "i" (sizeof(struct task_struct) - 1),		\
+				[end] "i" (sizeof(struct task_struct))			\
 			     : "r0", "r1", "r2", "memory");				\
 	}
 
 NULLABLE_READ(probe_field, "r0 = *(u32 *)(r1 + %[state])")
 NULLABLE_READ(probe_alias, "r1 = *(u64 *)(r1 + 0)")
 NULLABLE_READ(probe_copy, "r2 = r1; r0 = *(u32 *)(r2 + %[state])")
-NULLABLE_READ(probe_adjusted, "r1 += 32760; r0 = *(u32 *)(r1 + 0)")
+NULLABLE_READ(probe_adjusted, "r1 += 8; r0 = *(u32 *)(r1 + 0)")
 NULLABLE_READ(probe_copy_store, "r2 = r1; r0 = *(u32 *)(r2 + %[state]); *(u32 *)(r1 + %[state]) = r0")
 NULLABLE_READ(probe_store, "*(u32 *)(r1 + %[state]) = 1")
 NULLABLE_READ(probe_atomic, "r2 = 1; lock *(u32 *)(r1 + %[state]) += r2")
 NULLABLE_READ(probe_then_store, "r0 = *(u32 *)(r1 + %[state]); *(u32 *)(r1 + %[state]) = r0")
 NULLABLE_READ(probe_as_ptr, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
 NULLABLE_READ(probe_before, "r0 = *(u32 *)(r1 - 4)")
-NULLABLE_READ(probe_past, "r0 = *(u32 *)(r1 + 32760)")
+NULLABLE_READ(probe_last, "r0 = *(u8 *)(r1 + %[last])")
+NULLABLE_READ(probe_cross, "r0 = *(u16 *)(r1 + %[last])")
+NULLABLE_READ(probe_past, "r0 = *(u8 *)(r1 + %[end])")
 #undef NULLABLE_READ
 
 extern struct kobject *kernel_kobj __ksym;
@@ -345,7 +349,9 @@ extern struct kobject *kernel_kobj __ksym;
 	NATIVE void name(struct rq *a, struct rq *b)				\
 	{									\
 		asm volatile("r1 = *(" #width " *)(%[cell] + 0); " ops		\
-			     :: [cell] "r" (&kernel_kobj)			\
+			     :: [cell] "r" (&kernel_kobj),			\
+				[last] "i" (sizeof(struct kobject) - 1),	\
+				[end] "i" (sizeof(struct kobject))		\
 			     : "r0", "r1", "memory");				\
 	}
 
@@ -354,7 +360,9 @@ GLOBAL_READ(global_partial, u32, "r0 = *(u64 *)(r1 + 0)")
 GLOBAL_READ(global_chain, u64, "r1 = *(u64 *)(r1 + 0); r0 = *(u64 *)(r1 + 0)")
 GLOBAL_READ(global_adjust, u64, "r1 += 8; r0 = *(u64 *)(r1 + 0)")
 GLOBAL_READ(global_store, u64, "r0 = *(u64 *)(r1 + 0); *(u64 *)(r1 + 0) = r0")
-GLOBAL_READ(global_past, u64, "r0 = *(u64 *)(r1 + 32760)")
+GLOBAL_READ(global_last, u64, "r0 = *(u8 *)(r1 + %[last])")
+GLOBAL_READ(global_cross, u64, "r0 = *(u16 *)(r1 + %[last])")
+GLOBAL_READ(global_past, u64, "r0 = *(u8 *)(r1 + %[end])")
 #undef GLOBAL_READ
 
 /* Load only. An indirect call must read its target, and the caller's
