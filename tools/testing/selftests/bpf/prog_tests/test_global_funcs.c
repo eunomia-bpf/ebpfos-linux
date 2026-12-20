@@ -719,6 +719,10 @@ static void subtest_address_projections(bool safe)
 	check_projection("typed_merge_last", safe, "R1 invalid mem access 'trusted_ptr_or_null_'");
 	check_projection("typed_sum_spill", safe, safe ? "pointer += pointer prohibited" :
 			 "R2 invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("typed_spill_guard", safe, NULL);
+	check_projection("typed_sum_guard", safe, safe ? "pointer += pointer prohibited" : NULL);
+	check_projection("typed_sum_other", safe, safe ? "pointer += pointer prohibited" :
+			 "R2 invalid mem access 'trusted_ptr_or_null_'");
 	check_projection("probe_field", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_alias", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_copy", safe, safe ? "untrusted_ptr_or_null_" : NULL);

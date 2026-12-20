@@ -338,15 +338,25 @@ TYPED_INPUT(typed_merge_last, struct rq, "r0 = r1; if r2 == 0 goto +1; goto +1; 
 	    "r0 = *(u32 *)(r1 + 0)")
 #undef TYPED_INPUT
 
-/* Adding two addresses must also invalidate the saved source's probe. */
-SEC("?component/double_rq_lock")
-__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
-void typed_sum_spill(struct rq *a __arg_trusted __arg_nullable,
-		     struct rq *b __arg_trusted __arg_nullable)
-{
-	asm volatile("*(u64 *)(r10 - 8) = r2; r1 += r2; r2 = *(u64 *)(r10 - 8); "
-		     "r0 = *(u32 *)(r2 + 0)" ::: "r0", "r1", "r2", "memory");
-}
+/* After combining addresses, only a guard on the saved input proves
+ * that the reloaded pointer is non-NULL.
+ */
+#define TYPED_SPILL(name, ops)							\
+	SEC("?component/double_rq_lock")						\
+	__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))				\
+	void name(struct rq *a __arg_trusted __arg_nullable,				\
+		  struct rq *b __arg_trusted __arg_nullable)				\
+	{										\
+		asm volatile("*(u64 *)(r10 - 8) = r2; " ops "; "				\
+			     "r2 = *(u64 *)(r10 - 8); r0 = *(u32 *)(r2 + 0)"		\
+			     ::: "r0", "r1", "r2", "memory");				\
+	}
+
+TYPED_SPILL(typed_sum_spill, "r1 += r2")
+TYPED_SPILL(typed_spill_guard, "if r2 == 0 goto +2")
+TYPED_SPILL(typed_sum_guard, "r0 = r1; r0 += r2; if r2 == 0 goto +2")
+TYPED_SPILL(typed_sum_other, "r0 = r1; r0 += r2; if r1 == 0 goto +2")
+#undef TYPED_SPILL
 
 /* A read of rq->idle must leave the nullable base unchanged. */
 #define NULLABLE_READ(name, ops)							\
