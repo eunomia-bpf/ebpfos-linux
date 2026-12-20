@@ -330,6 +330,7 @@ WORD_SOURCE(word_trunc_last, u64, "if r1 == 1 goto +1; goto +1; w2 = w2; r1 += r
 NULLABLE_READ(probe_field, "r0 = *(u32 *)(r1 + %[state])")
 NULLABLE_READ(probe_alias, "r1 = *(u64 *)(r1 + 0)")
 NULLABLE_READ(probe_copy, "r2 = r1; r0 = *(u32 *)(r2 + %[state])")
+NULLABLE_READ(probe_guard_copy, "r2 = r1; if r1 == 0 goto +1; r0 = *(u32 *)(r2 + %[state])")
 NULLABLE_READ(probe_adjusted, "r1 += 8; r0 = *(u32 *)(r1 + 0)")
 NULLABLE_READ(probe_copy_store, "r2 = r1; r0 = *(u32 *)(r2 + %[state]); *(u32 *)(r1 + %[state]) = r0")
 NULLABLE_READ(probe_store, "*(u32 *)(r1 + %[state]) = 1")
@@ -341,6 +342,18 @@ NULLABLE_READ(probe_last, "r0 = *(u8 *)(r1 + %[last])")
 NULLABLE_READ(probe_cross, "r0 = *(u16 *)(r1 + %[last])")
 NULLABLE_READ(probe_past, "r0 = *(u8 *)(r1 + %[end])")
 #undef NULLABLE_READ
+
+/* A guard on idle cannot establish that stop is non-NULL. */
+SEC("?component/double_rq_lock")
+NATIVE void probe_guard_other(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r2 = *(u64 *)(r1 + %[stop]); r1 = *(u64 *)(r1 + %[idle]); "
+		     "if r1 == 0 goto +1; r0 = *(u32 *)(r2 + %[state])"
+		     :: [stop] "i" (__builtin_offsetof(struct rq, stop)),
+			[idle] "i" (__builtin_offsetof(struct rq, idle)),
+			[state] "i" (__builtin_offsetof(struct task_struct, __state))
+		     : "r0", "r1", "r2", "memory");
+}
 
 extern struct kobject *kernel_kobj __ksym;
 
