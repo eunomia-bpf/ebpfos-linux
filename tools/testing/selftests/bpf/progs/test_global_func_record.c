@@ -309,6 +309,8 @@ CPU_ARRAY(cpu_index_negative, "", 0)
 
 TASK_ARRAY(array_byte, comm, 15, "*(u8 *)(r0 + %[slot]) = r1")
 TASK_ARRAY(array_zero, comm, 15, "*(u8 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_tail, comm, 7, "r0 += 8; *(u8 *)(r0 + %[slot]) = r1")
+TASK_ARRAY(array_tail_past, comm, 7, "r0 += 9; *(u8 *)(r0 + %[slot]) = r1")
 TASK_ARRAY(array_past, comm, 31, "*(u8 *)(r0 + %[slot]) = 0")
 TASK_ARRAY(array_before, comm, 15, "r0 -= 1; *(u8 *)(r0 + %[slot]) = 0")
 TASK_ARRAY(array_after, comm, 15, "r0 += 1; *(u8 *)(r0 + %[slot]) = 0")
