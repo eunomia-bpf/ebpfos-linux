@@ -13649,6 +13649,9 @@ static int check_reg_type_with_state(struct bpf_verifier_env *env,
 
 		if (type == expected)
 			goto found;
+		if (type == SCALAR_VALUE && compatible == &percpu_btf_ptr_types &&
+		    is_livepatch_address_word(env, reg))
+			goto found;
 	}
 
 	verbose(env, "R%d type=%s expected=", regno, reg_type_str(env, reg->type));
