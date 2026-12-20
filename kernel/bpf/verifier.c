@@ -20948,10 +20948,11 @@ static int check_native_function_call(struct bpf_verifier_env *env, struct btf *
 static int check_callx(struct bpf_verifier_env *env, const struct bpf_insn *insn)
 {
 	struct bpf_reg_state *regs = cur_regs(env), *target;
-	const struct btf_type *prototype, *declaration;
+	const struct btf_type *prototype = NULL, *declaration = NULL;
+	struct btf *btf = NULL;
 	int err;
 
-	if ((u32)insn->imm >= MAX_BPF_REG)
+	if ((u32)insn->imm >= MAX_BPF_REG || check_reg_arg(env, insn->imm, SRC_OP))
 		return -EINVAL;
 	target = &regs[insn->imm];
 	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
@@ -20962,11 +20963,17 @@ static int check_callx(struct bpf_verifier_env *env, const struct bpf_insn *insn
 		verbose(env, "safe policy: expected non-null typed kernel call target\n");
 		return -EACCES;
 	}
-	prototype = native_callable_proto(target->btf, target->btf_id, &declaration);
+	/* Only a function register carries callable BTF. Other register
+	 * types reuse the same union and supply no prototype facts.
+	 */
+	if (base_type(target->type) == PTR_TO_BTF_FUNC) {
+		btf = target->btf;
+		prototype = native_callable_proto(btf, target->btf_id, &declaration);
+	}
 	if (declaration) {
-		err = check_native_function_call(env, target->btf, prototype, declaration, NULL);
+		err = check_native_function_call(env, btf, prototype, declaration, NULL);
 	} else {
-		err = check_native_prototype_call(env, target->btf, prototype, false, NULL, NULL);
+		err = check_native_prototype_call(env, btf, prototype, false, NULL, NULL);
 	}
 	if (err)
 		return err;
