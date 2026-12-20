@@ -712,6 +712,9 @@ static void subtest_address_projections(bool safe)
 	check_projection("array_after", safe, "invalid variable offset");
 	check_projection("array_wide", safe, "invalid variable offset");
 	check_projection("array_record", safe, "invalid variable offset");
+	check_projection("array_pointer", safe, "invalid variable offset");
+	check_projection("array_shift_first", safe, "invalid variable offset");
+	check_projection("array_shift_last", safe, "invalid variable offset");
 	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");

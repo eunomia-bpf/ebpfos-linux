@@ -314,6 +314,11 @@ TASK_ARRAY(array_before, comm, 15, "r0 -= 1; *(u8 *)(r0 + %[slot]) = 0")
 TASK_ARRAY(array_after, comm, 15, "r0 += 1; *(u8 *)(r0 + %[slot]) = 0")
 TASK_ARRAY(array_wide, comm, 14, "*(u16 *)(r0 + %[slot]) = 0")
 TASK_ARRAY(array_record, pid_links, 16, "*(u64 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_pointer, comm, 15, "*(u8 *)(r0 + %[slot]) = r0")
+TASK_ARRAY(array_shift_first, comm, 15, "if w1 < 8 goto 1f; r0 += 1; "
+				      "1: *(u8 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_shift_last, comm, 15, "if w1 >= 8 goto 1f; goto 2f; "
+				     "1: r0 += 1; 2: *(u8 *)(r0 + %[slot]) = 0")
 #undef TASK_ARRAY
 
 /* Load only. Check both inputs before varying the load and ALU widths. */
