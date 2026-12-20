@@ -535,7 +535,8 @@ volatile unsigned int map_word;
 	void name(struct rq *a __arg_trusted, struct rq *b __arg_trusted)	\
 	{									\
 		asm volatile("r3 = *(u32 *)(r1 + 0); " ops			\
-			     :: [table] "r" (&word), [end] "i" (sizeof(struct rq)) \
+			     :: [table] "r" (&word), [end] "i" (sizeof(struct rq)), \
+				[idle] "i" (__builtin_offsetof(struct rq, idle)) \
 			     : "r0", "r1", "r2", "r3", "memory");		\
 	}
 
@@ -543,6 +544,13 @@ volatile unsigned int map_word;
 
 MAP_LOAD(map_first, "if r3 == 0 goto +1; r2 = %[table]")
 MAP_LOAD(map_last, "r2 = %[table]; if r3 == 0 goto +1; r2 = r1")
+/* A checked field may share the load. The map path cannot supply its guard. */
+MAP_LOAD(map_field_first, "r2 = *(u64 *)(r1 + %[idle]); if r2 == 0 goto +3; "
+			  "if r3 == 0 goto +1; r2 = %[table]")
+MAP_LOAD(map_field_last, "r1 = *(u64 *)(r1 + %[idle]); if r1 == 0 goto +4; "
+			 "r2 = %[table]; if r3 == 0 goto +1; r2 = r1")
+MAP_LOAD(map_nullable_first, "r2 = *(u64 *)(r1 + %[idle]); if r3 == 0 goto +1; r2 = %[table]")
+MAP_LOAD(map_nullable_last, "r2 = %[table]; if r3 == 0 goto +1; r2 = *(u64 *)(r1 + %[idle])")
 MAP_LOAD(map_past, "if r3 == 0 goto +2; r2 = %[table]; r2 += 256")
 MAP_LOAD(map_cross, "r2 = %[table]; r2 += 256; if r3 == 0 goto +1; r2 = r1")
 MAP_LOAD(map_record_range, "r0 = r3; r0 &= 1; r0 *= %[end]; r2 += r0; "

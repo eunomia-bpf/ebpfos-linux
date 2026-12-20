@@ -833,6 +833,12 @@ static void subtest_address_projections(bool safe)
 	check_projection("stack_or_object", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("map_first", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("map_last", safe, safe ? "same insn cannot be used" : NULL);
+	check_projection("map_field_first", safe, safe ? "same insn cannot be used" : NULL);
+	check_projection("map_field_last", safe, safe ? "same insn cannot be used" : NULL);
+	check_projection("map_nullable_first", safe, safe ? "untrusted_ptr_or_null_" :
+			 "same insn cannot be used");
+	check_projection("map_nullable_last", safe, safe ? "untrusted_ptr_or_null_" :
+			 "same insn cannot be used");
 	check_projection("map_past", safe, "invalid access to map value");
 	check_projection("map_cross", safe, "invalid access to map value");
 	check_projection("map_record_range", safe, safe ? "access outside verified rq object" :
