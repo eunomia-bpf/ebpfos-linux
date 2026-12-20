@@ -850,6 +850,22 @@ static void subtest_address_projections(bool safe)
 	check_projection("word_trunc_last", safe, "R1 invalid mem access 'scalar'");
 	check_projection("intact_spill", safe, NULL);
 	check_projection("stack_or_object", safe, safe ? "same insn cannot be used" : NULL);
+	check_projection("map_first", safe, safe ? "same insn cannot be used" : NULL);
+	check_projection("map_last", safe, safe ? "same insn cannot be used" : NULL);
+	check_projection("map_field_first", safe, safe ? "same insn cannot be used" : NULL);
+	check_projection("map_field_last", safe, safe ? "same insn cannot be used" : NULL);
+	check_projection("map_nullable_first", safe, safe ? "untrusted_ptr_or_null_" :
+			 "same insn cannot be used");
+	check_projection("map_nullable_last", safe, safe ? "untrusted_ptr_or_null_" :
+			 "same insn cannot be used");
+	check_projection("map_past", safe, "invalid access to map value");
+	check_projection("map_cross", safe, "invalid access to map value");
+	check_projection("map_record_range", safe, safe ? "access outside verified rq object" :
+			 "invalid variable offset");
+	check_projection("map_record_word", safe, safe ? "access outside verified rq object" :
+			 "R0 invalid mem access 'scalar'");
+	check_projection("map_store", safe, safe ? "write to non-allowlisted shared field" :
+			 "same insn cannot be used");
 	check_projection("object_or_stack", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("object_or_oob", safe, "invalid read from stack R2 off=0 size=4");
 	check_projection("stack_or_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
