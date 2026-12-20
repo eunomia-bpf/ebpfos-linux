@@ -7339,8 +7339,21 @@ static int check_stack_read_fixed_off(struct bpf_verifier_env *env,
 			}
 			return -EACCES;
 		}
-		if (dst_regno >= 0)
+		if (dst_regno >= 0) {
 			mark_reg_stack_read(env, reg_state, off, off + size, dst_regno);
+			/* A compiled definition stores a kernel address into a
+			 * stack out-parameter (the callee's pointer written as
+			 * SCALAR through the slot), then loads and dereferences
+			 * it. A full-word read from a written slot is that
+			 * address; the load is fault-handled like the native
+			 * one. Only livepatch may dereference it; no object
+			 * bounds, pointer type or write permission comes with it.
+			 */
+			if (size == BPF_REG_SIZE && is_livepatch_component(env) &&
+			    state->regs[dst_regno].type == SCALAR_VALUE &&
+			    !bpf_register_is_null(&state->regs[dst_regno]))
+				state->regs[dst_regno].address_word = true;
+		}
 		insn_flags = 0; /* we are not restoring spilled register */
 	}
 	if (insn_flags)
