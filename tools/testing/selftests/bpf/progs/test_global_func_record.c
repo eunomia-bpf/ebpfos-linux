@@ -397,6 +397,8 @@ TYPED_SPILL(typed_sum_other, "r0 = r1; r0 += r2; if r1 == 0 goto +2")
 			     :: [inode] "i" (__builtin_offsetof(struct file, f_inode)), \
 				[sb] "i" (__builtin_offsetof(struct inode, i_sb)), \
 				[magic] "i" (__builtin_offsetof(struct super_block, s_magic)), \
+				[bdev] "i" (__builtin_offsetof(struct super_block, s_bdev)), \
+				[sect] "i" (__builtin_offsetof(struct block_device, bd_start_sect)), \
 				[last] "i" (sizeof(struct inode) - 1)		\
 			     : "r0", "r1", "r2", "memory");			\
 	}
@@ -417,6 +419,14 @@ INODE_PROBE(sb_reuse, "r2 = *(u64 *)(r1 + %[sb]); r0 = *(u64 *)(r2 + %[magic]); 
 INODE_PROBE(sb_skip, "r0 = *(u32 *)(r1 + 0); r2 = 0; if r0 == 0 goto +1; "
 		     "r2 = *(u64 *)(r1 + %[sb]); "
 		     "r0 = *(u64 *)(r2 + %[magic])")
+INODE_PROBE(sb_bdev, "r2 = *(u64 *)(r1 + %[sb]); r3 = *(u64 *)(r2 + %[bdev]); "
+		     "r0 = *(u64 *)(r3 + %[sect])")
+INODE_PROBE(sb_bdev_half, "r2 = *(u64 *)(r1 + %[sb]); r3 = *(u32 *)(r2 + %[bdev]); "
+			  "r0 = *(u32 *)(r3 + %[sect])")
+INODE_PROBE(sb_bdev_reuse, "r2 = *(u64 *)(r1 + %[sb]); r3 = *(u64 *)(r2 + %[bdev]); "
+			   "r0 = *(u64 *)(r3 + %[sect]); r0 = *(u64 *)(r3 + %[sect])")
+INODE_PROBE(sb_bdev_store, "r2 = *(u64 *)(r1 + %[sb]); r3 = *(u64 *)(r2 + %[bdev]); "
+			   "*(u64 *)(r3 + %[sect]) = 0")
 #undef INODE_PROBE
 
 /* A plain pointer field supplies the layout of one list node. */

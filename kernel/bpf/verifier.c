@@ -11550,18 +11550,21 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	return type && btf_type_is_struct(type) && off + size <= type->size;
 }
 
-/* A nullable probe can supply the address for one adjacent integer read.
- * Require a direct, unqualified pointer member and check the second load
- * against its target before the first load can overwrite the base.
+/* A nullable probe can supply the address for one adjacent integer or
+ * pointer word read. Require a direct, unqualified pointer member and
+ * check the second load against its target before the first load can
+ * overwrite the base. `pointer_word` marks a resident pointer member,
+ * whose full-word read is an address word; an integer word is a value.
  */
 static bool livepatch_probe_pair(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
-				 int off, int size)
+				 int off, int size, bool *pointer_word)
 {
 	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
 	const struct btf_type *record, *ptr, *target;
 	const struct btf_member *member;
 	const char *name;
-	u32 i, width;
+	u32 i, width, ptr_word;
+	*pointer_word = false;
 
 	if (!reg->nullable_field || size != sizeof(void *) ||
 	    insn->code != (BPF_LDX | BPF_MEM | BPF_DW) ||
@@ -11583,11 +11586,26 @@ static bool livepatch_probe_pair(struct bpf_verifier_env *env, const struct bpf_
 			continue;
 		target = btf_type_by_id(reg->btf, ptr->type);
 		name = btf_name_by_offset(reg->btf, member->name_off);
-		return target && __btf_type_is_struct(target) &&
-		       insn[1].off + width <= target->size &&
-		       !type_is_rcu(env, reg, name, ptr->type) &&
-		       !type_is_rcu_or_null(env, reg, name, ptr->type) &&
-		       btf_int_word_field(reg->btf, ptr->type, insn[1].off, width);
+		if (!target || !__btf_type_is_struct(target) ||
+		    insn[1].off + width > target->size ||
+		    type_is_rcu(env, reg, name, ptr->type) ||
+		    type_is_rcu_or_null(env, reg, name, ptr->type))
+			continue;
+		if (btf_int_word_field(reg->btf, ptr->type, insn[1].off, width))
+			return true;
+		/* An embedded pointer word follows the same rule as any
+		 * resident pointer: one complete aligned pointer per word.
+		 */
+		if (width == sizeof(void *) && !(insn[1].off % sizeof(void *))) {
+			ptr_word = 0;
+			if (!btf_native_pointer_word(reg->btf, ptr->type,
+						     insn[1].off, &ptr_word) &&
+			    ptr_word) {
+				*pointer_word = true;
+				return true;
+			}
+		}
+		return false;
 	}
 	return false;
 }
@@ -11887,7 +11905,8 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 					      source_invariant, move);
 	} else if (t == BPF_READ && probe_scalar &&
 		   livepatch_nullable_load(env, reg, off, size)) {
-		bool pair = livepatch_probe_pair(env, reg, off, size);
+		bool pointer_word;
+		bool pair = livepatch_probe_pair(env, reg, off, size, &pointer_word);
 
 		/* Only LDX passes probe_scalar. Force the fault-handled fixup
 		 * even if another path reached this load with a checked base.
@@ -11896,14 +11915,24 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		note_probe_read_scope(env);
 		mark_reg_unknown(env, regs, value_regno);
 		if (pair)
-			regs[value_regno].resident_path = RESIDENT_PROBE_NEXT;
+			regs[value_regno].resident_path = pointer_word ?
+				RESIDENT_PROBE_PTR : RESIDENT_PROBE_NEXT;
 	} else if (t == BPF_READ && probe_scalar && reg->type == SCALAR_VALUE &&
-		   reg->resident_path == RESIDENT_PROBE_NEXT && is_livepatch_component(env)) {
-		/* Consume the proof even when the load uses a distinct destination. */
+		   (reg->resident_path == RESIDENT_PROBE_NEXT ||
+		    reg->resident_path == RESIDENT_PROBE_PTR) &&
+		   is_livepatch_component(env)) {
+		bool address = size == BPF_REG_SIZE &&
+			       reg->resident_path == RESIDENT_PROBE_PTR;
+
+		/* Consume the proof even when the load uses a distinct destination.
+		 * A full pointer word read this way is an address the kernel
+		 * supplies, as for the other probe-safe full-word loads.
+		 */
 		reg->resident_path = RESIDENT_NONE;
 		env->insn_aux_data[insn_idx].probe_load = true;
 		note_probe_read_scope(env);
 		mark_reg_unknown(env, regs, value_regno);
+		regs[value_regno].address_word = address;
 	} else if (reg->type == CONST_PTR_TO_MAP) {
 		err = check_ptr_to_map_access(env, regs, regno, off, size, t,
 					      value_regno);
