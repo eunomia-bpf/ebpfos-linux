@@ -526,6 +526,23 @@ PROJECTION(object_or_stack, "r3 = *(u32 *)(r1 + 0); r2 = r10; r2 += -4; "
 PROJECTION(object_or_oob, "r3 = *(u32 *)(r1 + 0); r2 = r10; "
 			  "if r3 == 0 goto +1; r2 = r1; r0 = *(u32 *)(r2 + 0)")
 
+/* Exercise both visit orders at a load shared with a global variable. */
+#define MAP_LOAD(name, select)							\
+	SEC("?component/double_rq_lock")					\
+	__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))		\
+	void name(struct rq *a __arg_trusted, struct rq *b __arg_trusted)	\
+	{									\
+		asm volatile("r3 = *(u32 *)(r1 + 0); " select "; "		\
+			     "r0 = *(u32 *)(r2 + 0)" :: [table] "r" (&wide)	\
+			     : "r0", "r1", "r2", "r3", "memory");		\
+	}
+
+MAP_LOAD(map_first, "if r3 == 0 goto +1; r2 = %[table]")
+MAP_LOAD(map_last, "r2 = %[table]; if r3 == 0 goto +1; r2 = r1")
+MAP_LOAD(map_past, "if r3 == 0 goto +2; r2 = %[table]; r2 += 256")
+MAP_LOAD(map_cross, "r2 = %[table]; r2 += 256; if r3 == 0 goto +1; r2 = r1")
+#undef MAP_LOAD
+
 struct oversized_window {
 	struct rq rq;
 	u64 extra;

@@ -26849,14 +26849,16 @@ static bool is_ptr_to_mem(enum bpf_reg_type type)
 	return base_type(type) == PTR_TO_MEM;
 }
 
-static bool stack_and_plain_btf(const struct bpf_insn *insn,
-				enum bpf_reg_type a, enum bpf_reg_type b)
+static bool direct_and_plain_btf(const struct bpf_insn *insn,
+				 enum bpf_reg_type direct, enum bpf_reg_type other)
 {
-	enum bpf_reg_type other;
-
-	if (BPF_MODE(insn->code) != BPF_MEM || (a != PTR_TO_STACK && b != PTR_TO_STACK))
+	if (base_type(direct) == PTR_TO_BTF_ID)
+		swap(direct, other);
+	if (BPF_MODE(insn->code) != BPF_MEM)
 		return false;
-	other = a == PTR_TO_STACK ? b : a;
+	if (direct != PTR_TO_STACK &&
+	    !(direct == PTR_TO_MAP_VALUE && BPF_CLASS(insn->code) == BPF_LDX))
+		return false;
 	/* Stores record the incoming type before the access check. A
 	 * nullable input can reach this point only after the store passed.
 	 * Compare the underlying type without changing the saved flags.
@@ -26914,12 +26916,12 @@ static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type typ
 			if (type != SCALAR_VALUE)
 				*prev_type = type;
 		} else if (is_livepatch_component(env) &&
-			   stack_and_plain_btf(&env->prog->insnsi[env->insn_idx], type, *prev_type)) {
-			/* Both paths passed check_mem_access(). A stack access
-			 * needs no pointer fixup. Keep the BTF type for later
-			 * visits, without merging register or spill state.
+			   direct_and_plain_btf(insn, type, *prev_type)) {
+			/* Both paths passed check_mem_access(). Stack accesses
+			 * and plain map value loads need no pointer fixup.
+			 * Keep the BTF type without merging register state.
 			 */
-			if (type != PTR_TO_STACK)
+			if (base_type(type) == PTR_TO_BTF_ID)
 				*prev_type = type;
 		} else if (allow_trust_mismatch &&
 		    is_ptr_to_mem_or_btf_id(type) &&
