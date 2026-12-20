@@ -10645,6 +10645,17 @@ static bool livepatch_scalar_store(struct bpf_verifier_env *env,
 		cur_regs(env)[value_regno].type == SCALAR_VALUE);
 }
 
+/* Trust in a field does not prove that its value is non-NULL. Keep the
+ * same record extent for a probe regardless of the field's trust level.
+ * Exclude other modifiers, in particular RCU, user and per-CPU pointers.
+ */
+static bool nullable_record_field(enum bpf_reg_type type)
+{
+	return type == (PTR_TO_BTF_ID | PTR_MAYBE_NULL) ||
+	       type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL) ||
+	       type == (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL);
+}
+
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs,
 				   int regno, int off, int size,
@@ -11091,7 +11102,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			return ret;
 		if (is_livepatch_component(env) && source.btf == btf_vmlinux &&
 		    size == sizeof(void *) && !array_access && !outside_field_view &&
-		    regs[value_regno].type == (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL))
+		    nullable_record_field(regs[value_regno].type))
 			regs[value_regno].nullable_field = true;
 		if (source.resident_path == RESIDENT_OWNER_CPU && !array_access &&
 		    size == sizeof(void *) && flag == PTR_MAYBE_NULL)
@@ -11525,13 +11536,10 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 {
 	const struct btf_type *type;
 
-	if (reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)) {
-		if (reg->resident_path != RESIDENT_INPUT_WINDOW)
-			return false;
-	} else if (!reg->nullable_field ||
-		   reg->type != (PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL)) {
+	if (!(reg->nullable_field && nullable_record_field(reg->type)) &&
+	    !(reg->resident_path == RESIDENT_INPUT_WINDOW &&
+	      reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)))
 		return false;
-	}
 	if (reg->smin_value || reg->smax_value ||
 	    !is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
