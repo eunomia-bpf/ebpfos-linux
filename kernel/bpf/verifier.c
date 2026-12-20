@@ -11603,6 +11603,17 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 				mark_reg_unknown(env, regs, value_regno);
 			}
 		}
+	} else if (reg->type == (PTR_TO_MEM | PTR_MAYBE_NULL) &&
+		   reg->resident_path == RESIDENT_INPUT_WINDOW &&
+		   is_livepatch_component(env) && t == BPF_READ && probe_scalar &&
+		   !reg->ref_obj_id && tnum_equals_const(reg->var_off, 0) &&
+		   off >= 0 && off + size <= reg->mem_size) {
+		/* Only LDX can request a probe. Keep every alias nullable
+		 * and return plain bits even for a pointer-sized read.
+		 */
+		env->insn_aux_data[insn_idx].probe_load = true;
+		note_probe_read_scope(env);
+		mark_reg_unknown(env, regs, value_regno);
 	} else if (base_type(reg->type) == PTR_TO_MEM) {
 		bool rdonly_mem = type_is_rdonly_mem(reg->type);
 		bool rdonly_untrusted = rdonly_mem && (reg->type & PTR_UNTRUSTED);
@@ -28574,6 +28585,42 @@ static const struct btf_type *ebpfos_entry_proto(const struct bpf_prog_aux *aux)
 	return proto && btf_type_is_func_proto(proto) ? proto : NULL;
 }
 
+/* A component's byte count can narrow a resident record, never define
+ * one. Match the physical argument too, including any hidden result.
+ */
+static bool livepatch_input_window(struct bpf_verifier_env *env, u32 index,
+				   const struct bpf_native_arg *arg, u32 bytes)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct btf_type *proto, *ptr, *record;
+	const struct bpf_native_arg *slot;
+	struct bpf_native_abi abi;
+	enum bpf_type_flag flags = 0;
+
+	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
+	    !env->prog->gpl_compatible || !bpf_native_func_entry(env->prog) ||
+	    aux->attach_btf != btf_vmlinux || aux->dst_prog || aux->trusted_kernel ||
+	    !arg || arg->reg < 0 || arg->words != 1 || arg->size != sizeof(void *) || !bytes)
+		return false;
+
+	proto = ebpfos_entry_proto(aux);
+	if (!proto || index >= btf_type_vlen(proto))
+		return false;
+	ptr = btf_type_skip_modifiers(btf_vmlinux, btf_params(proto)[index].type, NULL);
+	if (!ptr || !btf_type_is_ptr(ptr))
+		return false;
+	btf_pointer_flags(btf_vmlinux, ptr->type, &flags, NULL);
+	record = btf_type_skip_modifiers(btf_vmlinux, ptr->type, NULL);
+	if (flags || !record || !__btf_type_is_struct(record) || bytes > record->size)
+		return false;
+
+	if (bpf_native_abi_plan(btf_vmlinux, proto, &abi, false) ||
+	    index + abi.result_buffer >= abi.nr_args)
+		return false;
+	slot = &abi.args[index + abi.result_buffer];
+	return slot->reg == arg->reg && slot->words == 1 && slot->size == sizeof(void *);
+}
+
 /* A hidden result pointer or a multiword value can shift later inputs
  * even when their individual C types match the resident parameters.
  */
@@ -29047,6 +29094,10 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 					      MEM_USER | MEM_PERCPU);
 				mark_reg_known_zero(env, regs, i);
 				reg->mem_size = arg->mem_size;
+				if (!subprog && reg->type == (PTR_TO_MEM | PTR_MAYBE_NULL) &&
+				    !arg->mem_size_reg &&
+				    livepatch_input_window(env, ai, location, reg->mem_size))
+					reg->resident_path = RESIDENT_INPUT_WINDOW;
 				if (arg->arg_type & PTR_MAYBE_NULL)
 					reg->id = ++env->id_gen;
 			} else if (base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID) {

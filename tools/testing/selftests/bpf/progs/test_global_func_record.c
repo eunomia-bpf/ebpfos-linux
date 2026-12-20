@@ -408,6 +408,31 @@ PROJECTION(object_or_stack, "r3 = *(u32 *)(r1 + 0); r2 = r10; r2 += -4; "
 PROJECTION(object_or_oob, "r3 = *(u32 *)(r1 + 0); r2 = r10; "
 			  "if r3 == 0 goto +1; r2 = r1; r0 = *(u32 *)(r2 + 0)")
 
+struct oversized_window {
+	struct rq rq;
+	u64 extra;
+};
+
+#define INPUT_WINDOW(name, type, ops)						\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(type *a, struct rq *b)					\
+	{									\
+		asm volatile(ops ::: "r0", "r1", "r2", "memory");		\
+	}
+
+INPUT_WINDOW(input_last, u64, "r0 = *(u32 *)(r1 + 4)")
+INPUT_WINDOW(input_copy, struct rq, "r2 = r1; r2 = *(u64 *)(r2 + 0)")
+INPUT_WINDOW(input_before, u64, "r0 = *(u32 *)(r1 - 4)")
+INPUT_WINDOW(input_cross, u64, "r0 = *(u64 *)(r1 + 4)")
+INPUT_WINDOW(input_past, u64, "r0 = *(u32 *)(r1 + 8)")
+INPUT_WINDOW(input_adjusted, u64, "r1 += 8; r0 = *(u32 *)(r1 + 0)")
+INPUT_WINDOW(input_oversized, struct oversized_window, "r0 = *(u32 *)(r1 + 0)")
+INPUT_WINDOW(input_store, u64, "r0 = *(u32 *)(r1 + 0); *(u32 *)(r1 + 0) = r0")
+INPUT_WINDOW(input_alias_store, u64, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r2 + 0) = r0")
+INPUT_WINDOW(input_atomic, u64, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
+INPUT_WINDOW(input_deref, u64, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
+#undef INPUT_WINDOW
+
 PROJECTION_PAIR(mixed_spill, "*(u64 *)(r10 - 8) = r1; *(u16 *)(r10 - 8) = r2; "
 			    "r1 = *(u64 *)(r10 - 8)")
 PROJECTION_PAIR(word_spill, "*(u32 *)(r10 - 4) = r1; r1 = *(u32 *)(r10 - 4)")

@@ -56,6 +56,7 @@ enum resident_path {
 	RESIDENT_PERCPU,
 	RESIDENT_LOCAL,
 	RESIDENT_CPU_OFFSET,
+	RESIDENT_INPUT_WINDOW,
 };
 
 struct bpf_reg_state {

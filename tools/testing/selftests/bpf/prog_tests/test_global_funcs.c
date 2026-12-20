@@ -685,6 +685,8 @@ out:
 
 static void subtest_address_projections(bool safe)
 {
+	const char *nullable = safe ? "invalid mem access 'rdonly_mem_or_null'" :
+				      "invalid mem access 'mem_or_null'";
 	static const struct {
 		const char *name, *read, *denial;
 	} cases[] = {
@@ -786,6 +788,19 @@ static void subtest_address_projections(bool safe)
 	check_projection("object_or_stack", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("object_or_oob", safe, "invalid read from stack R2 off=0 size=4");
 	check_projection("stack_or_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("input_last", safe, safe ? nullable : NULL);
+	check_projection("input_copy", safe, safe ? nullable : NULL);
+	check_projection("input_before", safe, nullable);
+	check_projection("input_cross", safe, nullable);
+	check_projection("input_past", safe, nullable);
+	check_projection("input_adjusted", safe, safe ? "pointer arithmetic on rdonly_mem_or_null" :
+			 nullable);
+	check_projection("input_oversized", safe, safe ? "exceeds resident record extent" : nullable);
+	check_projection("input_store", safe, nullable);
+	check_projection("input_alias_store", safe, safe ? "R1 invalid mem access 'rdonly_mem_or_null'" :
+			 "R2 invalid mem access 'mem_or_null'");
+	check_projection("input_atomic", safe, nullable);
+	check_projection("input_deref", safe, safe ? nullable : "R2 invalid mem access 'scalar'");
 	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
 		check_projection(cases[i].name, safe, safe ? cases[i].denial : NULL);
 		check_projection(cases[i].read, safe,
