@@ -429,6 +429,29 @@ NODE_PROBE(node_chain, "r2 = *(u64 *)(r1 + 0); r0 = *(u64 *)(r2 + 0)")
 NODE_PROBE(node_store, "r2 = r1; r0 = *(u64 *)(r1 + 0); *(u64 *)(r2 + 0) = r0")
 #undef NODE_PROBE
 
+/* The read lock protects the lifetime, but the pointer still needs a guard. */
+extern void bpf_rcu_read_lock(void) __ksym;
+extern void bpf_rcu_read_unlock(void) __ksym;
+
+#define LEADER_READ(name, guard)						\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(struct rq *a, struct rq *b)				\
+	{									\
+		bpf_rcu_read_lock();						\
+		asm volatile("r1 = *(u64 *)(%[task] + %[leader]); " guard		\
+			     "r0 = *(u32 *)(r1 + %[pid])"				\
+			     :: [task] "r" (&init_task),				\
+				[leader] "i" (__builtin_offsetof(struct task_struct, group_leader)), \
+				[pid] "i" (__builtin_offsetof(struct task_struct, pid)) \
+			     : "r0", "r1", "r2", "memory");				\
+		bpf_rcu_read_unlock();						\
+	}
+
+LEADER_READ(leader_unguarded, "")
+LEADER_READ(leader_guarded, "r2 = r1; if r2 == 0 goto +1; ")
+LEADER_READ(leader_reload, "r2 = *(u64 *)(%[task] + %[leader]); if r2 == 0 goto +1; ")
+#undef LEADER_READ
+
 /* A read of rq->idle must leave the nullable base unchanged. */
 #define NULLABLE_READ(name, ops)							\
 	SEC("?component/double_rq_lock")						\
