@@ -734,6 +734,15 @@ static void subtest_address_projections(bool safe)
 	check_projection_at("fput", "inode_atomic", safe, "trusted_ptr_or_null_");
 	check_projection_at("fput", "inode_first", safe, "trusted_ptr_or_null_");
 	check_projection_at("fput", "inode_last_path", safe, "trusted_ptr_or_null_");
+	check_projection_at("fput", "sb_magic", safe, safe ? "trusted_ptr_or_null_" : NULL);
+	check_projection_at("fput", "sb_partial", safe, safe ? "trusted_ptr_or_null_" :
+			    "R2 invalid mem access 'scalar'");
+	check_projection_at("fput", "sb_store", safe, safe ? "trusted_ptr_or_null_" :
+			    "R2 invalid mem access 'scalar'");
+	check_projection_at("fput", "sb_reuse", safe, safe ? "trusted_ptr_or_null_" :
+			    "R2 invalid mem access 'scalar'");
+	check_projection_at("fput", "sb_skip", safe, safe ? "trusted_ptr_or_null_" :
+			    "R2 invalid mem access 'scalar'");
 	check_projection("node_last", safe, safe ? "invalid mem access 'ptr_or_null_'" : NULL);
 	check_projection("node_cross", safe, "invalid mem access 'ptr_or_null_'");
 	check_projection("node_chain", safe, safe ? "invalid mem access 'ptr_or_null_'" :
