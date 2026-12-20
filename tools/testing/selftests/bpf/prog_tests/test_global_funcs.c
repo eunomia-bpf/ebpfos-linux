@@ -650,7 +650,7 @@ out:
 	test_global_func_record__destroy(skel);
 }
 
-static void check_projection(const char *name, bool safe, const char *reason)
+static void check_projection_at(const char *target, const char *name, bool safe, const char *reason)
 {
 	struct test_global_func_record *skel;
 	struct bpf_program *prog;
@@ -665,7 +665,7 @@ static void check_projection(const char *name, bool safe, const char *reason)
 	    !ASSERT_OK(bpf_program__set_autoload(skel->progs.set_next_task_fair, false), "disable") ||
 	    !ASSERT_OK(bpf_program__set_autoload(prog, true), "enable") ||
 	    !ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT), "component") ||
-	    !ASSERT_OK(bpf_program__set_attach_target(prog, 0, "double_rq_lock"), "target") ||
+	    !ASSERT_OK(bpf_program__set_attach_target(prog, 0, target), "target") ||
 	    !ASSERT_OK(bpf_program__set_log_buf(prog, log, sizeof(log)), "log") ||
 	    !ASSERT_OK(bpf_program__set_log_level(prog, 2), "log level"))
 		goto out;
@@ -681,6 +681,11 @@ static void check_projection(const char *name, bool safe, const char *reason)
 	}
 out:
 	test_global_func_record__destroy(skel);
+}
+
+static void check_projection(const char *name, bool safe, const char *reason)
+{
+	check_projection_at("double_rq_lock", name, safe, reason);
 }
 
 static void subtest_address_projections(bool safe)
@@ -723,6 +728,12 @@ static void subtest_address_projections(bool safe)
 	check_projection("typed_sum_guard", safe, safe ? "pointer += pointer prohibited" : NULL);
 	check_projection("typed_sum_other", safe, safe ? "pointer += pointer prohibited" :
 			 "R2 invalid mem access 'trusted_ptr_or_null_'");
+	check_projection_at("fput", "inode_last", safe, safe ? "trusted_ptr_or_null_" : NULL);
+	check_projection_at("fput", "inode_cross", safe, "trusted_ptr_or_null_");
+	check_projection_at("fput", "inode_store", safe, "trusted_ptr_or_null_");
+	check_projection_at("fput", "inode_atomic", safe, "trusted_ptr_or_null_");
+	check_projection_at("fput", "inode_first", safe, "trusted_ptr_or_null_");
+	check_projection_at("fput", "inode_last_path", safe, "trusted_ptr_or_null_");
 	check_projection("probe_field", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_alias", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_copy", safe, safe ? "untrusted_ptr_or_null_" : NULL);

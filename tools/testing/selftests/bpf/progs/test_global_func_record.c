@@ -388,6 +388,27 @@ TYPED_SPILL(typed_sum_guard, "r0 = r1; r0 += r2; if r2 == 0 goto +2")
 TYPED_SPILL(typed_sum_other, "r0 = r1; r0 += r2; if r1 == 0 goto +2")
 #undef TYPED_SPILL
 
+/* A trusted field can still be NULL. A probe must leave the alias nullable. */
+#define INODE_PROBE(name, ops)							\
+	SEC("?component/fput")							\
+	NATIVE void name(struct file *file __arg_trusted)			\
+	{									\
+		asm volatile("r1 = *(u64 *)(r1 + %[inode]); " ops		\
+			     :: [inode] "i" (__builtin_offsetof(struct file, f_inode)), \
+				[last] "i" (sizeof(struct inode) - 1)		\
+			     : "r0", "r1", "r2", "memory");			\
+	}
+
+INODE_PROBE(inode_last, "r0 = *(u8 *)(r1 + %[last])")
+INODE_PROBE(inode_cross, "r0 = *(u16 *)(r1 + %[last])")
+INODE_PROBE(inode_store, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r2 + 0) = r0")
+INODE_PROBE(inode_atomic, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
+INODE_PROBE(inode_first, "r2 = *(u32 *)(r1 + 0); if r2 == 0 goto +1; r1 += 8; "
+			 "r0 = *(u8 *)(r1 + 0)")
+INODE_PROBE(inode_last_path, "r2 = *(u32 *)(r1 + 0); if r2 == 0 goto +1; goto +1; "
+			     "r1 += 8; r0 = *(u8 *)(r1 + 0)")
+#undef INODE_PROBE
+
 /* A read of rq->idle must leave the nullable base unchanged. */
 #define NULLABLE_READ(name, ops)							\
 	SEC("?component/double_rq_lock")						\
