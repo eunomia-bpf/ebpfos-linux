@@ -293,6 +293,36 @@ CPU_ARRAY(cpu_index_negative, "", 0)
 #undef CPU_ARRAY
 #undef CPU_ARRAY_FROM
 
+/* Load only. Vary the store while retaining the same trusted owner. */
+#define TASK_ARRAY(name, member, bits, store)					\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(struct rq *a, struct rq *b)				\
+	{									\
+		asm volatile("call %[get]; r1 = *(u32 *)(r0 + %[pid]); "	\
+			     "w1 &= %[mask]; r0 += r1; " store			\
+			     :: [get] "i" (BPF_FUNC_get_current_task_btf),	\
+				[pid] "i" (__builtin_offsetof(struct task_struct, pid)), \
+				[mask] "i" (bits),				\
+				[slot] "i" (__builtin_offsetof(struct task_struct, member)) \
+			     : "r0", "r1", "r2", "r3", "r4", "r5", "memory"); \
+	}
+
+TASK_ARRAY(array_byte, comm, 15, "*(u8 *)(r0 + %[slot]) = r1")
+TASK_ARRAY(array_zero, comm, 15, "*(u8 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_tail, comm, 7, "r0 += 8; *(u8 *)(r0 + %[slot]) = r1")
+TASK_ARRAY(array_tail_past, comm, 7, "r0 += 9; *(u8 *)(r0 + %[slot]) = r1")
+TASK_ARRAY(array_past, comm, 31, "*(u8 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_before, comm, 15, "r0 -= 1; *(u8 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_after, comm, 15, "r0 += 1; *(u8 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_wide, comm, 14, "*(u16 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_record, pid_links, 16, "*(u64 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_pointer, comm, 15, "*(u8 *)(r0 + %[slot]) = r0")
+TASK_ARRAY(array_shift_first, comm, 15, "if w1 < 8 goto 1f; r0 += 1; "
+				      "1: *(u8 *)(r0 + %[slot]) = 0")
+TASK_ARRAY(array_shift_last, comm, 15, "if w1 >= 8 goto 1f; goto 2f; "
+				     "1: r0 += 1; 2: *(u8 *)(r0 + %[slot]) = 0")
+#undef TASK_ARRAY
+
 /* Load only. Check both inputs before varying the load and ALU widths. */
 #define WORD_SOURCE(name, width, op)						\
 	SEC("?component/double_rq_lock")					\
