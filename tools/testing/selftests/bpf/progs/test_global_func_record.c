@@ -703,3 +703,15 @@ JOIN_STORE(join_nullable, __arg_trusted __arg_nullable, "r1 = r2; *(u32 *)(r1 + 
 JOIN_STORE(join_nullable_reg, __arg_trusted __arg_nullable, "r2 = r1; *(u32 *)(r2 + 0) = r3")
 
 char _license[] SEC("license") = "GPL";
+
+/* A full resident integer word is an address word to the per-CPU helper. */
+SEC("?component/double_rq_lock")
+NATIVE void address_percpu(struct rq *a, struct rq *b)
+{
+	asm volatile("call %[get]; r1 = *(u64 *)(r0 + %[flags]); "
+		     "call %[this_cpu]; r0 = *(u32 *)(r0 + 0)"
+		     :: [get] "i" (BPF_FUNC_get_current_task_btf),
+			[flags] "i" (__builtin_offsetof(struct task_struct, thread_info.flags)),
+			[this_cpu] "i" (BPF_FUNC_this_cpu_ptr)
+		     : "r0", "r1", "r2", "r3", "r4", "r5", "memory");
+}
