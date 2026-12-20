@@ -705,6 +705,59 @@ static void subtest_address_projections(bool safe)
 		{ "reverse_delta", "reverse_delta_read", "tried to subtract pointer from scalar" },
 	};
 
+	check_projection("typed_last", safe, safe ? "trusted_ptr_or_null_" : NULL);
+	check_projection("typed_cross", safe, "trusted_ptr_or_null_");
+	check_projection("typed_other", safe, safe ? "safe policy:" : "trusted_ptr_or_null_");
+	check_projection("typed_adjust", safe, "trusted_ptr_or_null_");
+	check_projection("typed_store", safe, "trusted_ptr_or_null_");
+	check_projection("typed_atomic", safe, "trusted_ptr_or_null_");
+	check_projection("typed_chain", safe, safe ? "trusted_ptr_or_null_" :
+			 "R2 invalid mem access 'scalar'");
+	check_projection("typed_guard", safe, safe ? "pointer |= pointer prohibited" : NULL);
+	check_projection("typed_merge_first", safe, safe ? "pointer |= pointer prohibited" :
+			 "R1 invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("typed_merge_last", safe, "R1 invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("typed_sum_spill", safe, safe ? "pointer += pointer prohibited" :
+			 "R2 invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("typed_spill_guard", safe, NULL);
+	check_projection("typed_sum_guard", safe, safe ? "pointer += pointer prohibited" : NULL);
+	check_projection("typed_sum_other", safe, safe ? "pointer += pointer prohibited" :
+			 "R2 invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("probe_field", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_alias", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_copy", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_guard_copy", safe, NULL);
+	check_projection("probe_guard_other", safe,
+			 safe ? "R2 invalid mem access 'untrusted_ptr_or_null_'" : NULL);
+	check_projection("probe_join_checked", safe, NULL);
+	check_projection("probe_join_first", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_join_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_adjusted", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_adjust_first", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_adjust_last", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_far_first", safe,
+			 safe ? "R1 pointer arithmetic on untrusted_ptr_or_null_ prohibited" :
+				"R1 invalid mem access 'untrusted_ptr_or_null_'");
+	check_projection("probe_far_last", safe, "R1 invalid mem access 'untrusted_ptr_or_null_'");
+	check_projection("probe_copy_store", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_store", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_atomic", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_then_store", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_as_ptr", safe, safe ? "untrusted_ptr_or_null_" :
+			 "invalid mem access 'scalar'");
+	check_projection("probe_before", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_cross", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_past", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_global", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("global_partial", safe, "invalid mem access 'scalar'");
+	check_projection("global_chain", safe, safe ? "untrusted_ptr_or_null_" :
+			 "invalid mem access 'scalar'");
+	check_projection("global_adjust", safe, "untrusted_ptr_or_null_");
+	check_projection("global_store", safe, "untrusted_ptr_or_null_");
+	check_projection("global_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("global_cross", safe, "untrusted_ptr_or_null_");
+	check_projection("global_past", safe, "untrusted_ptr_or_null_");
 	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
@@ -730,6 +783,9 @@ static void subtest_address_projections(bool safe)
 	check_projection("cpu_stack_copy", safe, safe ? "access outside native stack region" : NULL);
 	check_projection("cpu_spill_offset", safe, safe ? "access outside native stack region" :
 			 "invalid mem access 'scalar'");
+	check_projection("callx_unreadable", safe, "R6 !read_ok");
+	check_projection("callx_unknown_result", safe, safe ? "verified -> unverified" :
+			 "R0 invalid mem access 'scalar'");
 	check_projection("cpu_mask_four", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_mask_eight", safe, safe ? "register with unbounded min value" :
 			 "invalid variable offset");

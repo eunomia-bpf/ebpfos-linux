@@ -314,6 +314,158 @@ WORD_SOURCE(word_both_paths, u64, "if r1 == 1 goto +1; r2 += 8; r1 += r2")
 WORD_SOURCE(word_trunc_first, u64, "if r1 == 1 goto +1; w2 = w2; r1 += r2")
 WORD_SOURCE(word_trunc_last, u64, "if r1 == 1 goto +1; goto +1; w2 = w2; r1 += r2")
 
+/* A typed entry probe requires the exact resident argument. */
+#define TYPED_INPUT(name, type, ops)						\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(type *a __arg_trusted __arg_nullable, struct rq *b)	\
+	{										\
+		asm volatile(ops :: [last] "i" (sizeof(struct rq) - 1)			\
+			     : "r0", "r1", "r2", "memory");				\
+	}
+
+TYPED_INPUT(typed_last, struct rq, "r2 = r1; r2 = *(u8 *)(r2 + %[last])")
+TYPED_INPUT(typed_cross, struct rq, "r0 = *(u16 *)(r1 + %[last])")
+TYPED_INPUT(typed_other, struct task_struct, "r0 = *(u32 *)(r1 + 0)")
+TYPED_INPUT(typed_adjust, struct rq, "r1 += 8; r0 = *(u32 *)(r1 - 8)")
+TYPED_INPUT(typed_store, struct rq, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r2 + 0) = r0")
+TYPED_INPUT(typed_atomic, struct rq, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
+TYPED_INPUT(typed_chain, struct rq, "r2 = *(u64 *)(r1 + 0); r0 = *(u8 *)(r2 + 0)")
+TYPED_INPUT(typed_guard, struct rq, "r2 = r1; r2 |= r1; if r1 == 0 goto +1; r0 = *(u32 *)(r1 + 0)")
+/* Only one path retains the entry origin at the shared load. */
+TYPED_INPUT(typed_merge_first, struct rq, "r0 = r1; if r2 == 0 goto +1; r0 |= r1; "
+	    "r0 = *(u32 *)(r1 + 0)")
+TYPED_INPUT(typed_merge_last, struct rq, "r0 = r1; if r2 == 0 goto +1; goto +1; r0 |= r1; "
+	    "r0 = *(u32 *)(r1 + 0)")
+#undef TYPED_INPUT
+
+/* After combining addresses, only a guard on the saved input proves
+ * that the reloaded pointer is non-NULL.
+ */
+#define TYPED_SPILL(name, ops)							\
+	SEC("?component/double_rq_lock")						\
+	__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))				\
+	void name(struct rq *a __arg_trusted __arg_nullable,				\
+		  struct rq *b __arg_trusted __arg_nullable)				\
+	{										\
+		asm volatile("*(u64 *)(r10 - 8) = r2; " ops "; "				\
+			     "r2 = *(u64 *)(r10 - 8); r0 = *(u32 *)(r2 + 0)"		\
+			     ::: "r0", "r1", "r2", "memory");				\
+	}
+
+TYPED_SPILL(typed_sum_spill, "r1 += r2")
+TYPED_SPILL(typed_spill_guard, "if r2 == 0 goto +2")
+TYPED_SPILL(typed_sum_guard, "r0 = r1; r0 += r2; if r2 == 0 goto +2")
+TYPED_SPILL(typed_sum_other, "r0 = r1; r0 += r2; if r1 == 0 goto +2")
+#undef TYPED_SPILL
+
+/* A read of rq->idle must leave the nullable base unchanged. */
+#define NULLABLE_READ(name, ops)							\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(struct rq *a __arg_trusted, struct rq *b)			\
+	{										\
+		asm volatile("r1 = *(u64 *)(r1 + %[idle]); " ops			\
+			     :: [idle] "i" (__builtin_offsetof(struct rq, idle)),	\
+				[state] "i" (__builtin_offsetof(struct task_struct, __state)),	\
+				[last] "i" (sizeof(struct task_struct) - 1),		\
+				[end] "i" (sizeof(struct task_struct))			\
+			     : "r0", "r1", "r2", "memory");				\
+	}
+
+NULLABLE_READ(probe_field, "r0 = *(u32 *)(r1 + %[state])")
+NULLABLE_READ(probe_alias, "r1 = *(u64 *)(r1 + 0)")
+NULLABLE_READ(probe_copy, "r2 = r1; r0 = *(u32 *)(r2 + %[state])")
+NULLABLE_READ(probe_guard_copy, "r2 = r1; if r1 == 0 goto +1; r0 = *(u32 *)(r2 + %[state])")
+NULLABLE_READ(probe_adjusted, "r1 += 8; r0 = *(u32 *)(r1 + 0)")
+NULLABLE_READ(probe_copy_store, "r2 = r1; r0 = *(u32 *)(r2 + %[state]); *(u32 *)(r1 + %[state]) = r0")
+NULLABLE_READ(probe_store, "*(u32 *)(r1 + %[state]) = 1")
+NULLABLE_READ(probe_atomic, "r2 = 1; lock *(u32 *)(r1 + %[state]) += r2")
+NULLABLE_READ(probe_then_store, "r0 = *(u32 *)(r1 + %[state]); *(u32 *)(r1 + %[state]) = r0")
+NULLABLE_READ(probe_as_ptr, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
+NULLABLE_READ(probe_before, "r0 = *(u32 *)(r1 - 4)")
+NULLABLE_READ(probe_last, "r0 = *(u8 *)(r1 + %[last])")
+NULLABLE_READ(probe_cross, "r0 = *(u16 *)(r1 + %[last])")
+NULLABLE_READ(probe_past, "r0 = *(u8 *)(r1 + %[end])")
+#undef NULLABLE_READ
+
+/* Reach one load with a guard on both paths, then on either path alone. */
+#define PROBE_JOIN(name, branches)							\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(struct rq *a __arg_trusted, struct rq *b)			\
+	{										\
+		asm volatile("r2 = *(u32 *)(r1 + %[count]); r1 = *(u64 *)(r1 + %[idle]); " \
+			     branches "; r0 = *(u32 *)(r1 + %[state])"			\
+			     :: [count] "i" (__builtin_offsetof(struct rq, nr_running)), \
+				[idle] "i" (__builtin_offsetof(struct rq, idle)),	\
+				[state] "i" (__builtin_offsetof(struct task_struct, __state)) \
+			     : "r0", "r1", "r2", "memory");				\
+	}
+
+PROBE_JOIN(probe_join_checked, "if r2 == 0 goto +2; if r1 == 0 goto +3; "
+			       "goto +1; if r1 == 0 goto +1")
+PROBE_JOIN(probe_join_first, "if r2 == 0 goto +1; if r1 == 0 goto +1")
+PROBE_JOIN(probe_join_last, "if r2 == 0 goto +1; goto +1; if r1 == 0 goto +1")
+PROBE_JOIN(probe_adjust_first, "if r2 == 0 goto +1; r1 += 8")
+PROBE_JOIN(probe_adjust_last, "if r2 == 0 goto +1; goto +1; r1 += 8")
+PROBE_JOIN(probe_far_first, "if r2 == 0 goto +1; r1 += 32760")
+PROBE_JOIN(probe_far_last, "if r2 == 0 goto +1; goto +1; r1 += 32760")
+#undef PROBE_JOIN
+
+/* A guard on idle cannot establish that stop is non-NULL. */
+SEC("?component/double_rq_lock")
+NATIVE void probe_guard_other(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r2 = *(u64 *)(r1 + %[stop]); r1 = *(u64 *)(r1 + %[idle]); "
+		     "if r1 == 0 goto +1; r0 = *(u32 *)(r2 + %[state])"
+		     :: [stop] "i" (__builtin_offsetof(struct rq, stop)),
+			[idle] "i" (__builtin_offsetof(struct rq, idle)),
+			[state] "i" (__builtin_offsetof(struct task_struct, __state))
+		     : "r0", "r1", "r2", "memory");
+}
+
+extern struct kobject *kernel_kobj __ksym;
+
+#define GLOBAL_READ(name, width, ops)						\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(struct rq *a, struct rq *b)				\
+	{									\
+		asm volatile("r1 = *(" #width " *)(%[cell] + 0); " ops		\
+			     :: [cell] "r" (&kernel_kobj),			\
+				[last] "i" (sizeof(struct kobject) - 1),	\
+				[end] "i" (sizeof(struct kobject))		\
+			     : "r0", "r1", "memory");				\
+	}
+
+GLOBAL_READ(probe_global, u64, "r1 = *(u64 *)(r1 + 0)")
+GLOBAL_READ(global_partial, u32, "r0 = *(u64 *)(r1 + 0)")
+GLOBAL_READ(global_chain, u64, "r1 = *(u64 *)(r1 + 0); r0 = *(u64 *)(r1 + 0)")
+GLOBAL_READ(global_adjust, u64, "r1 += 8; r0 = *(u64 *)(r1 + 0)")
+GLOBAL_READ(global_store, u64, "r0 = *(u64 *)(r1 + 0); *(u64 *)(r1 + 0) = r0")
+GLOBAL_READ(global_last, u64, "r0 = *(u8 *)(r1 + %[last])")
+GLOBAL_READ(global_cross, u64, "r0 = *(u16 *)(r1 + %[last])")
+GLOBAL_READ(global_past, u64, "r0 = *(u8 *)(r1 + %[end])")
+#undef GLOBAL_READ
+
+/* Load only. An indirect call must read its target, and the caller's
+ * return type alone cannot give a result pointer authority.
+ */
+SEC("?component/double_rq_lock")
+NATIVE void callx_unreadable(struct rq *a, struct rq *b)
+{
+	register void (*fn)(void) asm("r6");
+
+	asm volatile("" : "=r"(fn));
+	fn();
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void callx_unknown_result(struct rq *a, struct rq *b)
+{
+	struct rq *(*fn)(void) = (void *)a;
+
+	asm volatile("" : "+r"(fn));
+	asm volatile("r1 = *(u32 *)(%0 + 0);" :: "r"(fn()) : "r1");
+}
+
 /* Load only. Each pair differs by a single use of the result as a pointer. */
 #define PROJECTION(name, ops)							\
 	SEC("?component/double_rq_lock")					\

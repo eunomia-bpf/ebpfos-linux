@@ -159,6 +159,8 @@ struct bpf_reg_state {
 	 * a program value and every untouched scalar stay out.
 	 */
 	bool address_word;
+	/* Unmodified nullable pointer read from a vmlinux field. */
+	bool nullable_field;
 	/* Part of the compared register prefix, cleared on reinitialization. */
 	u8 resident_path, resident_arg;
 	struct tnum var_off;
