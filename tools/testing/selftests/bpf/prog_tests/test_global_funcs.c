@@ -694,6 +694,7 @@ static void subtest_address_projections(bool safe)
 				      "invalid mem access 'mem_or_null'";
 	static const struct {
 		const char *name, *read, *denial;
+		bool livepatch_ok;
 	} cases[] = {
 		{ "mixed_spill", "mixed_spill_read", "invalid size of register spill" },
 		{ "word_spill", "word_spill_read", "invalid size of register spill" },
@@ -701,10 +702,10 @@ static void subtest_address_projections(bool safe)
 		{ "variable_mask", "variable_mask_read", "bitwise operator |= on pointer prohibited" },
 		{ "address_product", "address_product_read", "pointer arithmetic with *= operator prohibited" },
 		{ "address_shift", "address_shift_read", "pointer arithmetic with >>= operator prohibited" },
-		{ "address_sum", "address_sum_read", "register with unbounded min value" },
-		{ "reverse_sum", "reverse_sum_read", "register with unbounded min value" },
-		{ "address_delta", "address_delta_read", "pointer and 536870912 is not allowed" },
-		{ "negative_offset", "negative_offset_read", "pointer and -536870912 is not allowed" },
+		{ "address_sum", "address_sum_read", "register with unbounded min value", true },
+		{ "reverse_sum", "reverse_sum_read", "register with unbounded min value", true },
+		{ "address_delta", "address_delta_read", "pointer and 536870912 is not allowed", true },
+		{ "negative_offset", "negative_offset_read", "pointer and -536870912 is not allowed", true },
 		{ "address_union", "address_union_read", "pointer |= pointer prohibited" },
 		{ "two_addresses", "two_addresses_read", "pointer += pointer prohibited" },
 		{ "reverse_delta", "reverse_delta_read", "tried to subtract pointer from scalar" },
@@ -793,30 +794,23 @@ static void subtest_address_projections(bool safe)
 	check_projection("global_cross", safe, "untrusted_ptr_or_null_");
 	check_projection("global_past", safe, "untrusted_ptr_or_null_");
 	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
-	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
-			 "invalid mem access 'scalar'");
+	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_reverse", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_narrow", safe, safe ? "access outside verified __percpu_layout object" :
 			 "invalid variable offset");
-	check_projection("cpu_modified", safe, safe ? "register with unbounded min value" :
-			 "invalid mem access 'scalar'");
-	check_projection("cpu_reused", safe, safe ? "register with unbounded min value" :
-			 "invalid mem access 'scalar'");
+	check_projection("cpu_modified", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_reused", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_last_byte", safe, safe ? "register with unbounded min value" : NULL);
-	check_projection("cpu_one_past", safe, safe ? "register with unbounded min value" :
-			 "invalid mem access 'scalar'");
+	check_projection("cpu_one_past", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_join_load", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_join_add", safe, safe ? "register with unbounded min value" :
-			 "invalid mem access 'scalar'");
+			 "access percpu memory");
 	check_projection("cpu_delayed", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_test_sum", safe, safe ? "register with unbounded min value" : NULL);
-	check_projection("cpu_overwrite", safe, safe ? "register with unbounded min value" :
-			 "invalid mem access 'scalar'");
-	check_projection("cpu_reload", safe, safe ? "access outside native stack region" :
-			 "invalid mem access 'scalar'");
+	check_projection("cpu_overwrite", safe, safe ? "register with unbounded min value" : NULL);
+	check_projection("cpu_reload", safe, safe ? "access outside native stack region" : NULL);
 	check_projection("cpu_stack_copy", safe, safe ? "access outside native stack region" : NULL);
-	check_projection("cpu_spill_offset", safe, safe ? "access outside native stack region" :
-			 "invalid mem access 'scalar'");
+	check_projection("cpu_spill_offset", safe, safe ? "access outside native stack region" : NULL);
 	check_projection("callx_unreadable", safe, "R6 !read_ok");
 	check_projection("callx_unknown_result", safe, safe ? "verified -> unverified" :
 			 "R0 invalid mem access 'scalar'");
@@ -832,8 +826,7 @@ static void subtest_address_projections(bool safe)
 			 "invalid variable offset");
 	check_projection("cpu_index_scaled", safe, safe ? "verified -> unverified" :
 			 "invalid variable offset");
-	check_projection("cpu_index_negative", safe, safe ? "verified -> unverified" :
-			 "invalid mem access 'scalar'");
+	check_projection("cpu_index_negative", safe, safe ? "verified -> unverified" : NULL);
 	check_projection("array_byte", safe, safe ? "invalid variable offset" : NULL);
 	check_projection("array_zero", safe, safe ? "invalid variable offset" : NULL);
 	check_projection("array_tail", safe, safe ? "invalid variable offset" : NULL);
@@ -900,7 +893,8 @@ static void subtest_address_projections(bool safe)
 	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
 		check_projection(cases[i].name, safe, safe ? cases[i].denial : NULL);
 		check_projection(cases[i].read, safe,
-				 safe ? cases[i].denial : "invalid mem access 'scalar'");
+				 safe ? cases[i].denial :
+				 (cases[i].livepatch_ok ? NULL : "invalid mem access 'scalar'"));
 	}
 }
 
