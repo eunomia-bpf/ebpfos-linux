@@ -10632,6 +10632,19 @@ static bool livepatch_cpu_array_store(struct bpf_verifier_env *env,
 	return false;
 }
 
+static bool livepatch_scalar_store(struct bpf_verifier_env *env,
+				   const struct bpf_reg_state *reg, int value_regno)
+{
+	u8 code = env->prog->insnsi[env->insn_idx].code;
+
+	if (!is_livepatch_component(env) || reg->btf != btf_vmlinux ||
+	    reg->type != (PTR_TO_BTF_ID | PTR_TRUSTED) || BPF_MODE(code) != BPF_MEM)
+		return false;
+	return BPF_CLASS(code) == BPF_ST ||
+	       (BPF_CLASS(code) == BPF_STX && value_regno >= 0 &&
+		cur_regs(env)[value_regno].type == SCALAR_VALUE);
+}
+
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs,
 				   int regno, int off, int size,
@@ -10732,7 +10745,10 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	 * and tnum must prove a fixed within-element offset at every index.
 	 * The ordinary walk still supplies all value and lifetime flags.
 	 */
-	if (!tnum_is_const(reg->var_off) && atype == BPF_READ &&
+	if (!tnum_is_const(reg->var_off) &&
+	    (atype == BPF_READ ||
+	     (atype == BPF_WRITE && !source_invariant && __btf_type_is_struct(t) &&
+	      livepatch_scalar_store(env, reg, value_regno))) &&
 	    !type_is_alloc(reg->type) && btf_type_is_struct(t) && off >= 0 &&
 	    reg->smin_value >= 0 && reg->umax_value <= t->size) {
 		const struct btf_member *member;
@@ -10757,6 +10773,16 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				continue;
 			inner = ((u64)off + reg->var_off.value - moff) & (bytes - 1);
 			if (inner + size > bytes)
+				continue;
+			/* Stores must cover one aligned, writable integer element.
+			 * Check the original type chain before discarding const.
+			 */
+			if (atype == BPF_WRITE &&
+			    (bytes != size || __btf_member_bit_offset(t, member) % (8 * size) ||
+			     !btf_type_is_int(element) || btf_int_offset(element) ||
+			     btf_int_bits(element) != 8 * size ||
+			     (btf_int_encoding(element) & BTF_INT_BOOL) ||
+			     !btf_plain_scalar_global(reg->btf, member->type)))
 				continue;
 			off = moff + inner;
 			array_access = true;

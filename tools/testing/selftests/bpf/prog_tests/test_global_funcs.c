@@ -705,6 +705,13 @@ static void subtest_address_projections(bool safe)
 		{ "reverse_delta", "reverse_delta_read", "tried to subtract pointer from scalar" },
 	};
 
+	check_projection("array_byte", safe, safe ? "invalid variable offset" : NULL);
+	check_projection("array_zero", safe, safe ? "invalid variable offset" : NULL);
+	check_projection("array_past", safe, "invalid variable offset");
+	check_projection("array_before", safe, "invalid variable offset");
+	check_projection("array_after", safe, "invalid variable offset");
+	check_projection("array_wide", safe, "invalid variable offset");
+	check_projection("array_record", safe, "invalid variable offset");
 	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
