@@ -752,6 +752,8 @@ static void subtest_address_projections(bool safe)
 	check_projection("node_cross", safe, "invalid mem access 'ptr_or_null_'");
 	check_projection("node_chain", safe, safe ? "invalid mem access 'ptr_or_null_'" : NULL);
 	check_projection("node_store", safe, "invalid mem access 'ptr_or_null_'");
+	check_projection("address_percpu", safe,
+			 safe ? "expected=percpu_ptr_" : NULL);
 	check_projection("leader_unguarded", safe, "invalid mem access 'rcu_ptr_or_null_'");
 	check_projection("leader_guarded", safe, NULL);
 	check_projection("leader_reload", safe, "invalid mem access 'rcu_ptr_or_null_'");
