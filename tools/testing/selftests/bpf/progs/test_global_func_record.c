@@ -336,6 +336,22 @@ NULLABLE_READ(probe_then_store, "r0 = *(u32 *)(r1 + %[state]); *(u32 *)(r1 + %[s
 NULLABLE_READ(probe_as_ptr, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
 NULLABLE_READ(probe_before, "r0 = *(u32 *)(r1 - 4)")
 NULLABLE_READ(probe_past, "r0 = *(u32 *)(r1 + 32760)")
+
+extern struct kobject *kernel_kobj __ksym;
+
+#define GLOBAL_READ(name, ops)							\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(struct rq *a, struct rq *b)				\
+	{									\
+		asm volatile("r1 = *(u64 *)(%[cell] + 0); " ops			\
+			     :: [cell] "r" (&kernel_kobj)			\
+			     : "r0", "r1", "memory");				\
+	}
+
+GLOBAL_READ(probe_global, "r1 = *(u64 *)(r1 + 0)")
+GLOBAL_READ(global_adjust, "r1 += 8; r0 = *(u64 *)(r1 + 0)")
+GLOBAL_READ(global_store, "r0 = *(u64 *)(r1 + 0); *(u64 *)(r1 + 0) = r0")
+GLOBAL_READ(global_past, "r0 = *(u64 *)(r1 + 32760)")
 #undef NULLABLE_READ
 
 /* Load only. Each pair differs by a single use of the result as a pointer. */

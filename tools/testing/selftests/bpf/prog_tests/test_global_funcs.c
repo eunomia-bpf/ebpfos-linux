@@ -715,6 +715,10 @@ static void subtest_address_projections(bool safe)
 			 "invalid mem access 'scalar'");
 	check_projection("probe_before", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_past", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_global", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("global_adjust", safe, "untrusted_ptr_or_null_");
+	check_projection("global_store", safe, "untrusted_ptr_or_null_");
+	check_projection("global_past", safe, "untrusted_ptr_or_null_");
 	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
