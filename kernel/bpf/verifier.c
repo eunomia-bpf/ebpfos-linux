@@ -11550,6 +11550,48 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	return type && btf_type_is_struct(type) && off + size <= type->size;
 }
 
+/* A nullable probe can supply the address for one adjacent integer read.
+ * Require a direct, unqualified pointer member and check the second load
+ * against its target before the first load can overwrite the base.
+ */
+static bool livepatch_probe_pair(struct bpf_verifier_env *env, const struct bpf_reg_state *reg,
+				 int off, int size)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[env->insn_idx];
+	const struct btf_type *record, *ptr, *target;
+	const struct btf_member *member;
+	const char *name;
+	u32 i, width;
+
+	if (!reg->nullable_field || size != sizeof(void *) ||
+	    insn->code != (BPF_LDX | BPF_MEM | BPF_DW) ||
+	    env->insn_idx + 1 >= env->prog->len || bpf_is_jmp_point(env, env->insn_idx + 1) ||
+	    BPF_CLASS(insn[1].code) != BPF_LDX || BPF_MODE(insn[1].code) != BPF_MEM ||
+	    insn[1].src_reg != insn->dst_reg || insn[1].off < 0)
+		return false;
+
+	record = btf_type_by_id(reg->btf, reg->btf_id);
+	if (!__btf_type_is_struct(record))
+		return false;
+	width = BPF_LDST_BYTES(insn + 1);
+	for_each_member(i, record, member) {
+		if (!member->name_off || __btf_member_bitfield_size(record, member) ||
+		    __btf_member_bit_offset(record, member) != off * BITS_PER_BYTE)
+			continue;
+		ptr = btf_type_by_id(reg->btf, member->type);
+		if (!ptr || !btf_type_is_ptr(ptr))
+			continue;
+		target = btf_type_by_id(reg->btf, ptr->type);
+		name = btf_name_by_offset(reg->btf, member->name_off);
+		return target && __btf_type_is_struct(target) &&
+		       insn[1].off + width <= target->size &&
+		       !type_is_rcu(env, reg, name, ptr->type) &&
+		       !type_is_rcu_or_null(env, reg, name, ptr->type) &&
+		       btf_int_word_field(reg->btf, ptr->type, insn[1].off, width);
+	}
+	return false;
+}
+
 static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regno,
 			    int off, int bpf_size, enum bpf_access_type t,
 			    int value_regno, bool strict_alignment_once, bool is_ldsx,
@@ -11845,9 +11887,20 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 					      source_invariant, move);
 	} else if (t == BPF_READ && probe_scalar &&
 		   livepatch_nullable_load(env, reg, off, size)) {
+		bool pair = livepatch_probe_pair(env, reg, off, size);
+
 		/* Only LDX passes probe_scalar. Force the fault-handled fixup
 		 * even if another path reached this load with a checked base.
 		 */
+		env->insn_aux_data[insn_idx].probe_load = true;
+		note_probe_read_scope(env);
+		mark_reg_unknown(env, regs, value_regno);
+		if (pair)
+			regs[value_regno].resident_path = RESIDENT_PROBE_NEXT;
+	} else if (t == BPF_READ && probe_scalar && reg->type == SCALAR_VALUE &&
+		   reg->resident_path == RESIDENT_PROBE_NEXT && is_livepatch_component(env)) {
+		/* Consume the proof even when the load uses a distinct destination. */
+		reg->resident_path = RESIDENT_NONE;
 		env->insn_aux_data[insn_idx].probe_load = true;
 		note_probe_read_scope(env);
 		mark_reg_unknown(env, regs, value_regno);

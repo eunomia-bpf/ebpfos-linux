@@ -395,6 +395,8 @@ TYPED_SPILL(typed_sum_other, "r0 = r1; r0 += r2; if r1 == 0 goto +2")
 	{									\
 		asm volatile("r1 = *(u64 *)(r1 + %[inode]); " ops		\
 			     :: [inode] "i" (__builtin_offsetof(struct file, f_inode)), \
+				[sb] "i" (__builtin_offsetof(struct inode, i_sb)), \
+				[magic] "i" (__builtin_offsetof(struct super_block, s_magic)), \
 				[last] "i" (sizeof(struct inode) - 1)		\
 			     : "r0", "r1", "r2", "memory");			\
 	}
@@ -407,6 +409,14 @@ INODE_PROBE(inode_first, "r2 = *(u32 *)(r1 + 0); if r2 == 0 goto +1; r1 += 8; "
 			 "r0 = *(u8 *)(r1 + 0)")
 INODE_PROBE(inode_last_path, "r2 = *(u32 *)(r1 + 0); if r2 == 0 goto +1; goto +1; "
 			     "r1 += 8; r0 = *(u8 *)(r1 + 0)")
+INODE_PROBE(sb_magic, "r1 = *(u64 *)(r1 + %[sb]); r0 = *(u64 *)(r1 + %[magic])")
+INODE_PROBE(sb_partial, "r2 = *(u64 *)(r1 + %[sb]); r0 = *(u32 *)(r2 + %[magic])")
+INODE_PROBE(sb_store, "r2 = *(u64 *)(r1 + %[sb]); *(u64 *)(r2 + %[magic]) = 0")
+INODE_PROBE(sb_reuse, "r2 = *(u64 *)(r1 + %[sb]); r0 = *(u64 *)(r2 + %[magic]); "
+		      "r0 = *(u64 *)(r2 + %[magic])")
+INODE_PROBE(sb_skip, "r0 = *(u32 *)(r1 + 0); r2 = 0; if r0 == 0 goto +1; "
+		     "r2 = *(u64 *)(r1 + %[sb]); "
+		     "r0 = *(u64 *)(r2 + %[magic])")
 #undef INODE_PROBE
 
 /* A plain pointer field supplies the layout of one list node. */
