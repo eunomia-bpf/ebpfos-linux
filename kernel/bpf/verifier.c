@@ -24165,6 +24165,28 @@ static int adjust_scalar_min_max_vals(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/* A test on combined address bits cannot discharge either input's
+ * NULL check. Require a separate guard on every alias, including spills,
+ * before reading either typed entry again.
+ */
+static void clear_combined_input_windows(struct bpf_verifier_state *vstate,
+					const struct bpf_reg_state *a,
+					const struct bpf_reg_state *b)
+{
+	struct bpf_func_state *frame;
+	struct bpf_reg_state *reg;
+
+	if (a->resident_path != RESIDENT_INPUT_WINDOW &&
+	    b->resident_path != RESIDENT_INPUT_WINDOW)
+		return;
+	bpf_for_each_reg_in_vstate(vstate, frame, reg, ({
+		if (reg->resident_path == RESIDENT_INPUT_WINDOW &&
+		    base_type(reg->type) == PTR_TO_BTF_ID &&
+		    (reg->id == a->id || reg->id == b->id))
+			reg->resident_path = RESIDENT_NONE;
+	}));
+}
+
 /* Handles ALU ops other than BPF_END, BPF_NEG and BPF_MOV: computes new min/max
  * and var_off.
  */
@@ -24264,6 +24286,8 @@ static int adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 			    (((opcode == BPF_OR || opcode == BPF_ADD) &&
 			      can_project_address(env, dst_reg)) ||
 			     (opcode == BPF_SUB && dst_reg->type == SCALAR_VALUE))) {
+				if (opcode != BPF_SUB)
+					clear_combined_input_windows(vstate, dst_reg, src_reg);
 				mark_reg_unknown(env, regs, insn->dst_reg);
 				return 0;
 			}
