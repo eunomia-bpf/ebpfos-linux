@@ -22972,12 +22972,15 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 	}
 
 	/* A displacement outside the pointer domain can still contribute
-	 * to an integer sum or difference. Forget both operands' address
-	 * facts before the destination could inherit any pointer state.
+	 * to an integer sum or difference. The result is a kernel address
+	 * the native function can load through: keep it a scalar address
+	 * word, so the access stays a probe load with no object bounds or
+	 * pointer trust, and managed references keep their old denial.
 	 */
 	if ((opcode == BPF_ADD || opcode == BPF_SUB) &&
 	    offset_out_of_range(smin_val) && can_project_address(env, ptr_reg)) {
 		__mark_reg_unknown(env, dst_reg);
+		dst_reg->address_word = true;
 		return 0;
 	}
 
