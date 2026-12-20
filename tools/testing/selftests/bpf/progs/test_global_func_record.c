@@ -330,7 +330,18 @@ TYPED_INPUT(typed_adjust, struct rq, "r1 += 8; r0 = *(u32 *)(r1 - 8)")
 TYPED_INPUT(typed_store, struct rq, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r2 + 0) = r0")
 TYPED_INPUT(typed_atomic, struct rq, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
 TYPED_INPUT(typed_chain, struct rq, "r2 = *(u64 *)(r1 + 0); r0 = *(u8 *)(r2 + 0)")
+TYPED_INPUT(typed_guard, struct rq, "r2 = r1; r2 |= r1; if r1 == 0 goto +1; r0 = *(u32 *)(r1 + 0)")
 #undef TYPED_INPUT
+
+/* Adding two addresses must also invalidate the saved source's probe. */
+SEC("?component/double_rq_lock")
+__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
+void typed_sum_spill(struct rq *a __arg_trusted __arg_nullable,
+		     struct rq *b __arg_trusted __arg_nullable)
+{
+	asm volatile("*(u64 *)(r10 - 8) = r2; r1 += r2; r2 = *(u64 *)(r10 - 8); "
+		     "r0 = *(u32 *)(r2 + 0)" ::: "r0", "r1", "r2", "memory");
+}
 
 /* A read of rq->idle must leave the nullable base unchanged. */
 #define NULLABLE_READ(name, ops)							\
