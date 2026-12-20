@@ -717,6 +717,8 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_adjusted", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_adjust_first", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_adjust_last", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_far_first", safe, "R1 invalid mem access 'untrusted_ptr_or_null_'");
+	check_projection("probe_far_last", safe, "R1 invalid mem access 'untrusted_ptr_or_null_'");
 	check_projection("probe_copy_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_atomic", safe, "untrusted_ptr_or_null_");
