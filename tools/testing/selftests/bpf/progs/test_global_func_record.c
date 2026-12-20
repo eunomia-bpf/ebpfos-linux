@@ -409,6 +409,26 @@ INODE_PROBE(inode_last_path, "r2 = *(u32 *)(r1 + 0); if r2 == 0 goto +1; goto +1
 			     "r1 += 8; r0 = *(u8 *)(r1 + 0)")
 #undef INODE_PROBE
 
+/* A plain pointer field supplies the layout of one list node. */
+extern struct task_struct init_task __ksym;
+
+#define NODE_PROBE(name, ops)							\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(struct rq *a, struct rq *b)				\
+	{									\
+		asm volatile("r1 = *(u64 *)(%[task] + %[next]); " ops		\
+			     :: [task] "r" (&init_task),				\
+				[next] "i" (__builtin_offsetof(struct task_struct, tasks.next)), \
+				[last] "i" (sizeof(struct list_head) - 1)		\
+			     : "r0", "r1", "r2", "memory");				\
+	}
+
+NODE_PROBE(node_last, "r0 = *(u8 *)(r1 + %[last])")
+NODE_PROBE(node_cross, "r0 = *(u16 *)(r1 + %[last])")
+NODE_PROBE(node_chain, "r2 = *(u64 *)(r1 + 0); r0 = *(u64 *)(r2 + 0)")
+NODE_PROBE(node_store, "r2 = r1; r0 = *(u64 *)(r1 + 0); *(u64 *)(r2 + 0) = r0")
+#undef NODE_PROBE
+
 /* A read of rq->idle must leave the nullable base unchanged. */
 #define NULLABLE_READ(name, ops)							\
 	SEC("?component/double_rq_lock")						\
