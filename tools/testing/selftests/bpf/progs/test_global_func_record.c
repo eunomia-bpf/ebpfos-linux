@@ -526,22 +526,34 @@ PROJECTION(object_or_stack, "r3 = *(u32 *)(r1 + 0); r2 = r10; r2 += -4; "
 PROJECTION(object_or_oob, "r3 = *(u32 *)(r1 + 0); r2 = r10; "
 			  "if r3 == 0 goto +1; r2 = r1; r0 = *(u32 *)(r2 + 0)")
 
-/* Exercise both visit orders at a load shared with a global variable. */
-#define MAP_LOAD(name, select)							\
+/* Exercise both visit orders and check each side against its own extent. */
+volatile unsigned int map_word;
+
+#define MAP_ACCESS(name, word, ops)						\
 	SEC("?component/double_rq_lock")					\
 	__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))		\
 	void name(struct rq *a __arg_trusted, struct rq *b __arg_trusted)	\
 	{									\
-		asm volatile("r3 = *(u32 *)(r1 + 0); " select "; "		\
-			     "r0 = *(u32 *)(r2 + 0)" :: [table] "r" (&wide)	\
+		asm volatile("r3 = *(u32 *)(r1 + 0); " ops			\
+			     :: [table] "r" (&word), [end] "i" (sizeof(struct rq)) \
 			     : "r0", "r1", "r2", "r3", "memory");		\
 	}
+
+#define MAP_LOAD(name, select) MAP_ACCESS(name, wide, select "; r0 = *(u32 *)(r2 + 0)")
 
 MAP_LOAD(map_first, "if r3 == 0 goto +1; r2 = %[table]")
 MAP_LOAD(map_last, "r2 = %[table]; if r3 == 0 goto +1; r2 = r1")
 MAP_LOAD(map_past, "if r3 == 0 goto +2; r2 = %[table]; r2 += 256")
 MAP_LOAD(map_cross, "r2 = %[table]; r2 += 256; if r3 == 0 goto +1; r2 = r1")
+MAP_LOAD(map_record_range, "r0 = r3; r0 &= 1; r0 *= %[end]; r2 += r0; "
+			   "if r3 != 0 goto +1; r2 = %[table]")
 #undef MAP_LOAD
+
+/* A scalar probe outside the record cannot supply a pointer. */
+MAP_ACCESS(map_record_word, wide, "r2 += %[end]; if r3 == 0 goto +1; goto +1; r2 = %[table]; "
+	   "r0 = *(u32 *)(r2 + 0); r0 = *(u32 *)(r0 + 0)")
+MAP_ACCESS(map_store, map_word, "if r3 == 0 goto +1; r2 = %[table]; *(u32 *)(r2 + 0) = r3")
+#undef MAP_ACCESS
 
 struct oversized_window {
 	struct rq rq;
