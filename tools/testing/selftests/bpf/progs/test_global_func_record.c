@@ -343,6 +343,25 @@ NULLABLE_READ(probe_cross, "r0 = *(u16 *)(r1 + %[last])")
 NULLABLE_READ(probe_past, "r0 = *(u8 *)(r1 + %[end])")
 #undef NULLABLE_READ
 
+/* Reach one load with a guard on both paths, then on either path alone. */
+#define PROBE_JOIN(name, branches)							\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(struct rq *a __arg_trusted, struct rq *b)			\
+	{										\
+		asm volatile("r2 = *(u32 *)(r1 + %[count]); r1 = *(u64 *)(r1 + %[idle]); " \
+			     branches "; r0 = *(u32 *)(r1 + %[state])"			\
+			     :: [count] "i" (__builtin_offsetof(struct rq, nr_running)), \
+				[idle] "i" (__builtin_offsetof(struct rq, idle)),	\
+				[state] "i" (__builtin_offsetof(struct task_struct, __state)) \
+			     : "r0", "r1", "r2", "memory");				\
+	}
+
+PROBE_JOIN(probe_join_checked, "if r2 == 0 goto +2; if r1 == 0 goto +3; "
+			       "goto +1; if r1 == 0 goto +1")
+PROBE_JOIN(probe_join_first, "if r2 == 0 goto +1; if r1 == 0 goto +1")
+PROBE_JOIN(probe_join_last, "if r2 == 0 goto +1; goto +1; if r1 == 0 goto +1")
+#undef PROBE_JOIN
+
 /* A guard on idle cannot establish that stop is non-NULL. */
 SEC("?component/double_rq_lock")
 NATIVE void probe_guard_other(struct rq *a __arg_trusted, struct rq *b)
