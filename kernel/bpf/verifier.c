@@ -11723,10 +11723,36 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		bool rdonly_untrusted = rdonly_mem && (reg->type & PTR_UNTRUSTED);
 		bool livepatch = is_livepatch_component(env);
 
+		/* A compiled definition dereferences a nullable pointer
+		 * argument whose null check the resident caller already did.
+		 * Only a probe-read LDX is admitted; writes stay denied and
+		 * the register keeps its nullable type.
+		 */
 		if (type_may_be_null(reg->type)) {
-			verbose(env, "R%d invalid mem access '%s'\n", regno,
-				reg_type_str(env, reg->type));
-			return -EACCES;
+			s64 lo, hi;
+
+			if (tnum_is_const(reg->var_off))
+				lo = hi = (s64)reg->var_off.value;
+			else
+				lo = reg->smin_value, hi = reg->smax_value;
+			if (!livepatch || !bpf_native_func_entry(env->prog) ||
+			    t != BPF_READ || !probe_scalar || !env->allow_ptr_leaks ||
+			    !env->prog->gpl_compatible ||
+			    reg->resident_path == RESIDENT_INPUT_WINDOW ||
+			    rdonly_untrusted || reg->ref_obj_id || type_is_alloc(reg->type) ||
+			    (reg->type & (MEM_USER | MEM_PERCPU)) || reg->mem_btf_id ||
+			    value_regno < 0 || lo < 0 || hi < lo || off < 0 ||
+			    hi > S64_MAX - off - size ||
+			    (reg->mem_size && hi + off + size > reg->mem_size)) {
+				verbose(env, "R%d invalid mem access '%s'\n", regno,
+					reg_type_str(env, reg->type));
+				return -EACCES;
+			}
+			env->insn_aux_data[insn_idx].probe_load = true;
+			note_probe_read_scope(env);
+			mark_reg_unknown(env, regs, value_regno);
+			regs[value_regno].address_word = size == BPF_REG_SIZE;
+			return 0;
 		}
 
 		/* A safe caller may have supplied read-only storage. Enforce
@@ -28809,6 +28835,66 @@ static bool livepatch_input_window(struct bpf_verifier_env *env, u32 index,
 	return slot->reg == arg->reg && slot->words == 1 && slot->size == sizeof(void *);
 }
 
+/* A component's byte window narrows the resident record. A wider array
+ * declares bytes the resident pointee does not have.
+ */
+static bool livepatch_input_exceeds(const struct bpf_verifier_env *env, u32 index,
+				   const struct bpf_native_arg *location, u32 mem_size)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct btf_type *proto, *ptr, *record;
+
+	if (!is_livepatch_component(env) || !bpf_native_func_entry(env->prog) ||
+	    aux->attach_btf != btf_vmlinux || aux->dst_prog || aux->trusted_kernel ||
+	    !location || location->reg < 0 || location->words != 1 ||
+	    location->size != sizeof(void *) || !mem_size)
+		return false;
+	proto = ebpfos_entry_proto(aux);
+	if (!proto || index >= btf_type_vlen(proto))
+		return false;
+	{
+		const struct btf_type *fn = btf_type_by_id(btf_vmlinux, aux->attach_btf_id);
+		const struct btf_type *rproto;
+
+		if (!btf_type_is_func(fn))
+			return false;
+		rproto = btf_type_by_id(btf_vmlinux, fn->type);
+		if (!btf_type_is_func_proto(rproto) ||
+		    btf_type_vlen(rproto) != btf_type_vlen(proto))
+			return false;
+	}
+	ptr = btf_type_skip_modifiers(btf_vmlinux, btf_params(proto)[index].type, NULL);
+	record = ptr && btf_type_is_ptr(ptr) ?
+		btf_type_skip_modifiers(btf_vmlinux, ptr->type, NULL) : NULL;
+	if (!record || !__btf_type_is_struct(record) || mem_size <= record->size)
+		return false;
+	/* Only the resident record or a struct that starts with it (its
+	 * oversized variant) is narrowed by the component's byte window.
+	 * A different pointee (net_device vs net) is its own type.
+	 */
+	{
+		const struct btf_type *cptr = btf_type_skip_modifiers(env->prog->aux->btf,
+			location->type_id, NULL);
+		const struct btf_type *crecord, *first;
+		const struct btf_member *m;
+		const char *rname, *cname;
+
+		crecord = cptr && btf_type_is_ptr(cptr) ?
+			btf_type_skip_modifiers(env->prog->aux->btf, cptr->type, NULL) : NULL;
+		if (!crecord || !__btf_type_is_struct(crecord) || !btf_type_vlen(crecord))
+			return false;
+		m = &btf_members(crecord)[0];
+		if (__btf_member_bit_offset(crecord, m) || __btf_member_bitfield_size(crecord, m))
+			return false;
+		first = btf_type_skip_modifiers(env->prog->aux->btf, m->type, NULL);
+		if (!first || !__btf_type_is_struct(first) || first->size != record->size)
+			return false;
+		rname = btf_name_by_offset(btf_vmlinux, record->name_off);
+		cname = btf_name_by_offset(env->prog->aux->btf, first->name_off);
+		return rname && cname && !strcmp(rname, cname);
+	}
+}
+
 /* A hidden result pointer or a multiword value can shift later inputs
  * even when their individual C types match the resident parameters.
  */
@@ -29312,6 +29398,14 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 			}
 			if (!subprog && (base_type(arg->arg_type) == ARG_PTR_TO_MEM ||
 					 base_type(arg->arg_type) == ARG_PTR_TO_BTF_ID)) {
+				if (base_type(arg->arg_type) == ARG_PTR_TO_MEM &&
+				    (arg->arg_type & PTR_MAYBE_NULL) &&
+				    livepatch_input_exceeds(env, ai, location, arg->mem_size)) {
+					verbose(env, "R%u invalid mem access '%s'\n", i,
+						reg_type_str(env, reg->type));
+					ret = -EACCES;
+					goto out;
+				}
 				if (!arg->mem_size_reg && !arg->has_btf_offset &&
 				    livepatch_input_window(env, ai, location, reg))
 					reg->resident_path = RESIDENT_INPUT_WINDOW;
