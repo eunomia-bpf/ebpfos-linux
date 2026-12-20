@@ -331,6 +331,11 @@ TYPED_INPUT(typed_store, struct rq, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r2
 TYPED_INPUT(typed_atomic, struct rq, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
 TYPED_INPUT(typed_chain, struct rq, "r2 = *(u64 *)(r1 + 0); r0 = *(u8 *)(r2 + 0)")
 TYPED_INPUT(typed_guard, struct rq, "r2 = r1; r2 |= r1; if r1 == 0 goto +1; r0 = *(u32 *)(r1 + 0)")
+/* Only one path retains the entry origin at the shared load. */
+TYPED_INPUT(typed_merge_first, struct rq, "r0 = r1; if r2 == 0 goto +1; r0 |= r1; "
+	    "r0 = *(u32 *)(r1 + 0)")
+TYPED_INPUT(typed_merge_last, struct rq, "r0 = r1; if r2 == 0 goto +1; goto +1; r0 |= r1; "
+	    "r0 = *(u32 *)(r1 + 0)")
 #undef TYPED_INPUT
 
 /* Adding two addresses must also invalidate the saved source's probe. */
