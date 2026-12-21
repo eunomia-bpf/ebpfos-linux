@@ -29437,6 +29437,18 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog)
 				}
 				reg->native_input_bits = 32;
 			}
+			/* A pointer argument rewritten as a 64-bit integer in the
+			 * component's own prototype still names an address when
+			 * the compiled body dereferences it. Gate on the final
+			 * scalar argument register and the other livepatch probe
+			 * guards; bits is re-derived for this argument above.
+			 */
+			if (!subprog && location && !stacked && location->reg >= 0 &&
+			    location->words == 1 && arg->arg_type == ARG_ANYTHING &&
+			    reg->type == SCALAR_VALUE && bits == 64 &&
+			    env->allow_ptr_leaks && env->prog->gpl_compatible &&
+			    is_livepatch_component(env))
+				reg->address_word = true;
 			if (stacked) {
 				u32 end = sub->native_local_stack + round_up(sub->native_arg_out, 8) +
 					round_up(sub->native_arg_in, 8);
