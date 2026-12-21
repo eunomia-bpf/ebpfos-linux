@@ -694,8 +694,9 @@ static void subtest_address_projections(bool safe)
 				      "invalid mem access 'mem_or_null'";
 	static const struct {
 		const char *name, *read, *denial;
+		bool livepatch_ok;
 	} cases[] = {
-		{ "mixed_spill", "mixed_spill_read", "invalid size of register spill" },
+		{ "mixed_spill", "mixed_spill_read", "invalid size of register spill", true },
 		{ "word_spill", "word_spill_read", "invalid size of register spill" },
 		{ "word_alu", "word_alu_read", "32-bit pointer arithmetic prohibited" },
 		{ "variable_mask", "variable_mask_read", "bitwise operator |= on pointer prohibited" },
@@ -911,7 +912,8 @@ static void subtest_address_projections(bool safe)
 	for (int i = 0; i < ARRAY_SIZE(cases); i++) {
 		check_projection(cases[i].name, safe, safe ? cases[i].denial : NULL);
 		check_projection(cases[i].read, safe,
-				 safe ? cases[i].denial : "invalid mem access 'scalar'");
+				 safe ? cases[i].denial :
+				 (cases[i].livepatch_ok ? NULL : "invalid mem access 'scalar'"));
 	}
 }
 
