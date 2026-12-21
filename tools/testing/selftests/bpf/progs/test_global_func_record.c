@@ -752,3 +752,14 @@ NATIVE void address_percpu(struct rq *a, struct rq *b)
 			[this_cpu] "i" (BPF_FUNC_this_cpu_ptr)
 		     : "r0", "r1", "r2", "r3", "r4", "r5", "memory");
 }
+
+/* The prototype rewrites a pointer parameter as an integer word. */
+#define INPUT_ADDRESS(name, ops)						\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(__u64 a, __u64 b)					\
+	{									\
+		asm volatile(ops ::: "r0", "r1", "r2", "memory");		\
+	}
+
+INPUT_ADDRESS(input_address, "r0 = *(u32 *)(r1 + 0)")
+INPUT_ADDRESS(input_address_store, "*(u64 *)(r1 + 0) = 0")

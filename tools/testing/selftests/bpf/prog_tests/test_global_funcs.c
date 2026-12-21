@@ -710,6 +710,8 @@ static void subtest_address_projections(bool safe)
 		{ "reverse_delta", "reverse_delta_read", "tried to subtract pointer from scalar" },
 	};
 
+	check_projection("input_address", safe, safe ? "safe policy:" : NULL);
+	check_projection("input_address_store", safe, safe ? "safe policy:" : NULL);
 	check_projection("typed_last", safe, safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection("typed_cross", safe, "trusted_ptr_or_null_");
 	check_projection("typed_other", safe, safe ? "safe policy:" : "trusted_ptr_or_null_");
