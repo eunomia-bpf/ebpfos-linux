@@ -11791,6 +11791,24 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			mark_reg_unknown(env, regs, value_regno);
 			regs[value_regno].address_word = size == BPF_REG_SIZE;
 			err = 0;
+		} else if (err && livepatch && env->allow_ptr_leaks &&
+		    env->prog->gpl_compatible && t == BPF_WRITE &&
+		    value_regno >= 0 && !type_may_be_null(reg->type) &&
+		    !reg->ref_obj_id && !type_is_alloc(reg->type) &&
+		    !(reg->type & (MEM_USER | MEM_PERCPU)) &&
+		    tnum_is_const(reg->var_off) &&
+		    (s64)reg->var_off.value + off < BPF_MAX_VAR_OFF &&
+		    (s64)reg->var_off.value + off > -BPF_MAX_VAR_OFF &&
+		    !is_pointer_value(env, value_regno)) {
+			/* A compiled definition stores through a fixed pointer
+			 * offset the caller's pointee extent does not cover
+			 * (e.g. a pointer array walked past one element).
+			 * Native stored to the same kernel address; keep the
+			 * store plain for a livepatch entry pointer with a
+			 * small constant offset. NULL, user, per-CPU,
+			 * referenced and allocated pointers stay bounded.
+			 */
+			err = 0;
 		} else if (!err && t == BPF_READ && value_regno >= 0) {
 			bool displacement = resident_cpu_displacement(env, reg, off, size);
 
