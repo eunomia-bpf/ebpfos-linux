@@ -15080,6 +15080,17 @@ static u32 native_scalar_result_bytes(const struct btf_type *type)
  return bits == type->size * 8 ? type->size : 8;
 }
 
+/* A pointer result normalized to its integer word: the componentizer
+ * renames the promoted BTF result type so linking keeps the scalar ABI.
+ * Under livepatch it is still a kernel address the native code uses as one.
+ */
+static bool native_address_result(const struct btf *btf, const struct btf_type *type)
+{
+	if (!type || !btf_type_is_int(type) || type->size != sizeof(u64))
+		return false;
+	return !strcmp(btf_name_by_offset(btf, type->name_off), "__ebpfos_address_result");
+}
+
 static const struct btf_type *native_subprog_result_type(struct bpf_verifier_env *env, int subprog)
 {
  const struct btf *btf = env->prog->aux->btf;
@@ -16242,6 +16253,10 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			mark_reg_unknown(env, caller->regs, BPF_REG_0);
 			caller->regs[BPF_REG_0].subreg_def = DEF_NOT_SUBREG;
 			mark_native_scalar_result(env, native_subprog_result_type(env, subprog));
+			if (is_livepatch_component(env) &&
+			    native_address_result(env->prog->aux->btf,
+						 native_subprog_result_type(env, subprog)))
+				caller->regs[BPF_REG_0].address_word = true;
 			if (bpf_subprog_returns_two_regs(env, subprog)) {
 				mark_reg_unknown(env, caller->regs, BPF_REG_3);
 				caller->regs[BPF_REG_3].subreg_def = DEF_NOT_SUBREG;
