@@ -670,7 +670,34 @@ INPUT_WINDOW(input_store, u64, "r0 = *(u32 *)(r1 + 0); *(u32 *)(r1 + 0) = r0")
 INPUT_WINDOW(input_alias_store, u64, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r2 + 0) = r0")
 INPUT_WINDOW(input_atomic, u64, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
 INPUT_WINDOW(input_deref, u64, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
+INPUT_WINDOW(input_store_past, u64, "*(u32 *)(r1 + 8) = 1")
 #undef INPUT_WINDOW
+
+#define INPUT_TAG(name, tag, ops)						\
+	SEC("?component/double_rq_lock")						\
+	NATIVE void name(u64 __attribute__((btf_type_tag(tag))) *a, struct rq *b)\
+	{									\
+		asm volatile(ops ::: "r0", "r1", "r2", "memory");		\
+	}
+
+INPUT_TAG(input_user, "user", "r0 = *(u32 *)(r1 + 8)")
+INPUT_TAG(input_percpu, "percpu", "r0 = *(u32 *)(r1 + 8)")
+#undef INPUT_TAG
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 4096);
+} ringbuf SEC(".maps");
+
+SEC("?component/double_rq_lock")
+NATIVE void input_ref(struct rq *a, struct rq *b)
+{
+	asm volatile("r1 = %[map]; r2 = 8; r3 = 0; call %[reserve]; "
+		     "if r0 == 0 goto 1f; r1 = r0; r0 = *(u32 *)(r1 + 8); 1:"
+		     :: [map] "r" (&ringbuf),
+			[reserve] "i" (BPF_FUNC_ringbuf_reserve)
+		     : "r0", "r1", "r2", "r3", "memory");
+}
 
 PROJECTION_PAIR(mixed_spill, "*(u64 *)(r10 - 8) = r1; *(u16 *)(r10 - 8) = r2; "
 			    "r1 = *(u64 *)(r10 - 8)")

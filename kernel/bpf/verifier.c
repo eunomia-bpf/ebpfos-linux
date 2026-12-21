@@ -11772,7 +11772,26 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			return 0;
 		}
 		err = check_mem_window(env, regno, off, size, t, false);
-		if (!err && t == BPF_READ && value_regno >= 0) {
+		/* A compiled definition reads the kernel object it was handed
+		 * without the C pointee giving the extent: a `char *` scan
+		 * runs past its first byte and `container_of` reads before
+		 * or after the nominal struct. Native's read simply drops
+		 * those bits if the page is bad; keep this load fault-handled
+		 * the same way and take no extent fact from it. The word is
+		 * still bounded by the process address space, not by an
+		 * object, and stays the same scalar (or address word).
+		 * Writes are not probe-safe and stay on the bounded path.
+		 */
+		if (err && livepatch && t == BPF_READ &&
+		    probe_scalar && env->allow_ptr_leaks && env->prog->gpl_compatible &&
+		    value_regno >= 0 && !reg->ref_obj_id && !type_is_alloc(reg->type) &&
+		    !(reg->type & (MEM_USER | MEM_PERCPU))) {
+			env->insn_aux_data[insn_idx].probe_load = true;
+			note_probe_read_scope(env);
+			mark_reg_unknown(env, regs, value_regno);
+			regs[value_regno].address_word = size == BPF_REG_SIZE;
+			err = 0;
+		} else if (!err && t == BPF_READ && value_regno >= 0) {
 			bool displacement = resident_cpu_displacement(env, reg, off, size);
 
 			mark_reg_unknown(env, regs, value_regno);
