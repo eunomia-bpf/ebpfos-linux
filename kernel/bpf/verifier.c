@@ -12305,7 +12305,9 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		 * net->mib.net_statistics). Classify the base before marking
 		 * the destination can overwrite it.
 		 */
-		if (size == BPF_REG_SIZE) {
+		if (size == BPF_REG_SIZE && !reg->nullable_index && off >= 0 &&
+		    tnum_equals_const(reg->var_off, 0) &&
+		    !reg->smin_value && !reg->smax_value) {
 			enum bpf_type_flag field_flags = 0;
 			bool nullable;
 			u32 pointee;
@@ -25198,10 +25200,12 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 					}
 				}
 			}
-			if (!keep)
+			if (!keep) {
 				regs[insn->dst_reg].nullable_field = false;
-			else if (var_index)
+				regs[insn->dst_reg].nullable_index = false;
+			} else if (var_index) {
 				regs[insn->dst_reg].nullable_index = true;
+			}
 		}
 		if (regs[insn->dst_reg].resident_path == RESIDENT_INPUT_WINDOW &&
 		    base_type(regs[insn->dst_reg].type) == PTR_TO_BTF_ID)
