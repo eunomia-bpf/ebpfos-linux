@@ -11910,7 +11910,8 @@ static bool livepatch_probe_pair(struct bpf_verifier_env *env, const struct bpf_
 	u32 i, width, ptr_word;
 	*pointer_word = false;
 
-	if (!reg->nullable_field || size != sizeof(void *) ||
+	if (!reg->nullable_field || reg->nullable_index || off < 0 ||
+	    size != sizeof(void *) ||
 	    !tnum_equals_const(reg->var_off, 0) ||
 	    insn->code != (BPF_LDX | BPF_MEM | BPF_DW) ||
 	    env->insn_idx + 1 >= env->prog->len || bpf_is_jmp_point(env, env->insn_idx + 1) ||
@@ -25158,22 +25159,31 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		 * Constant adds still lose the field view (boundary checks stay).
 		 */
 		{
-			bool var_index = false;
+			bool keep = false, var_index = false;
 
 			if (is_livepatch_component(env) && opcode == BPF_ADD &&
 			    regs[insn->dst_reg].nullable_field &&
 			    base_type(regs[insn->dst_reg].type) == PTR_TO_BTF_ID &&
 			    type_may_be_null(regs[insn->dst_reg].type)) {
-				if (!tnum_is_const(regs[insn->dst_reg].var_off))
+				if (!tnum_is_const(regs[insn->dst_reg].var_off)) {
+					keep = true;
 					var_index = true;
-				else if (BPF_SRC(insn->code) == BPF_X &&
-					 insn->src_reg != insn->dst_reg &&
-					 regs[insn->src_reg].type == SCALAR_VALUE &&
-					 !tnum_is_const(regs[insn->src_reg].var_off))
-					var_index = true;
+				} else if (BPF_SRC(insn->code) == BPF_X &&
+					   insn->src_reg != insn->dst_reg &&
+					   regs[insn->src_reg].type == SCALAR_VALUE) {
+					if (!tnum_is_const(regs[insn->src_reg].var_off)) {
+						keep = true;
+						var_index = true;
+					} else if (!regs[insn->src_reg].var_off.value) {
+						/* Adding zero leaves the base intact. */
+						keep = true;
+					}
+				}
 			}
-			if (!var_index)
+			if (!keep)
 				regs[insn->dst_reg].nullable_field = false;
+			else if (var_index)
+				regs[insn->dst_reg].nullable_index = true;
 		}
 		if (regs[insn->dst_reg].resident_path == RESIDENT_INPUT_WINDOW &&
 		    base_type(regs[insn->dst_reg].type) == PTR_TO_BTF_ID)

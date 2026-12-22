@@ -163,6 +163,8 @@ struct bpf_reg_state {
 	bool address_word;
 	/* Unmodified nullable pointer read from a vmlinux field. */
 	bool nullable_field;
+	/* nullable_field whose offset came from an untracked pointer add. */
+	bool nullable_index;
 	/* Part of the compared register prefix, cleared on reinitialization. */
 	u8 resident_path, resident_arg;
 	struct tnum var_off;
