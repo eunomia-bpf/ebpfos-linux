@@ -11857,6 +11857,7 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 				    const struct bpf_reg_state *reg, int off, int size)
 {
 	const struct btf_type *type;
+	s64 hi;
 
 	if (!(reg->nullable_field && nullable_record_field(reg->type)) &&
 	    !(reg->resident_path == RESIDENT_INPUT_WINDOW &&
@@ -11867,7 +11868,8 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	    reg->ref_obj_id || off < -(s64)BPF_MAX_VAR_OFF ||
 	    off > BPF_MAX_VAR_OFF ||
 	    reg->smin_value > reg->smax_value ||
-	    reg->smax_value > S64_MAX - off - size)
+	    check_add_overflow(reg->smax_value, (s64)off, &hi) ||
+	    check_add_overflow(hi, (s64)size, &hi))
 		return false;
 	if (!(reg->nullable_field && nullable_record_field(reg->type))) {
 		if (off < 0 || reg->smin_value || reg->smax_value ||
