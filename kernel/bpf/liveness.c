@@ -263,10 +263,13 @@ bpf_insn_successors(struct bpf_verifier_env *env, u32 idx)
 	if (bpf_native_seq_insn(insn)) {
 		const struct bpf_native_seq *seq = bpf_native_seq_get(prog, insn->imm);
 
-		if (seq && seq->gotos_count == 1) {
+		if (seq && (seq->gotos_count == 1 || seq->gotos_count == 2)) {
 			const struct bpf_native_goto *branch = (const void *)seq + seq->gotos_offset;
+			u32 j;
 
-			succ->items[succ->cnt++] = idx + 1 + branch->delta;
+			for (j = 0; j < seq->gotos_count; j++)
+				if (branch[j].delta)
+					succ->items[succ->cnt++] = idx + 1 + branch[j].delta;
 		}
 	}
 

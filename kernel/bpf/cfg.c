@@ -458,15 +458,23 @@ static int visit_insn(int t, struct bpf_verifier_env *env)
 		if (bpf_native_seq_insn(insn)) {
 			const struct bpf_native_seq *seq = bpf_native_seq_get(env->prog, insn->imm);
 
-			if (seq && seq->gotos_count == 1) {
+			if (seq && (seq->gotos_count == 1 || seq->gotos_count == 2)) {
 				const struct bpf_native_goto *branch =
 					(const void *)seq + seq->gotos_offset;
+				u32 j;
 
 				mark_prune_point(env, t);
 				ret = push_insn(t, t + 1, FALLTHROUGH, env);
 				if (ret)
 					return ret;
-				return push_insn(t, t + 1 + branch->delta, BRANCH, env);
+				for (j = 0; j < seq->gotos_count; j++) {
+					if (!branch[j].delta)
+						continue;
+					ret = push_insn(t, t + 1 + branch[j].delta, BRANCH, env);
+					if (ret)
+						return ret;
+				}
+				return ret;
 			}
 		}
 		if (bpf_is_async_callback_calling_insn(insn))

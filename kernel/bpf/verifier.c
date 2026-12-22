@@ -3331,6 +3331,7 @@ enum native_kop_metadata {
 	NATIVE_KOP_SMP_LOCKS = 4,
 	NATIVE_KOP_IDENTITY = 8,
 	NATIVE_KOP_FAULT_LOAD = 16,
+	NATIVE_KOP_STATIC_BRANCH = 32,
 };
 
 /* A matcher-local view only: unrecognised records retain their old route. */
@@ -3339,6 +3340,7 @@ static bool native_kop_object(const struct bpf_prog *prog,
 			      struct native_kop_object *object, u32 metadata)
 {
 	bool alternatives = metadata & NATIVE_KOP_ALTERNATIVES;
+	bool static_branch = metadata & NATIVE_KOP_STATIC_BRANCH;
 	bool identity = metadata & NATIVE_KOP_IDENTITY;
 	const struct bpf_native_seq *seq;
 	const Elf64_Ehdr *elf;
@@ -3350,8 +3352,10 @@ static bool native_kop_object(const struct bpf_prog *prog,
 	if (!IS_ENABLED(CONFIG_X86_64) || !bpf_native_seq_insn(insn))
 		return false;
 	seq = bpf_native_seq_get(prog, insn->imm);
-	if (!seq || (!identity && seq->gotos_count &&
-		     (!(metadata & NATIVE_KOP_FAULT_LOAD) || seq->gotos_count != 1)) ||
+	if (!seq || (!identity &&
+		     (static_branch ? seq->gotos_count != 2 :
+		      (seq->gotos_count &&
+		       (!(metadata & NATIVE_KOP_FAULT_LOAD) || seq->gotos_count != 1)))) ||
 	    seq->elf_size < sizeof(*elf))
 		return false;
 	elf = (const void *)seq + seq->elf_offset;
@@ -3394,14 +3398,14 @@ static bool native_kop_object(const struct bpf_prog *prog,
 		/* Patching or fault recovery can change the returning state.
 		 * Leave those sequences on their existing trusted route.
 		 */
-		if ((!alternatives && !strcmp(name, ".altinstructions")) ||
+		if ((!(alternatives || static_branch) && !strcmp(name, ".altinstructions")) ||
 		    !strcmp(name, "__jump_table") ||
 		    (!(metadata & (NATIVE_KOP_MSR_RECOVERY | NATIVE_KOP_FAULT_LOAD)) &&
 		     !strcmp(name, "__ex_table")))
 			return false;
 		if ((section->sh_flags & SHF_ALLOC) &&
 		    !(section->sh_flags & SHF_EXECINSTR) && strcmp(name, "__bug_table") &&
-		    !(alternatives && !strcmp(name, ".altinstructions")) &&
+		    !((alternatives || static_branch) && !strcmp(name, ".altinstructions")) &&
 		    !((metadata & (NATIVE_KOP_MSR_RECOVERY | NATIVE_KOP_FAULT_LOAD)) &&
 		      !strcmp(name, "__ex_table")) &&
 		    !((metadata & NATIVE_KOP_SMP_LOCKS) && !strcmp(name, ".smp_locks")) &&
@@ -3410,7 +3414,9 @@ static bool native_kop_object(const struct bpf_prog *prog,
 			return false;
 		if (!(section->sh_flags & SHF_EXECINSTR))
 			continue;
-		if (alternatives && !strcmp(name, ".altinstr_replacement") &&
+		if ((alternatives || static_branch) &&
+		    (!strcmp(name, ".altinstr_replacement") ||
+		     (static_branch && !strcmp(name, ".altinstr_aux"))) &&
 		    section->sh_type == SHT_PROGBITS)
 			continue;
 		if (text || strcmp(name, ".text") || section->sh_type != SHT_PROGBITS)
@@ -3633,6 +3639,284 @@ static bool native_kop_external_identity(const struct bpf_prog *prog, const char
 		}
 	}
 	return true;
+}
+
+/* Resolve one relocation in a section by its field offset. Only the exact
+ * reloc types the static-branch matcher accepts are returned.
+ */
+struct native_reloc {
+	u32 type;
+	const Elf64_Sym *symbol;
+	const char *name;
+	s64 addend;
+};
+
+static bool native_seq_find_reloc(const struct native_kop_object *object,
+				 u32 table, u32 field, struct native_reloc *out)
+{
+	u32 i, j, found = 0;
+
+	for (i = 1; i < object->elf->e_shnum; i++) {
+		const Elf64_Shdr *section = &object->sections[i], *symbols;
+		const Elf64_Rela *relocations;
+
+		if (section->sh_type != SHT_RELA || !section->sh_size ||
+		    section->sh_info != table)
+			continue;
+		if (section->sh_size % sizeof(*relocations) ||
+		    section->sh_link >= object->elf->e_shnum ||
+		    section->sh_offset > object->seq->elf_size ||
+		    section->sh_size > object->seq->elf_size - section->sh_offset)
+			return false;
+		symbols = &object->sections[section->sh_link];
+		if (symbols->sh_type != SHT_SYMTAB ||
+		    symbols->sh_entsize != sizeof(Elf64_Sym) ||
+		    symbols->sh_size % sizeof(Elf64_Sym) ||
+		    symbols->sh_offset > object->seq->elf_size ||
+		    symbols->sh_size > object->seq->elf_size - symbols->sh_offset)
+			return false;
+		relocations = (const void *)object->elf + section->sh_offset;
+		for (j = 0; j < section->sh_size / sizeof(*relocations); j++) {
+			const Elf64_Rela *reloc = &relocations[j];
+			const Elf64_Sym *symbol;
+			const Elf64_Shdr *strings;
+
+			if (reloc->r_offset != field)
+				continue;
+			if (++found != 1)
+				return false;
+			if (ELF64_R_SYM(reloc->r_info) >=
+			    symbols->sh_size / sizeof(*symbol))
+				return false;
+			symbol = (const void *)object->elf + symbols->sh_offset +
+				 ELF64_R_SYM(reloc->r_info) * sizeof(*symbol);
+			if (symbols->sh_link >= object->elf->e_shnum)
+				return false;
+			strings = &object->sections[symbols->sh_link];
+			if (strings->sh_type != SHT_STRTAB || !strings->sh_size ||
+			    strings->sh_offset > object->seq->elf_size ||
+			    strings->sh_size > object->seq->elf_size - strings->sh_offset ||
+			    symbol->st_name >= strings->sh_size ||
+			    !memchr((const void *)object->elf + strings->sh_offset + symbol->st_name,
+				    0, strings->sh_size - symbol->st_name))
+				return false;
+			out->type = ELF64_R_TYPE(reloc->r_info);
+			out->symbol = symbol;
+			out->addend = reloc->r_addend;
+			out->name = (const void *)object->elf + strings->sh_offset +
+				    symbol->st_name;
+		}
+	}
+	return found == 1;
+}
+
+static bool native_seq_reloc_count(const struct native_kop_object *object,
+				 u32 table, u32 count)
+{
+	u32 i, total = 0;
+
+	for (i = 1; i < object->elf->e_shnum; i++) {
+		const Elf64_Shdr *section = &object->sections[i];
+
+		if (section->sh_type != SHT_RELA || !section->sh_size ||
+		    section->sh_info != table)
+			continue;
+		if (section->sh_size % sizeof(Elf64_Rela))
+			return false;
+		total += section->sh_size / sizeof(Elf64_Rela);
+	}
+	return total == count;
+}
+
+/* A linux static_cpu_has() branch: .text jumps to .altinstr_aux, where a
+ * byte of boot_cpu_data selects between two native gotos. Boot alternatives
+ * replace the jump with either a direct jump to goto 1 or NOPs (fallthrough).
+ * All outcomes preserve every GPR and the stack; the verifier follows both
+ * goto targets and the fallthrough independently.
+ */
+static bool native_seq_static_branch(const struct bpf_prog *prog,
+				    const struct bpf_insn *insn,
+				    s32 *deltas)
+{
+#ifdef CONFIG_X86_64
+	struct native_kop_object object;
+	const struct bpf_native_seq *seq;
+	const Elf64_Shdr *sections, *names;
+	const char *strings;
+	struct native_reloc rel;
+	const struct bpf_native_goto *gotos;
+	u32 i, aux = 0, repl = 0, alt = 0;
+	const u32 aux_bytes = 19, repl_bytes = 5, alt_bytes = 28;
+	const u8 text_bytes[5] = {0xe9, 0, 0, 0, 0};
+	const u8 repl_byte[5] = {0xe9, 0, 0, 0, 0};
+	const u8 aux_byte[19] = {0xf6, 0x04, 0x25, 0, 0, 0, 0, 0,
+				 0x0f, 0x85, 0, 0, 0, 0,
+				 0xe9, 0, 0, 0, 0};
+	const u8 *bytes;
+
+	if (!native_kop_object(prog, insn, &object, NATIVE_KOP_STATIC_BRANCH))
+		return false;
+	seq = object.seq;
+	sections = object.sections;
+	names = &sections[object.elf->e_shstrndx];
+	strings = (const void *)object.elf + names->sh_offset;
+	if (seq->read_mask || seq->write_mask || seq->clobber_mask || seq->scratch_mask ||
+	    seq->bindings_count)
+		return false;
+	gotos = (const void *)seq + seq->gotos_offset;
+	if (gotos[0].ordinal || gotos[1].ordinal != 1)
+		return false;
+	if (object.text_size != sizeof(text_bytes) ||
+	    memcmp(object.text, text_bytes, sizeof(text_bytes)))
+		return false;
+	for (i = 1; i < object.elf->e_shnum; i++) {
+		const Elf64_Shdr *section = &sections[i];
+		const char *name;
+
+		if (!section->sh_size || section->sh_type != SHT_PROGBITS ||
+		    section->sh_offset > seq->elf_size ||
+		    section->sh_size > seq->elf_size - section->sh_offset)
+			continue;
+		name = strings + section->sh_name;
+		if (!strcmp(name, ".altinstr_aux")) {
+			if (aux || !(section->sh_flags & SHF_EXECINSTR) ||
+			    section->sh_size != aux_bytes)
+				return false;
+			aux = i;
+		} else if (!strcmp(name, ".altinstr_replacement")) {
+			if (repl || !(section->sh_flags & SHF_EXECINSTR) ||
+			    section->sh_size != repl_bytes)
+				return false;
+			repl = i;
+		} else if (!strcmp(name, ".altinstructions")) {
+			if (alt || (section->sh_flags & SHF_EXECINSTR) ||
+			    section->sh_size != alt_bytes)
+				return false;
+			alt = i;
+		}
+	}
+	if (!aux || !repl || !alt)
+		return false;
+	/* .text: one PLT32 to .altinstr_aux (start, addend -4). */
+	if (!native_seq_reloc_count(&object, object.text_index, 1) ||
+	    !native_seq_find_reloc(&object, object.text_index, 1, &rel) ||
+	    rel.type != R_X86_64_PLT32 || rel.symbol->st_shndx != aux ||
+	    rel.symbol->st_value || rel.addend != -4)
+		return false;
+	/* .altinstr_aux: boot_cpu_data byte test, then jnz goto0; jmp goto1. */
+	if (!native_seq_reloc_count(&object, aux, 3))
+		return false;
+	bytes = (const void *)object.elf + sections[aux].sh_offset;
+	/* Byte 7 is the capability bit mask, checked against cpuid1 below. */
+	if (memcmp(bytes, aux_byte, 7) ||
+	    memcmp(bytes + 8, aux_byte + 8, aux_bytes - 8))
+		return false;
+	if (!native_seq_find_reloc(&object, aux, 3, &rel) ||
+	    rel.type != R_X86_64_32S || rel.symbol->st_shndx != SHN_UNDEF ||
+	    rel.symbol->st_value || strcmp(rel.name, "boot_cpu_data") ||
+	    !native_kop_external_identity(prog, rel.name))
+		return false;
+	if (!native_seq_find_reloc(&object, aux, 10, &rel) ||
+	    rel.type != R_X86_64_PLT32 || rel.symbol->st_shndx != SHN_UNDEF ||
+	    rel.symbol->st_value || rel.addend != -4 ||
+	    strcmp(rel.name, "__bpf_native_goto_0"))
+		return false;
+	if (!native_seq_find_reloc(&object, aux, 15, &rel) ||
+	    rel.type != R_X86_64_PLT32 || rel.symbol->st_shndx != SHN_UNDEF ||
+	    rel.symbol->st_value || rel.addend != -4 ||
+	    strcmp(rel.name, "__bpf_native_goto_1"))
+		return false;
+	/* The feature byte must be exactly the capability word byte selected
+	 * by the alternative's cpuid, and the test immediate its bit. */
+	{
+		const u8 *altp = (const void *)object.elf + sections[alt].sh_offset;
+		u32 cpuid0 = get_unaligned_le32(altp + 8);
+		u32 cpuid1 = get_unaligned_le32(altp + 14 + 8);
+		struct native_reloc boot;
+
+		if (!native_seq_find_reloc(&object, aux, 3, &boot) ||
+		    boot.addend != (s64)(offsetof(struct cpuinfo_x86, x86_capability) +
+					 (cpuid1 >> 3)) ||
+		    bytes[7] != (u8)(1U << (cpuid1 & 7)))
+			return false;
+		/* Boot alternatives: ALWAYS -> replacement +0 (5 bytes);
+		 * feature -> replacement +5, zero-length (NOP fill). */
+		if (!native_seq_reloc_count(&object, alt, 4) ||
+		    (cpuid0 & 0xffff) != X86_FEATURE_ALWAYS || (cpuid0 >> 16) ||
+		    (cpuid1 >> 16) || cpuid1 >= (NCAPINTS + NBUGINTS) * 32 ||
+		    altp[12] != 5 || altp[13] != 5 ||
+		    altp[26] != 5 || altp[27] != 0)
+			return false;
+		u32 n = 0;
+
+		for (i = 1; i < object.elf->e_shnum; i++) {
+			const Elf64_Shdr *section = &sections[i];
+			const Elf64_Rela *rr;
+			const Elf64_Shdr *symbols;
+			const Elf64_Sym *base;
+			u32 k;
+			const u32 rel_off[4] = {0, 4, 14, 18};
+
+			if (section->sh_type != SHT_RELA || !section->sh_size ||
+			    section->sh_info != alt)
+				continue;
+			if (section->sh_size != 4 * sizeof(Elf64_Rela) ||
+			    section->sh_link >= object.elf->e_shnum ||
+			    section->sh_offset > seq->elf_size ||
+			    section->sh_size > seq->elf_size - section->sh_offset)
+				return false;
+			rr = (const void *)object.elf + section->sh_offset;
+			symbols = &sections[section->sh_link];
+			if (symbols->sh_type != SHT_SYMTAB ||
+			    symbols->sh_entsize != sizeof(Elf64_Sym) ||
+			    symbols->sh_size % sizeof(Elf64_Sym) ||
+			    symbols->sh_offset > seq->elf_size ||
+			    symbols->sh_size > seq->elf_size - symbols->sh_offset)
+				return false;
+			base = (const void *)object.elf + symbols->sh_offset;
+			for (k = 0; k < 4; k++) {
+				const Elf64_Rela *r = &rr[k];
+				const Elf64_Sym *sym;
+
+				if (r->r_offset != rel_off[k] ||
+				    (ELF64_R_TYPE(r->r_info) != R_X86_64_PC32 &&
+				     ELF64_R_TYPE(r->r_info) != R_X86_64_PLT32) ||
+				    ELF64_R_SYM(r->r_info) >=
+				    symbols->sh_size / sizeof(Elf64_Sym))
+					return false;
+				sym = &base[ELF64_R_SYM(r->r_info)];
+				if (k % 2 == 0) {
+					if (sym->st_shndx != object.text_index ||
+					    sym->st_value || r->r_addend)
+						return false;
+				} else {
+					if (sym->st_shndx != repl ||
+					    sym->st_value ||
+					    r->r_addend != (k == 1 ? 0 : 5))
+						return false;
+				}
+			}
+			n++;
+		}
+		if (n != 1)
+			return false;
+	}
+	/* .altinstr_replacement: jmp __bpf_native_goto_1 only. */
+	if (!native_seq_reloc_count(&object, repl, 1))
+		return false;
+	bytes = (const void *)object.elf + sections[repl].sh_offset;
+	if (memcmp(bytes, repl_byte, repl_bytes) ||
+	    !native_seq_find_reloc(&object, repl, 1, &rel) ||
+	    rel.type != R_X86_64_PLT32 || rel.symbol->st_shndx != SHN_UNDEF ||
+	    rel.symbol->st_value || rel.addend != -4 ||
+	    strcmp(rel.name, "__bpf_native_goto_1"))
+		return false;
+	deltas[0] = gotos[0].delta;
+	deltas[1] = gotos[1].delta;
+	return true;
+#else
+	return false;
+#endif
 }
 
 /* A native CALL binds through one external ELF relocation. Share this
@@ -17480,6 +17764,31 @@ descriptor_done:
 		return err;
 	}
 
+	if (bpf_native_seq_insn(insn)) {
+		s32 static_deltas[2];
+
+		if (native_seq_static_branch(env->prog, insn, static_deltas)) {
+			struct bpf_subprog_info *owner = bpf_find_containing_subprog(env, insn_idx);
+			struct bpf_verifier_state *branch;
+			u32 j;
+
+			for (j = 0; j < 2; j++) {
+				s64 target = (s64)insn_idx + 1 + static_deltas[j];
+
+				if (!owner || target < owner->start ||
+				    target >= (owner + 1)->start) {
+					verbose(env, "native static branch target out of range\n");
+					return -EINVAL;
+				}
+				if (target == insn_idx + 1)
+					continue;
+				branch = push_stack(env, target, insn_idx, false);
+				if (IS_ERR(branch))
+					return PTR_ERR(branch);
+			}
+			return 0;
+		}
+	}
 	if (bpf_native_seq_insn(insn) && native_seq_preserving_thunk(env->prog, insn)) {
 		u32 owner = cur_func(env)->subprogno;
 
@@ -30862,7 +31171,7 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr, __u3
 		goto err_free_env;
 	for (i = 0; i < len; i++)
 		env->insn_aux_data[i].orig_idx = i;
-	env->succ = bpf_iarray_realloc(NULL, 2);
+	env->succ = bpf_iarray_realloc(NULL, 4);
 	if (!env->succ)
 		goto err_free_env;
 	env->prog = *prog;
