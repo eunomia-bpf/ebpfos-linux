@@ -11895,7 +11895,7 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 }
 
 /* A nullable probe can supply the address for one adjacent integer or
- * pointer word read. Require a direct, unqualified pointer member and
+ * pointer word read. Require an intact base, a direct unqualified pointer member and
  * check the second load against its target before the first load can
  * overwrite the base. `pointer_word` marks a resident pointer member,
  * whose full-word read is an address word; an integer word is a value.
@@ -11911,6 +11911,7 @@ static bool livepatch_probe_pair(struct bpf_verifier_env *env, const struct bpf_
 	*pointer_word = false;
 
 	if (!reg->nullable_field || size != sizeof(void *) ||
+	    !tnum_equals_const(reg->var_off, 0) ||
 	    insn->code != (BPF_LDX | BPF_MEM | BPF_DW) ||
 	    env->insn_idx + 1 >= env->prog->len || bpf_is_jmp_point(env, env->insn_idx + 1) ||
 	    BPF_CLASS(insn[1].code) != BPF_LDX || BPF_MODE(insn[1].code) != BPF_MEM ||
