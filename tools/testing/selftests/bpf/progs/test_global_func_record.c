@@ -366,6 +366,15 @@ TYPED_INPUT(typed_merge_first, struct rq, "r0 = r1; if r2 == 0 goto +1; r0 |= r1
 	    "r0 = *(u32 *)(r1 + 0)")
 TYPED_INPUT(typed_merge_last, struct rq, "r0 = r1; if r2 == 0 goto +1; goto +1; r0 |= r1; "
 	    "r0 = *(u32 *)(r1 + 0)")
+/* A nullable loaded pointer keeps its bound at a negative displacement. */
+SEC("?component/double_rq_lock")
+NATIVE void typed_before_null_store(struct rq *a __arg_trusted __arg_nullable,
+				  struct rq *b)
+{
+	asm volatile("r1 = *(u64 *)(r1 + %[idle]); *(u64 *)(r1 - 8) = 0"
+		     :: [idle] "i" (__builtin_offsetof(struct rq, idle))
+		     : "r0", "r1", "memory");
+}
 #undef TYPED_INPUT
 
 /* After combining addresses, only a guard on the saved input proves
@@ -714,6 +723,12 @@ PROJECTION_PAIR(address_union, "r1 |= r2")
 PROJECTION_PAIR(two_addresses, "r1 += r2")
 PROJECTION_PAIR(reverse_delta, "r3 = 8; r3 -= r1; r1 = r3")
 PROJECTION(intact_spill, "*(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 8); r0 = *(u32 *)(r1 + 0)")
+
+/* A compiled definition reaches the containing record through a fixed
+ * negative displacement; safe still requires the resident field view.
+ */
+PROJECTION(typed_before_load, "r0 = *(u32 *)(r1 - 8)")
+PROJECTION(typed_before_store, "*(u32 *)(r1 - 8) = 0")
 
 SEC("?component/double_rq_lock")
 __attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
