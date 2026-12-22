@@ -794,6 +794,12 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_cross", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_past", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_index_ptr", safe, safe ? "untrusted_ptr_or_null_" :
+			 "invalid mem access 'scalar'");
+	check_projection("probe_negative_ptr", safe, safe ? "untrusted_ptr_or_null_" :
+			 "invalid mem access 'scalar'");
+	check_projection("probe_index_first", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_index_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_global", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("global_partial", safe, "invalid mem access 'scalar'");
 	check_projection("global_chain", safe, safe ? "untrusted_ptr_or_null_" :

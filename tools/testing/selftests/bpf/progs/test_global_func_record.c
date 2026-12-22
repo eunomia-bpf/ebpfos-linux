@@ -488,6 +488,8 @@ LEADER_READ(leader_reload, "r2 = *(u64 *)(%[task] + %[leader]); if r2 == 0 goto 
 	{										\
 		asm volatile("r1 = *(u64 *)(r1 + %[idle]); " ops			\
 			     :: [idle] "i" (__builtin_offsetof(struct rq, idle)),	\
+				[gl] "i" (__builtin_offsetof(struct task_struct, group_leader)),	\
+				[pid] "i" (__builtin_offsetof(struct task_struct, pid)),	\
 				[state] "i" (__builtin_offsetof(struct task_struct, __state)),	\
 				[last] "i" (sizeof(struct task_struct) - 1),		\
 				[end] "i" (sizeof(struct task_struct))			\
@@ -508,6 +510,9 @@ NULLABLE_READ(probe_before, "r0 = *(u32 *)(r1 - 4)")
 NULLABLE_READ(probe_last, "r0 = *(u8 *)(r1 + %[last])")
 NULLABLE_READ(probe_cross, "r0 = *(u16 *)(r1 + %[last])")
 NULLABLE_READ(probe_past, "r0 = *(u8 *)(r1 + %[end])")
+NULLABLE_READ(probe_index_ptr, "r2 = *(u32 *)(r1 + %[state]); r1 += r2; "
+	       "r2 = *(u64 *)(r1 + %[gl]); r0 = *(u32 *)(r2 + %[pid])")
+NULLABLE_READ(probe_negative_ptr, "r2 = *(u64 *)(r1 - 8); r0 = *(u32 *)(r2 + 0)")
 #undef NULLABLE_READ
 
 /* Reach one load with a guard on both paths, then on either path alone. */
@@ -531,6 +536,8 @@ PROBE_JOIN(probe_adjust_first, "if r2 == 0 goto +1; r1 += 8")
 PROBE_JOIN(probe_adjust_last, "if r2 == 0 goto +1; goto +1; r1 += 8")
 PROBE_JOIN(probe_far_first, "if r2 == 0 goto +1; r1 += 32760")
 PROBE_JOIN(probe_far_last, "if r2 == 0 goto +1; goto +1; r1 += 32760")
+PROBE_JOIN(probe_index_first, "if r2 == 0 goto +1; r1 += r2")
+PROBE_JOIN(probe_index_last, "if r2 == 0 goto +1; goto +1; r1 += r2")
 #undef PROBE_JOIN
 
 /* A guard on idle cannot establish that stop is non-NULL. */
