@@ -3664,11 +3664,16 @@ static bool native_seq_find_reloc(const struct native_kop_object *object,
 		    section->sh_info != table)
 			continue;
 		if (section->sh_size % sizeof(*relocations) ||
-		    section->sh_link >= object->elf->e_shnum)
+		    section->sh_link >= object->elf->e_shnum ||
+		    section->sh_offset > object->seq->elf_size ||
+		    section->sh_size > object->seq->elf_size - section->sh_offset)
 			return false;
 		symbols = &object->sections[section->sh_link];
 		if (symbols->sh_type != SHT_SYMTAB ||
-		    symbols->sh_entsize != sizeof(Elf64_Sym))
+		    symbols->sh_entsize != sizeof(Elf64_Sym) ||
+		    symbols->sh_size % sizeof(Elf64_Sym) ||
+		    symbols->sh_offset > object->seq->elf_size ||
+		    symbols->sh_size > object->seq->elf_size - symbols->sh_offset)
 			return false;
 		relocations = (const void *)object->elf + section->sh_offset;
 		for (j = 0; j < section->sh_size / sizeof(*relocations); j++) {
@@ -3808,7 +3813,7 @@ static bool native_seq_static_branch(const struct bpf_prog *prog,
 		return false;
 	if (!native_seq_find_reloc(&object, aux, 3, &rel) ||
 	    rel.type != R_X86_64_32S || rel.symbol->st_shndx != SHN_UNDEF ||
-	    strcmp(rel.name, "boot_cpu_data") ||
+	    rel.symbol->st_value || strcmp(rel.name, "boot_cpu_data") ||
 	    !native_kop_external_identity(prog, rel.name))
 		return false;
 	if (!native_seq_find_reloc(&object, aux, 10, &rel) ||
@@ -3842,24 +3847,31 @@ static bool native_seq_static_branch(const struct bpf_prog *prog,
 		    altp[12] != 5 || altp[13] != 5 ||
 		    altp[26] != 5 || altp[27] != 0)
 			return false;
+		u32 n = 0;
+
 		for (i = 1; i < object.elf->e_shnum; i++) {
 			const Elf64_Shdr *section = &sections[i];
 			const Elf64_Rela *rr;
 			const Elf64_Shdr *symbols;
 			const Elf64_Sym *base;
-			u32 n = 0, k;
+			u32 k;
 			const u32 rel_off[4] = {0, 4, 14, 18};
 
 			if (section->sh_type != SHT_RELA || !section->sh_size ||
 			    section->sh_info != alt)
 				continue;
 			if (section->sh_size != 4 * sizeof(Elf64_Rela) ||
-			    section->sh_link >= object.elf->e_shnum)
+			    section->sh_link >= object.elf->e_shnum ||
+			    section->sh_offset > seq->elf_size ||
+			    section->sh_size > seq->elf_size - section->sh_offset)
 				return false;
 			rr = (const void *)object.elf + section->sh_offset;
 			symbols = &sections[section->sh_link];
 			if (symbols->sh_type != SHT_SYMTAB ||
-			    symbols->sh_entsize != sizeof(Elf64_Sym))
+			    symbols->sh_entsize != sizeof(Elf64_Sym) ||
+			    symbols->sh_size % sizeof(Elf64_Sym) ||
+			    symbols->sh_offset > seq->elf_size ||
+			    symbols->sh_size > seq->elf_size - symbols->sh_offset)
 				return false;
 			base = (const void *)object.elf + symbols->sh_offset;
 			for (k = 0; k < 4; k++) {
@@ -3885,9 +3897,9 @@ static bool native_seq_static_branch(const struct bpf_prog *prog,
 				}
 			}
 			n++;
-			if (n != 1)
-				return false;
 		}
+		if (n != 1)
+			return false;
 	}
 	/* .altinstr_replacement: jmp __bpf_native_goto_1 only. */
 	if (!native_seq_reloc_count(&object, repl, 1))
