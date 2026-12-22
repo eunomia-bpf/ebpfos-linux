@@ -11142,6 +11142,31 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	 * already tests (see the outside_field_view condition below).
 	 */
 	if (off < 0) {
+		bool livepatch_neg = is_livepatch_component(env) &&
+			env->allow_ptr_leaks &&
+			reg->btf == btf_vmlinux &&
+			base_type(reg->type) == PTR_TO_BTF_ID &&
+			!type_may_be_null(reg->type) &&
+			!reg->ref_obj_id && !type_is_alloc(reg->type) &&
+			!(reg->type & (MEM_USER | MEM_PERCPU)) &&
+			tnum_is_const(reg->var_off) &&
+			(s64)reg->var_off.value >= -(s64)BPF_MAX_VAR_OFF &&
+			(s64)reg->var_off.value <= (s64)BPF_MAX_VAR_OFF - off &&
+			off >= -(s64)BPF_MAX_VAR_OFF;
+
+		/* A compiled definition stores through an interior pointer at a
+		 * fixed negative displacement the BTF layout does not name (e.g.
+		 * the containing record before a list_head field). Native stored
+		 * to that address; keep the store plain for a livepatch
+		 * pointer. Nullable, user, per-CPU, referenced and
+		 * allocated pointers stay bounded. The shape check above also needs
+		 * every fixed offset inside the signed pointer domain.
+		 */
+		if (atype == BPF_WRITE && livepatch_neg)
+			return 0;
+		/* Atomic rmw checks the read before the value register is set. */
+		if (atype == BPF_READ && value_regno < 0 && livepatch_neg)
+			return 0;
 		/* Admission needs the access to be one this verifier already
 		 * trusts to fault-free. Three facts say so:
 		 *
@@ -11157,7 +11182,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		 *   pointer from the line's own source, and records that by
 		 *   clearing PTR_UNTRUSTED (254 rows).
 		 */
-		if (!(probe_read || source_invariant ||
+		if (!(probe_read || source_invariant || livepatch_neg ||
 		      (reg->type & (PTR_UNTRUSTED | PTR_TRUSTED))) ||
 		    atype != BPF_READ ||
 		    value_regno < 0 || type_is_alloc(reg->type)) {

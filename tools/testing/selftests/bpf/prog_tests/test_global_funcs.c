@@ -718,6 +718,9 @@ static void subtest_address_projections(bool safe)
 	check_projection("typed_other", safe, safe ? "safe policy:" : "trusted_ptr_or_null_");
 	check_projection("typed_adjust", safe, "trusted_ptr_or_null_");
 	check_projection("typed_store", safe, "trusted_ptr_or_null_");
+	check_projection("typed_before_load", safe, safe ? "access outside verified rq object" : NULL);
+	check_projection("typed_before_store", safe, safe ? "access outside verified rq object" : NULL);
+	check_projection("typed_before_null_store", safe, "trusted_ptr_or_null_");
 	check_projection("typed_atomic", safe, "trusted_ptr_or_null_");
 	check_projection("typed_chain", safe, safe ? "trusted_ptr_or_null_" :
 			 "R2 invalid mem access 'scalar'");
