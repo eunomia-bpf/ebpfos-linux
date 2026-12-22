@@ -491,6 +491,8 @@ LEADER_READ(leader_reload, "r2 = *(u64 *)(%[task] + %[leader]); if r2 == 0 goto 
 				[gl] "i" (__builtin_offsetof(struct task_struct, group_leader)),	\
 				[pid] "i" (__builtin_offsetof(struct task_struct, pid)),	\
 				[state] "i" (__builtin_offsetof(struct task_struct, __state)),	\
+				[scp] "i" (__builtin_offsetof(struct task_struct, trc_reader_scp)), \
+				[this_cpu] "i" (BPF_FUNC_this_cpu_ptr),			\
 				[last] "i" (sizeof(struct task_struct) - 1),		\
 				[end] "i" (sizeof(struct task_struct))			\
 			     : "r0", "r1", "r2", "memory");				\
@@ -507,6 +509,11 @@ NULLABLE_READ(probe_atomic, "r2 = 1; lock *(u32 *)(r1 + %[state]) += r2")
 NULLABLE_READ(probe_then_store, "r0 = *(u32 *)(r1 + %[state]); *(u32 *)(r1 + %[state]) = r0")
 NULLABLE_READ(probe_as_ptr, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
 NULLABLE_READ(probe_before, "r0 = *(u32 *)(r1 - 4)")
+NULLABLE_READ(probe_percpu, "r2 = *(u64 *)(r1 + %[scp]); r1 = r2; "
+	       "call %[this_cpu]; r0 = *(u32 *)(r0 + 0)")
+NULLABLE_READ(probe_percpu_index, "r2 = *(u32 *)(r1 + %[state]); r1 += r2; "
+	       "r2 = *(u64 *)(r1 + %[scp]); r1 = r2; "
+	       "call %[this_cpu]; r0 = *(u32 *)(r0 + 0)")
 NULLABLE_READ(probe_last, "r0 = *(u8 *)(r1 + %[last])")
 NULLABLE_READ(probe_cross, "r0 = *(u16 *)(r1 + %[last])")
 NULLABLE_READ(probe_past, "r0 = *(u8 *)(r1 + %[end])")
