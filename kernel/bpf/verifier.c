@@ -11861,7 +11861,8 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 
 	if (!(reg->nullable_field && nullable_record_field(reg->type)) &&
 	    !(reg->resident_path == RESIDENT_INPUT_WINDOW &&
-	      reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)))
+	      reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)) &&
+	    !(nullable_record_field(reg->type) && !(reg->type & PTR_TRUSTED)))
 		return false;
 	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
@@ -11880,6 +11881,14 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	type = btf_type_by_id(reg->btf, reg->btf_id);
 	if (!type || !btf_type_is_struct(type))
 		return false;
+	if (!(reg->nullable_field && nullable_record_field(reg->type))) {
+		if (reg->nullable_index || reg->smin_value || reg->smax_value ||
+		    !tnum_equals_const(reg->var_off, 0))
+			return false;
+		if (off < 0 || off + size > type->size)
+			return false;
+		return true;
+	}
 	/* A fixed displacement before the field pointer names the containing
 	 * record; the read is probe-safe either way.
 	 */
@@ -12294,7 +12303,8 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		err = check_ptr_to_btf_access(env, regs, regno, off, size, t,
 					      value_regno, probe_read, probe_scalar,
 					      source_invariant, move);
-	} else if (t == BPF_READ && probe_scalar &&
+	} else if (t == BPF_READ && value_regno >= 0 &&
+		   (probe_scalar || nullable_record_field(reg->type)) &&
 		   livepatch_nullable_load(env, reg, off, size)) {
 		bool pointer_word;
 		bool pair = livepatch_probe_pair(env, reg, off, size, &pointer_word);
@@ -25202,7 +25212,9 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 			}
 			if (!keep) {
 				regs[insn->dst_reg].nullable_field = false;
-				regs[insn->dst_reg].nullable_index = false;
+				regs[insn->dst_reg].nullable_index =
+					BPF_CLASS(insn->code) == BPF_ALU64 &&
+					opcode == BPF_ADD;
 			} else if (var_index) {
 				regs[insn->dst_reg].nullable_index = true;
 			}
