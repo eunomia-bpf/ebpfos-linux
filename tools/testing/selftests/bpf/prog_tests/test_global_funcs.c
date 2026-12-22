@@ -790,7 +790,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_then_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_as_ptr", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");
-	check_projection("probe_before", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_before", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_cross", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_past", safe, "untrusted_ptr_or_null_");
