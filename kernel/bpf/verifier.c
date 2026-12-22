@@ -11862,14 +11862,28 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	    !(reg->resident_path == RESIDENT_INPUT_WINDOW &&
 	      reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)))
 		return false;
-	if (reg->smin_value || reg->smax_value ||
-	    !is_livepatch_component(env) || !env->allow_ptr_leaks ||
+	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
-	    reg->ref_obj_id || off < 0 || !tnum_equals_const(reg->var_off, 0))
+	    reg->ref_obj_id || off < 0 ||
+	    reg->smin_value > reg->smax_value ||
+	    reg->smax_value > S64_MAX - off - size)
 		return false;
+	if (!(reg->nullable_field && nullable_record_field(reg->type))) {
+		if (reg->smin_value || reg->smax_value ||
+		    !tnum_equals_const(reg->var_off, 0))
+			return false;
+	}
 
 	type = btf_type_by_id(reg->btf, reg->btf_id);
-	return type && btf_type_is_struct(type) && off + size <= type->size;
+	if (!type || !btf_type_is_struct(type))
+		return false;
+	/* A scalar-indexed nullable record pointer still names the record's
+	 * layout; a fault-handled probe read covers any index value.
+	 */
+	if (reg->nullable_field && nullable_record_field(reg->type) &&
+	    !tnum_equals_const(reg->var_off, 0))
+		return true;
+	return off + size <= type->size;
 }
 
 /* A nullable probe can supply the address for one adjacent integer or
@@ -25130,7 +25144,28 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		/* Untrusted pointer arithmetic can leave var_off unchanged.
 		 * Only an intact copy can still use the field's record extent.
 		 */
-		regs[insn->dst_reg].nullable_field = false;
+		/* A livepatch scalar-indexed nullable record pointer keeps its
+		 * field provenance; the read is fault-handled either way.
+		 * Constant adds still lose the field view (boundary checks stay).
+		 */
+		{
+			bool var_index = false;
+
+			if (is_livepatch_component(env) && opcode == BPF_ADD &&
+			    regs[insn->dst_reg].nullable_field &&
+			    base_type(regs[insn->dst_reg].type) == PTR_TO_BTF_ID &&
+			    type_may_be_null(regs[insn->dst_reg].type)) {
+				if (!tnum_is_const(regs[insn->dst_reg].var_off))
+					var_index = true;
+				else if (BPF_SRC(insn->code) == BPF_X &&
+					 insn->src_reg != insn->dst_reg &&
+					 regs[insn->src_reg].type == SCALAR_VALUE &&
+					 !tnum_is_const(regs[insn->src_reg].var_off))
+					var_index = true;
+			}
+			if (!var_index)
+				regs[insn->dst_reg].nullable_field = false;
+		}
 		if (regs[insn->dst_reg].resident_path == RESIDENT_INPUT_WINDOW &&
 		    base_type(regs[insn->dst_reg].type) == PTR_TO_BTF_ID)
 			regs[insn->dst_reg].resident_path = RESIDENT_NONE;
