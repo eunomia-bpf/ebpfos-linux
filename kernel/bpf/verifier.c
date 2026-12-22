@@ -11864,12 +11864,13 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 		return false;
 	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
-	    reg->ref_obj_id || off < 0 ||
+	    reg->ref_obj_id || off < -(s64)BPF_MAX_VAR_OFF ||
+	    off > BPF_MAX_VAR_OFF ||
 	    reg->smin_value > reg->smax_value ||
 	    reg->smax_value > S64_MAX - off - size)
 		return false;
 	if (!(reg->nullable_field && nullable_record_field(reg->type))) {
-		if (reg->smin_value || reg->smax_value ||
+		if (off < 0 || reg->smin_value || reg->smax_value ||
 		    !tnum_equals_const(reg->var_off, 0))
 			return false;
 	}
@@ -11877,11 +11878,16 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	type = btf_type_by_id(reg->btf, reg->btf_id);
 	if (!type || !btf_type_is_struct(type))
 		return false;
+	/* A fixed displacement before the field pointer names the containing
+	 * record; the read is probe-safe either way.
+	 */
+	if (off < 0)
+		return true;
 	/* A scalar-indexed nullable record pointer still names the record's
 	 * layout; a fault-handled probe read covers any index value.
 	 */
 	if (reg->nullable_field && nullable_record_field(reg->type) &&
-	    !tnum_equals_const(reg->var_off, 0))
+	    !tnum_is_const(reg->var_off))
 		return true;
 	return off + size <= type->size;
 }
