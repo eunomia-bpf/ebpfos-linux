@@ -755,9 +755,11 @@ static void subtest_address_projections(bool safe)
 	check_projection("node_cross", safe, "invalid mem access 'ptr_or_null_'");
 	check_projection("node_chain", safe, safe ? "invalid mem access 'ptr_or_null_'" : NULL);
 	check_projection("node_store", safe, "invalid mem access 'ptr_or_null_'");
-	check_projection("static_branch_good", safe, NULL);
-	check_projection("static_branch_bit", safe, "invalid func unspec#1576");
-	check_projection("static_branch_off", safe, "invalid func unspec#3152");
+	check_projection("static_branch_good", safe, safe ? "" : NULL);
+	check_projection("static_branch_bit", safe,
+			 safe ? "" : "program of this type cannot use helper bpf_unspec");
+	check_projection("static_branch_off", safe,
+			 safe ? "" : "program of this type cannot use helper bpf_unspec");
 	check_projection("address_percpu", safe,
 			 safe ? "expected=percpu_ptr_" : NULL);
 	check_projection("leader_unguarded", safe, "invalid mem access 'rcu_ptr_or_null_'");
