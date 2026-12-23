@@ -795,6 +795,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_as_ptr", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");
 	check_projection("probe_before", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_acquire", safe, "invalid mem access 'untrusted_ptr_or_null_'");
 	check_projection("probe_percpu", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_percpu_index", safe, safe ? "untrusted_ptr_or_null_" :
 			 "expected=percpu_ptr_");

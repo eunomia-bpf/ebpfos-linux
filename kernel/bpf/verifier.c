@@ -12323,8 +12323,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		err = check_ptr_to_btf_access(env, regs, regno, off, size, t,
 					      value_regno, probe_read, probe_scalar,
 					      source_invariant, move);
-	} else if (t == BPF_READ && value_regno >= 0 &&
-		   (probe_scalar || nullable_record_field(reg->type)) &&
+	} else if (t == BPF_READ && probe_scalar &&
 		   livepatch_nullable_load(env, reg, off, size)) {
 		bool pointer_word;
 		bool pair = livepatch_probe_pair(env, reg, off, size, &pointer_word);
@@ -25235,7 +25234,7 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 					regs[insn->dst_reg].nullable_field &&
 					is_livepatch_component(env) &&
 					BPF_CLASS(insn->code) == BPF_ALU64 &&
-					opcode == BPF_ADD;
+					(opcode == BPF_ADD || opcode == BPF_SUB);
 				regs[insn->dst_reg].nullable_field = false;
 			} else if (var_index) {
 				regs[insn->dst_reg].nullable_index = true;
