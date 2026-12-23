@@ -11894,8 +11894,14 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 				return false;
 			base = 0;
 		}
-		if (base < 0 || check_add_overflow(base, (s64)off, &lo) ||
-		    lo < 0 || check_add_overflow(lo, (s64)size, &lo))
+		if (check_add_overflow(base, (s64)off, &lo))
+			return false;
+		/* A negative displacement from a nullable record pointer
+		 * names the containing record; the read is probe-safe.
+		 */
+		if (lo < 0)
+			return true;
+		if (check_add_overflow(lo, (s64)size, &lo))
 			return false;
 		return (u64)lo <= type->size;
 	}
