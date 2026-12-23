@@ -918,6 +918,23 @@ NATIVE void address_percpu(struct rq *a, struct rq *b)
 		     : "r0", "r1", "r2", "r3", "r4", "r5", "memory");
 }
 
+/* A livepatch fixed offset inside the per-CPU template stays in the record. */
+SEC("?component/double_rq_lock")
+NATIVE void probe_percpu_arg(struct rq *a, struct rq *b)
+{
+	asm volatile("r1 = %[base]; r1 += 8; call %[this_cpu]; r0 = *(u32 *)(r0 + 0)"
+		     :: [base] "r" (&__percpu_area), [this_cpu] "i" (BPF_FUNC_this_cpu_ptr)
+		     : "r0", "r1", "r2", "memory");
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void probe_percpu_arg_past(struct rq *a, struct rq *b)
+{
+	asm volatile("r1 = %[base]; r1 += 163840; call %[this_cpu]; r0 = *(u32 *)(r0 + 0)"
+		     :: [base] "r" (&__percpu_area), [this_cpu] "i" (BPF_FUNC_this_cpu_ptr)
+		     : "r0", "r1", "r2", "memory");
+}
+
 /* The prototype rewrites a pointer parameter as an integer word. */
 #define INPUT_ADDRESS(name, ops)						\
 	SEC("?component/double_rq_lock")					\
