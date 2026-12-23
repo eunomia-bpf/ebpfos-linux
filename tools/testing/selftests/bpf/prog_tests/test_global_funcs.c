@@ -782,6 +782,8 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_join_first", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_join_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_adjusted", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_sub_indexed", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_sub_const", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_adjust_first", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_adjust_last", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_far_first", safe,
