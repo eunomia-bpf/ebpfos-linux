@@ -582,6 +582,23 @@ GLOBAL_READ(global_cross, u64, "r0 = *(u16 *)(r1 + %[last])")
 GLOBAL_READ(global_past, u64, "r0 = *(u8 *)(r1 + %[end])")
 #undef GLOBAL_READ
 
+/* A nullable record loaded from a vmlinux global, the caller's null check
+ * already done: fixed reads inside the record are probe-safe. */
+#define GLOBAL_NULLABLE(name, ops)						\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(struct rq *a, struct rq *b)				\
+	{									\
+		asm volatile("r1 = *(u64 *)(%[cell] + 0); " ops		\
+			     :: [cell] "r" (&kernel_kobj),			\
+				[last] "i" (sizeof(struct kobject) - 1)		\
+			     : "r0", "r1", "r2", "memory");			\
+	}
+
+GLOBAL_NULLABLE(global_nullable, "r0 = *(u32 *)(r1 + 0)")
+GLOBAL_NULLABLE(global_nullable_adjust, "r1 += 8; r0 = *(u32 *)(r1 + 0)")
+GLOBAL_NULLABLE(global_nullable_last, "r0 = *(u8 *)(r1 + %[last])")
+#undef GLOBAL_NULLABLE
+
 /* Load only. An indirect call must read its target, and the caller's
  * return type alone cannot give a result pointer authority.
  */

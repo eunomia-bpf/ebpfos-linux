@@ -808,6 +808,13 @@ static void subtest_address_projections(bool safe)
 	check_projection("global_chain", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");
 	check_projection("global_adjust", safe, "untrusted_ptr_or_null_");
+	check_projection("global_nullable", safe,
+			 safe ? "invalid mem access 'untrusted_ptr_or_null_'" : NULL);
+	check_projection("global_nullable_adjust", safe,
+			 safe ? "pointer arithmetic on untrusted_ptr_or_null_ prohibited" :
+				"invalid mem access 'untrusted_ptr_or_null_'");
+	check_projection("global_nullable_last", safe,
+			 safe ? "invalid mem access 'untrusted_ptr_or_null_'" : NULL);
 	check_projection("global_store", safe, "untrusted_ptr_or_null_");
 	check_projection("global_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("global_cross", safe, "untrusted_ptr_or_null_");
