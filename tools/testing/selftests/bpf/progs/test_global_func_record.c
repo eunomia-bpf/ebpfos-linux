@@ -488,7 +488,11 @@ LEADER_READ(leader_reload, "r2 = *(u64 *)(%[task] + %[leader]); if r2 == 0 goto 
 	{										\
 		asm volatile("r1 = *(u64 *)(r1 + %[idle]); " ops			\
 			     :: [idle] "i" (__builtin_offsetof(struct rq, idle)),	\
+				[gl] "i" (__builtin_offsetof(struct task_struct, group_leader)),	\
+				[pid] "i" (__builtin_offsetof(struct task_struct, pid)),	\
 				[state] "i" (__builtin_offsetof(struct task_struct, __state)),	\
+				[scp] "i" (__builtin_offsetof(struct task_struct, trc_reader_scp)), \
+				[this_cpu] "i" (BPF_FUNC_this_cpu_ptr),			\
 				[last] "i" (sizeof(struct task_struct) - 1),		\
 				[end] "i" (sizeof(struct task_struct))			\
 			     : "r0", "r1", "r2", "memory");				\
@@ -499,15 +503,29 @@ NULLABLE_READ(probe_alias, "r1 = *(u64 *)(r1 + 0)")
 NULLABLE_READ(probe_copy, "r2 = r1; r0 = *(u32 *)(r2 + %[state])")
 NULLABLE_READ(probe_guard_copy, "r2 = r1; if r1 == 0 goto +1; r0 = *(u32 *)(r2 + %[state])")
 NULLABLE_READ(probe_adjusted, "r1 += 8; r0 = *(u32 *)(r1 + 0)")
+/* A scalar SUB displaces the nullable base without changing its var_off. */
+NULLABLE_READ(probe_sub_indexed, "r2 = *(u32 *)(r1 + %[state]); r1 -= r2; "
+	      "r0 = *(u32 *)(r1 + 0)")
+NULLABLE_READ(probe_sub_const, "r1 -= 8; r0 = *(u32 *)(r1 + 0)")
 NULLABLE_READ(probe_copy_store, "r2 = r1; r0 = *(u32 *)(r2 + %[state]); *(u32 *)(r1 + %[state]) = r0")
 NULLABLE_READ(probe_store, "*(u32 *)(r1 + %[state]) = 1")
 NULLABLE_READ(probe_atomic, "r2 = 1; lock *(u32 *)(r1 + %[state]) += r2")
 NULLABLE_READ(probe_then_store, "r0 = *(u32 *)(r1 + %[state]); *(u32 *)(r1 + %[state]) = r0")
 NULLABLE_READ(probe_as_ptr, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
 NULLABLE_READ(probe_before, "r0 = *(u32 *)(r1 - 4)")
+/* load-acquire on a nullable record pointer is not a plain probe load */
+NULLABLE_READ(probe_acquire, ".byte 0xdb,0x10,0,0, 0,1,0,0")
+NULLABLE_READ(probe_percpu, "r2 = *(u64 *)(r1 + %[scp]); r1 = r2; "
+	       "call %[this_cpu]; r0 = *(u32 *)(r0 + 0)")
+NULLABLE_READ(probe_percpu_index, "r2 = *(u32 *)(r1 + %[state]); r1 += r2; "
+	       "r2 = *(u64 *)(r1 + %[scp]); r1 = r2; "
+	       "call %[this_cpu]; r0 = *(u32 *)(r0 + 0)")
 NULLABLE_READ(probe_last, "r0 = *(u8 *)(r1 + %[last])")
 NULLABLE_READ(probe_cross, "r0 = *(u16 *)(r1 + %[last])")
 NULLABLE_READ(probe_past, "r0 = *(u8 *)(r1 + %[end])")
+NULLABLE_READ(probe_index_ptr, "r2 = *(u32 *)(r1 + %[state]); r1 += r2; "
+	       "r2 = *(u64 *)(r1 + %[gl]); r0 = *(u32 *)(r2 + %[pid])")
+NULLABLE_READ(probe_negative_ptr, "r2 = *(u64 *)(r1 - 8); r0 = *(u32 *)(r2 + 0)")
 #undef NULLABLE_READ
 
 /* Reach one load with a guard on both paths, then on either path alone. */
@@ -531,6 +549,8 @@ PROBE_JOIN(probe_adjust_first, "if r2 == 0 goto +1; r1 += 8")
 PROBE_JOIN(probe_adjust_last, "if r2 == 0 goto +1; goto +1; r1 += 8")
 PROBE_JOIN(probe_far_first, "if r2 == 0 goto +1; r1 += 32760")
 PROBE_JOIN(probe_far_last, "if r2 == 0 goto +1; goto +1; r1 += 32760")
+PROBE_JOIN(probe_index_first, "if r2 == 0 goto +1; r1 += r2")
+PROBE_JOIN(probe_index_last, "if r2 == 0 goto +1; goto +1; r1 += r2")
 #undef PROBE_JOIN
 
 /* A guard on idle cannot establish that stop is non-NULL. */
@@ -567,6 +587,23 @@ GLOBAL_READ(global_last, u64, "r0 = *(u8 *)(r1 + %[last])")
 GLOBAL_READ(global_cross, u64, "r0 = *(u16 *)(r1 + %[last])")
 GLOBAL_READ(global_past, u64, "r0 = *(u8 *)(r1 + %[end])")
 #undef GLOBAL_READ
+
+/* A nullable record loaded from a vmlinux global, the caller's null check
+ * already done: fixed reads inside the record are probe-safe. */
+#define GLOBAL_NULLABLE(name, ops)						\
+	SEC("?component/double_rq_lock")					\
+	NATIVE void name(struct rq *a, struct rq *b)				\
+	{									\
+		asm volatile("r1 = *(u64 *)(%[cell] + 0); " ops		\
+			     :: [cell] "r" (&kernel_kobj),			\
+				[last] "i" (sizeof(struct kobject) - 1)		\
+			     : "r0", "r1", "r2", "memory");			\
+	}
+
+GLOBAL_NULLABLE(global_nullable, "r0 = *(u32 *)(r1 + 0)")
+GLOBAL_NULLABLE(global_nullable_adjust, "r1 += 8; r0 = *(u32 *)(r1 + 0)")
+GLOBAL_NULLABLE(global_nullable_last, "r0 = *(u8 *)(r1 + %[last])")
+#undef GLOBAL_NULLABLE
 
 /* Load only. An indirect call must read its target, and the caller's
  * return type alone cannot give a result pointer authority.
@@ -916,6 +953,25 @@ NATIVE void address_percpu(struct rq *a, struct rq *b)
 			[flags] "i" (__builtin_offsetof(struct task_struct, thread_info.flags)),
 			[this_cpu] "i" (BPF_FUNC_this_cpu_ptr)
 		     : "r0", "r1", "r2", "r3", "r4", "r5", "memory");
+}
+
+/* A per-CPU helper result may already be displaced inside the record. */
+SEC("?component/double_rq_lock")
+NATIVE void probe_percpu_fixed(struct rq *a, struct rq *b)
+{
+	asm volatile("r1 = %[base]; r2 = 0; call %[per]; "
+		     "r1 = r0; r0 = *(u32 *)(r1 + 0)"
+		     :: [base] "r" (&__percpu_area), [per] "i" (BPF_FUNC_per_cpu_ptr)
+		     : "r0", "r1", "r2", "memory");
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void probe_percpu_past(struct rq *a, struct rq *b)
+{
+	asm volatile("r1 = %[base]; r2 = 0; call %[per]; "
+		     "r1 = r0; r1 += 1048576; r0 = *(u32 *)(r1 + 0)"
+		     :: [base] "r" (&__percpu_area), [per] "i" (BPF_FUNC_per_cpu_ptr)
+		     : "r0", "r1", "r2", "memory");
 }
 
 /* The prototype rewrites a pointer parameter as an integer word. */

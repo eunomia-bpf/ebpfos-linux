@@ -11857,23 +11857,74 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 				    const struct bpf_reg_state *reg, int off, int size)
 {
 	const struct btf_type *type;
+	s64 hi;
 
 	if (!(reg->nullable_field && nullable_record_field(reg->type)) &&
 	    !(reg->resident_path == RESIDENT_INPUT_WINDOW &&
-	      reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)))
+	      reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)) &&
+	    !nullable_record_field(reg->type))
 		return false;
-	if (reg->smin_value || reg->smax_value ||
-	    !is_livepatch_component(env) || !env->allow_ptr_leaks ||
+	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
-	    reg->ref_obj_id || off < 0 || !tnum_equals_const(reg->var_off, 0))
+	    reg->ref_obj_id || off < -(s64)BPF_MAX_VAR_OFF ||
+	    off > BPF_MAX_VAR_OFF ||
+	    reg->smin_value > reg->smax_value ||
+	    check_add_overflow(reg->smax_value, (s64)off, &hi) ||
+	    check_add_overflow(hi, (s64)size, &hi))
 		return false;
-
 	type = btf_type_by_id(reg->btf, reg->btf_id);
-	return type && btf_type_is_struct(type) && off + size <= type->size;
+	if (!type || !btf_type_is_struct(type))
+		return false;
+	if (!(reg->nullable_field && nullable_record_field(reg->type))) {
+		bool entry = reg->resident_path == RESIDENT_INPUT_WINDOW;
+		s64 base, lo;
+
+		if (!entry) {
+			/* A nullable record pointer that lost the field mark (a
+			 * plain field or helper result, e.g. per_cpu_ptr's
+			 * array-relative address) is probe-safe at a fixed
+			 * displacement inside the named record.
+			 */
+			if (reg->nullable_index || !tnum_is_const(reg->var_off))
+				return false;
+			base = (s64)reg->var_off.value;
+		} else {
+			if (reg->smin_value || reg->smax_value ||
+			    !tnum_equals_const(reg->var_off, 0))
+				return false;
+			base = 0;
+		}
+		if (check_add_overflow(base, (s64)off, &lo))
+			return false;
+		/* A trusted nullable pointer keeps its strict null proof at the
+		 * pointer itself; a displaced read through it is probe-safe
+		 * like any other nullable record pointer.
+		 */
+		if (lo == 0 && (reg->type & PTR_TRUSTED) &&
+		    !(reg->resident_path == RESIDENT_INPUT_WINDOW))
+			return false;
+		if (lo < 0)
+			return true;
+		if (check_add_overflow(lo, (s64)size, &lo))
+			return false;
+		return (u64)lo <= type->size;
+	}
+	/* A fixed displacement before the field pointer names the containing
+	 * record; the read is probe-safe either way.
+	 */
+	if (off < 0)
+		return true;
+	/* A scalar-indexed nullable record pointer still names the record's
+	 * layout; a fault-handled probe read covers any index value.
+	 */
+	if (reg->nullable_field && nullable_record_field(reg->type) &&
+	    !tnum_is_const(reg->var_off))
+		return true;
+	return off + size <= type->size;
 }
 
 /* A nullable probe can supply the address for one adjacent integer or
- * pointer word read. Require a direct, unqualified pointer member and
+ * pointer word read. Require an intact base, a direct unqualified pointer member and
  * check the second load against its target before the first load can
  * overwrite the base. `pointer_word` marks a resident pointer member,
  * whose full-word read is an address word; an integer word is a value.
@@ -11888,7 +11939,9 @@ static bool livepatch_probe_pair(struct bpf_verifier_env *env, const struct bpf_
 	u32 i, width, ptr_word;
 	*pointer_word = false;
 
-	if (!reg->nullable_field || size != sizeof(void *) ||
+	if (!reg->nullable_field || reg->nullable_index || off < 0 ||
+	    size != sizeof(void *) ||
+	    !tnum_equals_const(reg->var_off, 0) ||
 	    insn->code != (BPF_LDX | BPF_MEM | BPF_DW) ||
 	    env->insn_idx + 1 >= env->prog->len || bpf_is_jmp_point(env, env->insn_idx + 1) ||
 	    BPF_CLASS(insn[1].code) != BPF_LDX || BPF_MODE(insn[1].code) != BPF_MEM ||
@@ -12274,6 +12327,25 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		   livepatch_nullable_load(env, reg, off, size)) {
 		bool pointer_word;
 		bool pair = livepatch_probe_pair(env, reg, off, size, &pointer_word);
+		bool per_cpu_word = false;
+
+		/* A full word read of a per-CPU pointer member is the address
+		 * this_cpu_ptr() adds the current CPU offset to (e.g.
+		 * net->mib.net_statistics). Classify the base before marking
+		 * the destination can overwrite it.
+		 */
+		if (size == BPF_REG_SIZE && !reg->nullable_index && off >= 0 &&
+		    tnum_equals_const(reg->var_off, 0) &&
+		    !reg->smin_value && !reg->smax_value) {
+			enum bpf_type_flag field_flags = 0;
+			bool nullable;
+			u32 pointee;
+
+			if (btf_struct_store_access(&env->log, reg, off, size, &pointee,
+						   &field_flags, &nullable, NULL) == PTR_TO_BTF_ID &&
+			    (field_flags & MEM_PERCPU))
+				per_cpu_word = true;
+		}
 
 		/* Only LDX passes probe_scalar. Force the fault-handled fixup
 		 * even if another path reached this load with a checked base.
@@ -12281,6 +12353,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		env->insn_aux_data[insn_idx].probe_load = true;
 		note_probe_read_scope(env);
 		mark_reg_unknown(env, regs, value_regno);
+		regs[value_regno].address_word = per_cpu_word;
 		if (pair)
 			regs[value_regno].resident_path = pointer_word ?
 				RESIDENT_PROBE_PTR : RESIDENT_PROBE_NEXT;
@@ -25130,7 +25203,43 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		/* Untrusted pointer arithmetic can leave var_off unchanged.
 		 * Only an intact copy can still use the field's record extent.
 		 */
-		regs[insn->dst_reg].nullable_field = false;
+		/* A livepatch scalar-indexed nullable record pointer keeps its
+		 * field provenance; the read is fault-handled either way.
+		 * Constant adds still lose the field view (boundary checks stay).
+		 */
+		{
+			bool keep = false, var_index = false;
+
+			if (is_livepatch_component(env) && opcode == BPF_ADD &&
+			    regs[insn->dst_reg].nullable_field &&
+			    base_type(regs[insn->dst_reg].type) == PTR_TO_BTF_ID &&
+			    type_may_be_null(regs[insn->dst_reg].type)) {
+				if (!tnum_is_const(regs[insn->dst_reg].var_off)) {
+					keep = true;
+					var_index = true;
+				} else if (BPF_SRC(insn->code) == BPF_X &&
+					   insn->src_reg != insn->dst_reg &&
+					   regs[insn->src_reg].type == SCALAR_VALUE) {
+					if (!tnum_is_const(regs[insn->src_reg].var_off)) {
+						keep = true;
+						var_index = true;
+					} else if (!regs[insn->src_reg].var_off.value) {
+						/* Adding zero leaves the base intact. */
+						keep = true;
+					}
+				}
+			}
+			if (!keep) {
+				regs[insn->dst_reg].nullable_index =
+					regs[insn->dst_reg].nullable_field &&
+					is_livepatch_component(env) &&
+					BPF_CLASS(insn->code) == BPF_ALU64 &&
+					(opcode == BPF_ADD || opcode == BPF_SUB);
+				regs[insn->dst_reg].nullable_field = false;
+			} else if (var_index) {
+				regs[insn->dst_reg].nullable_index = true;
+			}
+		}
 		if (regs[insn->dst_reg].resident_path == RESIDENT_INPUT_WINDOW &&
 		    base_type(regs[insn->dst_reg].type) == PTR_TO_BTF_ID)
 			regs[insn->dst_reg].resident_path = RESIDENT_NONE;

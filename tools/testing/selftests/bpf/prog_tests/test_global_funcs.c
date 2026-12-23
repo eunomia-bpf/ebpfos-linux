@@ -765,6 +765,10 @@ static void subtest_address_projections(bool safe)
 			 safe ? "" : "program of this type cannot use helper bpf_unspec");
 	check_projection("address_percpu", safe,
 			 safe ? "expected=percpu_ptr_" : NULL);
+	check_projection("probe_percpu_fixed", safe, NULL);
+	check_projection("probe_percpu_past", safe,
+			 safe ? "safe policy: access outside verified __percpu_layout object" :
+				"invalid mem access 'ptr_or_null_'");
 	check_projection("leader_unguarded", safe, "invalid mem access 'rcu_ptr_or_null_'");
 	check_projection("leader_guarded", safe, NULL);
 	check_projection("leader_reload", safe, "invalid mem access 'rcu_ptr_or_null_'");
@@ -778,6 +782,8 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_join_first", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_join_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_adjusted", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_sub_indexed", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_sub_const", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_adjust_first", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_adjust_last", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_far_first", safe,
@@ -790,15 +796,32 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_then_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_as_ptr", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");
-	check_projection("probe_before", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_before", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_acquire", safe, "invalid mem access 'untrusted_ptr_or_null_'");
+	check_projection("probe_percpu", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_percpu_index", safe, safe ? "untrusted_ptr_or_null_" :
+			 "expected=percpu_ptr_");
 	check_projection("probe_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_cross", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_past", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_index_ptr", safe, safe ? "untrusted_ptr_or_null_" :
+			 "invalid mem access 'scalar'");
+	check_projection("probe_negative_ptr", safe, safe ? "untrusted_ptr_or_null_" :
+			 "invalid mem access 'scalar'");
+	check_projection("probe_index_first", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_index_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_global", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("global_partial", safe, "invalid mem access 'scalar'");
 	check_projection("global_chain", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");
 	check_projection("global_adjust", safe, "untrusted_ptr_or_null_");
+	check_projection("global_nullable", safe,
+			 safe ? "invalid mem access 'untrusted_ptr_or_null_'" : NULL);
+	check_projection("global_nullable_adjust", safe,
+			 safe ? "pointer arithmetic on untrusted_ptr_or_null_ prohibited" :
+				"invalid mem access 'untrusted_ptr_or_null_'");
+	check_projection("global_nullable_last", safe,
+			 safe ? "invalid mem access 'untrusted_ptr_or_null_'" : NULL);
 	check_projection("global_store", safe, "untrusted_ptr_or_null_");
 	check_projection("global_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("global_cross", safe, "untrusted_ptr_or_null_");
