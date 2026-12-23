@@ -11872,21 +11872,28 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	    check_add_overflow(reg->smax_value, (s64)off, &hi) ||
 	    check_add_overflow(hi, (s64)size, &hi))
 		return false;
-	if (!(reg->nullable_field && nullable_record_field(reg->type))) {
-		if (off < 0 || reg->smin_value || reg->smax_value ||
-		    !tnum_equals_const(reg->var_off, 0))
-			return false;
-	}
-
 	type = btf_type_by_id(reg->btf, reg->btf_id);
 	if (!type || !btf_type_is_struct(type))
 		return false;
 	if (!(reg->nullable_field && nullable_record_field(reg->type))) {
+		bool entry = reg->resident_path == RESIDENT_INPUT_WINDOW;
 		s64 base, lo;
 
-		if (reg->nullable_index || !tnum_is_const(reg->var_off))
-			return false;
-		base = (s64)reg->var_off.value;
+		if (!entry) {
+			/* A nullable record pointer that lost the field mark (a
+			 * plain field or helper result, e.g. per_cpu_ptr's
+			 * array-relative address) is probe-safe at a fixed
+			 * displacement inside the named record.
+			 */
+			if (reg->nullable_index || !tnum_is_const(reg->var_off))
+				return false;
+			base = (s64)reg->var_off.value;
+		} else {
+			if (reg->smin_value || reg->smax_value ||
+			    !tnum_equals_const(reg->var_off, 0))
+				return false;
+			base = 0;
+		}
 		if (base < 0 || check_add_overflow(base, (s64)off, &lo) ||
 		    lo < 0 || check_add_overflow(lo, (s64)size, &lo))
 			return false;
