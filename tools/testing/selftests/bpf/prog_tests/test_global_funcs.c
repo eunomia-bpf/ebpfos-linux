@@ -765,6 +765,10 @@ static void subtest_address_projections(bool safe)
 			 safe ? "" : "program of this type cannot use helper bpf_unspec");
 	check_projection("address_percpu", safe,
 			 safe ? "expected=percpu_ptr_" : NULL);
+	check_projection("probe_percpu_fixed", safe, NULL);
+	check_projection("probe_percpu_past", safe,
+			 safe ? "safe policy: access outside verified __percpu_layout object" :
+				"invalid mem access 'ptr_or_null_'");
 	check_projection("leader_unguarded", safe, "invalid mem access 'rcu_ptr_or_null_'");
 	check_projection("leader_guarded", safe, NULL);
 	check_projection("leader_reload", safe, "invalid mem access 'rcu_ptr_or_null_'");

@@ -949,6 +949,25 @@ NATIVE void address_percpu(struct rq *a, struct rq *b)
 		     : "r0", "r1", "r2", "r3", "r4", "r5", "memory");
 }
 
+/* A per-CPU helper result may already be displaced inside the record. */
+SEC("?component/double_rq_lock")
+NATIVE void probe_percpu_fixed(struct rq *a, struct rq *b)
+{
+	asm volatile("r1 = %[base]; r2 = 0; call %[per]; "
+		     "r1 = r0; r0 = *(u32 *)(r1 + 0)"
+		     :: [base] "r" (&__percpu_area), [per] "i" (BPF_FUNC_per_cpu_ptr)
+		     : "r0", "r1", "r2", "memory");
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void probe_percpu_past(struct rq *a, struct rq *b)
+{
+	asm volatile("r1 = %[base]; r2 = 0; call %[per]; "
+		     "r1 = r0; r1 += 1048576; r0 = *(u32 *)(r1 + 0)"
+		     :: [base] "r" (&__percpu_area), [per] "i" (BPF_FUNC_per_cpu_ptr)
+		     : "r0", "r1", "r2", "memory");
+}
+
 /* The prototype rewrites a pointer parameter as an integer word. */
 #define INPUT_ADDRESS(name, ops)						\
 	SEC("?component/double_rq_lock")					\
