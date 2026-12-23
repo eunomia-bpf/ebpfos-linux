@@ -11862,7 +11862,7 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	if (!(reg->nullable_field && nullable_record_field(reg->type)) &&
 	    !(reg->resident_path == RESIDENT_INPUT_WINDOW &&
 	      reg->type == (PTR_TO_BTF_ID | PTR_TRUSTED | PTR_MAYBE_NULL)) &&
-	    !(nullable_record_field(reg->type) && !(reg->type & PTR_TRUSTED)))
+	    !nullable_record_field(reg->type))
 		return false;
 	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
@@ -11896,9 +11896,13 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 		}
 		if (check_add_overflow(base, (s64)off, &lo))
 			return false;
-		/* A negative displacement from a nullable record pointer
-		 * names the containing record; the read is probe-safe.
+		/* A trusted nullable pointer keeps its strict null proof at the
+		 * pointer itself; a displaced read through it is probe-safe
+		 * like any other nullable record pointer.
 		 */
+		if (lo == 0 && (reg->type & PTR_TRUSTED) &&
+		    !(reg->resident_path == RESIDENT_INPUT_WINDOW))
+			return false;
 		if (lo < 0)
 			return true;
 		if (check_add_overflow(lo, (s64)size, &lo))
