@@ -277,6 +277,7 @@ struct bpf_call_arg_meta {
 	u32 btf_id;
 	struct btf *ret_btf;
 	u32 ret_btf_id;
+	s64 ret_off;
 	u32 subprogno;
 	struct btf_field *kptr_field;
 	s64 const_map_key;
@@ -14215,6 +14216,21 @@ static int check_func_arg_reg_off(struct bpf_verifier_env *env,
 		}
 	}
 
+	/* A livepatch per-CPU pointer may name a member inside its per-CPU
+	 * record (e.g. &sda->srcu_ctrs[idx]). Keep the fixed offset when
+	 * it stays inside the named record; the result carries it as
+	 * var_off. safe keeps requiring the whole template at offset 0.
+	 */
+	if (is_livepatch_component(env) && base_type(type) == PTR_TO_BTF_ID &&
+	    (type & MEM_PERCPU) && reg->btf == btf_vmlinux && reg->btf_id &&
+	    tnum_is_const(reg->var_off)) {
+		const struct btf_type *t = btf_type_by_id(reg->btf, reg->btf_id);
+
+		if (t && btf_type_is_struct(t) && reg->var_off.value >= 0 &&
+		    reg->var_off.value < t->size)
+			return 0;
+	}
+
 	switch (type) {
 	/* Pointer types where both fixed and variable offset is explicitly allowed: */
 	case PTR_TO_STACK:
@@ -14632,6 +14648,8 @@ skip_type_check:
 		if (reg->btf_id) {
 			meta->ret_btf = reg->btf;
 			meta->ret_btf_id = reg->btf_id;
+			if (is_livepatch_component(env) && tnum_is_const(reg->var_off))
+				meta->ret_off = (s64)reg->var_off.value;
 		}
 		break;
 	case ARG_PTR_TO_SPIN_LOCK:
@@ -18770,6 +18788,11 @@ ordinary_helper:
 			}
 			regs[BPF_REG_0].btf = meta.ret_btf;
 			regs[BPF_REG_0].btf_id = meta.ret_btf_id;
+		}
+		if (meta.ret_off) {
+			regs[BPF_REG_0].var_off = tnum_const(meta.ret_off);
+			regs[BPF_REG_0].smin_value = regs[BPF_REG_0].smax_value = meta.ret_off;
+			regs[BPF_REG_0].umin_value = regs[BPF_REG_0].umax_value = meta.ret_off;
 		}
 		break;
 	}
