@@ -11882,12 +11882,15 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	if (!type || !btf_type_is_struct(type))
 		return false;
 	if (!(reg->nullable_field && nullable_record_field(reg->type))) {
-		if (reg->nullable_index || reg->smin_value || reg->smax_value ||
-		    !tnum_equals_const(reg->var_off, 0))
+		s64 base, lo;
+
+		if (reg->nullable_index || !tnum_is_const(reg->var_off))
 			return false;
-		if (off < 0 || off + size > type->size)
+		base = (s64)reg->var_off.value;
+		if (base < 0 || check_add_overflow(base, (s64)off, &lo) ||
+		    lo < 0 || check_add_overflow(lo, (s64)size, &lo))
 			return false;
-		return true;
+		return (u64)lo <= type->size;
 	}
 	/* A fixed displacement before the field pointer names the containing
 	 * record; the read is probe-safe either way.
@@ -25211,10 +25214,12 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 				}
 			}
 			if (!keep) {
-				regs[insn->dst_reg].nullable_field = false;
 				regs[insn->dst_reg].nullable_index =
+					regs[insn->dst_reg].nullable_field &&
+					is_livepatch_component(env) &&
 					BPF_CLASS(insn->code) == BPF_ALU64 &&
 					opcode == BPF_ADD;
+				regs[insn->dst_reg].nullable_field = false;
 			} else if (var_index) {
 				regs[insn->dst_reg].nullable_index = true;
 			}
