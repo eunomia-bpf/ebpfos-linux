@@ -23484,10 +23484,27 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 	/* A displacement outside the pointer domain can still contribute
 	 * to an integer sum or difference. Forget both operands' address
 	 * facts before the destination could inherit any pointer state.
+	 * For a livepatch definition the sum is still an address into
+	 * the resident object (e.g. a scalar index loaded from a field);
+	 * a non-null base at a bounded non-constant displacement is kept
+	 * as an address word (a read probes, a store has no fault handler,
+	 * so a nullable base would need an unchecked NULL proof).
+	 * Unbounded sums and pointer differences keep the strict scalar
+	 * refusal.
 	 */
 	if ((opcode == BPF_ADD || opcode == BPF_SUB) &&
 	    offset_out_of_range(smin_val) && can_project_address(env, ptr_reg)) {
+		bool bounded = !known && smin_val != S64_MIN && smax_val != S64_MAX;
+		/* Read ptr_reg before mark_reg_unknown(): r1 += r2 has
+		 * dst_reg == ptr_reg and would otherwise wipe its type.
+		 */
+		bool address = bounded && env->prog->gpl_compatible &&
+			       !type_may_be_null(ptr_reg->type) &&
+			       !(ptr_reg->type & (MEM_USER | MEM_PERCPU)) &&
+			       !type_is_alloc(ptr_reg->type);
+
 		__mark_reg_unknown(env, dst_reg);
+		dst_reg->address_word = address;
 		return 0;
 	}
 
