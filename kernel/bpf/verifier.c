@@ -20534,18 +20534,23 @@ static int check_safe_native_pointer(struct bpf_verifier_env *env,
 
 /* A livepatch definition passes an untrusted record pointer to a native
  * kfunc as the source did. Restrict it to a vmlinux record pointer at a
- * fixed in-record offset, non-destructive and non-release kfuncs, and
- * nullable arguments when the register may be null. Safe keeps requiring
- * a trusted argument.
+ * fixed in-record offset (this tree keeps a pointer's fixed offset in
+ * var_off), non-destructive and non-release kfuncs, and nullable
+ * arguments when the register may be null. Safe keeps requiring a
+ * trusted argument.
  */
 static bool livepatch_kfunc_untrusted_ptr(const struct bpf_verifier_env *env,
-					 const struct bpf_reg_state *reg)
+					 const struct bpf_kfunc_call_arg_meta *meta,
+					 const struct bpf_reg_state *reg,
+					 bool nullable)
 {
 	const struct btf_type *t;
 	s64 off;
 
 	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible ||
+	    (meta->kfunc_flags & (KF_RELEASE | KF_DESTRUCTIVE)) ||
+	    ((reg->type & PTR_MAYBE_NULL) && !nullable) ||
 	    reg->ref_obj_id || reg->nullable_index ||
 	    reg->btf != btf_vmlinux || !reg->btf_id ||
 	    base_type(reg->type) != PTR_TO_BTF_ID ||
@@ -20555,6 +20560,7 @@ static bool livepatch_kfunc_untrusted_ptr(const struct bpf_verifier_env *env,
 	t = btf_type_by_id(reg->btf, reg->btf_id);
 	if (!t || !btf_type_is_struct(t))
 		return false;
+	/* This tree keeps a pointer's fixed displacement in var_off. */
 	off = (s64)reg->var_off.value;
 	if (off < 0 || off >= t->size)
 		return false;
@@ -20815,9 +20821,7 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 			 */
 			if (!is_trusted_reg(reg) && !is_kfunc_rcu(meta)) {
 				bool livepatch_ptr = kf_arg_type == KF_ARG_PTR_TO_BTF_ID &&
-					livepatch_kfunc_untrusted_ptr(env, reg) &&
-					!(meta->kfunc_flags & (KF_RELEASE | KF_DESTRUCTIVE)) &&
-					(!(reg->type & PTR_MAYBE_NULL) || nullable);
+					livepatch_kfunc_untrusted_ptr(env, meta, reg, nullable);
 
 				if (!livepatch_ptr) {
 					verbose(env, "R%d must be referenced or trusted\n", regno);
@@ -21044,7 +21048,8 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 			/* Only base_type is checked, further checks are done here */
 			if ((base_type(reg->type) != PTR_TO_BTF_ID ||
 			     (bpf_type_has_unsafe_modifiers(reg->type) && !is_rcu_reg(reg) &&
-			      !livepatch_kfunc_untrusted_ptr(env, reg))) &&
+			      !(kf_arg_type == KF_ARG_PTR_TO_BTF_ID &&
+				livepatch_kfunc_untrusted_ptr(env, meta, reg, nullable)))) &&
 			    !reg2btf_ids[base_type(reg->type)]) {
 				verbose(env, "arg#%d is %s ", i, reg_type_str(env, reg->type));
 				verbose(env, "expected %s or socket\n",
