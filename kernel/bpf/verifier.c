@@ -20533,17 +20533,30 @@ static int check_safe_native_pointer(struct bpf_verifier_env *env,
 }
 
 /* A livepatch definition passes an untrusted record pointer to a native
- * kfunc as the source did. The native call only reads it; safe keeps
- * requiring a trusted argument. */
+ * kfunc as the source did. Restrict it to a vmlinux record pointer at a
+ * fixed in-record offset, non-destructive and non-release kfuncs, and
+ * nullable arguments when the register may be null. Safe keeps requiring
+ * a trusted argument.
+ */
 static bool livepatch_kfunc_untrusted_ptr(const struct bpf_verifier_env *env,
 					 const struct bpf_reg_state *reg)
 {
-	if (!is_livepatch_component(env) || reg->ref_obj_id ||
+	const struct btf_type *t;
+	s64 off;
+
+	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
+	    !env->prog->gpl_compatible ||
+	    reg->ref_obj_id || reg->nullable_index ||
 	    reg->btf != btf_vmlinux || !reg->btf_id ||
 	    base_type(reg->type) != PTR_TO_BTF_ID ||
 	    (reg->type & ~(PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL)) ||
-	    !(reg->type & PTR_UNTRUSTED) || !tnum_is_const(reg->var_off) ||
-	    reg->var_off.value >= btf_type_by_id(reg->btf, reg->btf_id)->size)
+	    !(reg->type & PTR_UNTRUSTED) || !tnum_is_const(reg->var_off))
+		return false;
+	t = btf_type_by_id(reg->btf, reg->btf_id);
+	if (!t || !btf_type_is_struct(t))
+		return false;
+	off = (s64)reg->var_off.value;
+	if (off < 0 || off >= t->size)
 		return false;
 	return true;
 }
@@ -20797,12 +20810,14 @@ static int check_kfunc_args(struct bpf_verifier_env *env, struct bpf_kfunc_call_
 		case KF_ARG_PTR_TO_ALLOC_BTF_ID:
 		case KF_ARG_PTR_TO_BTF_ID:
 			/* A livepatch definition passes an untrusted record pointer
-			 * to a native helper as the source did. The helper reads
-			 * only; safe keeps requiring a trusted argument.
+			 * to a native helper as the source did. safe keeps
+			 * requiring a trusted argument.
 			 */
 			if (!is_trusted_reg(reg) && !is_kfunc_rcu(meta)) {
 				bool livepatch_ptr = kf_arg_type == KF_ARG_PTR_TO_BTF_ID &&
-					livepatch_kfunc_untrusted_ptr(env, reg);
+					livepatch_kfunc_untrusted_ptr(env, reg) &&
+					!(meta->kfunc_flags & (KF_RELEASE | KF_DESTRUCTIVE)) &&
+					(!(reg->type & PTR_MAYBE_NULL) || nullable);
 
 				if (!livepatch_ptr) {
 					verbose(env, "R%d must be referenced or trusted\n", regno);
