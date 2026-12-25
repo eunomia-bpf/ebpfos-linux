@@ -984,3 +984,49 @@ NATIVE void probe_percpu_past(struct rq *a, struct rq *b)
 
 INPUT_ADDRESS(input_address, "r0 = *(u32 *)(r1 + 0)")
 INPUT_ADDRESS(input_address_store, "*(u64 *)(r1 + 0) = 0")
+
+extern int bpf_send_signal_task(struct task_struct *task, int sig, enum pid_type type, u64 value) __ksym;
+extern void bpf_task_release(struct task_struct *p) __ksym;
+
+/* Livepatch passes an untrusted record pointer to a non-destructive,
+ * non-release native kfunc as the source did.
+ */
+SEC("?component/double_rq_lock")
+NATIVE void kfunc_untrusted_ok(struct rq *a __arg_trusted, struct rq *b)
+{
+	struct task_struct *p = a->idle;
+
+	if (p)
+		bpf_send_signal_task(p, 0, PIDTYPE_PID, 0);
+}
+
+/* An unguarded nullable pointer needs a nullable kfunc parameter. */
+SEC("?component/double_rq_lock")
+NATIVE void kfunc_untrusted_null(struct rq *a __arg_trusted, struct rq *b)
+{
+	struct task_struct *p = a->idle;
+
+	bpf_send_signal_task(p, 0, PIDTYPE_PID, 0);
+}
+
+/* A fixed offset past the record is outside the passed object. */
+SEC("?component/double_rq_lock")
+NATIVE void kfunc_untrusted_oob(struct rq *a __arg_trusted, struct rq *b)
+{
+	struct task_struct *p = a->idle;
+
+	if (!p)
+		return;
+	p = (void *)p + sizeof(struct task_struct);
+	bpf_send_signal_task(p, 0, PIDTYPE_PID, 0);
+}
+
+/* Release consumes a reference the untrusted pointer does not carry. */
+SEC("?component/double_rq_lock")
+NATIVE void kfunc_untrusted_release(struct rq *a __arg_trusted, struct rq *b)
+{
+	struct task_struct *p = a->idle;
+
+	if (p)
+		bpf_task_release(p);
+}

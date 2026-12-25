@@ -688,6 +688,39 @@ static void check_projection(const char *name, bool safe, const char *reason)
 	check_projection_at("double_rq_lock", name, safe, reason);
 }
 
+static void check_kfunc(const char *name, bool safe, const char *reason)
+{
+	struct test_global_func_record *skel;
+	struct bpf_program *prog;
+	char log[65536] = {};
+	int err;
+
+	skel = test_global_func_record__open();
+	if (!ASSERT_OK_PTR(skel, "open"))
+		return;
+	prog = bpf_object__find_program_by_name(skel->obj, name);
+	if (!ASSERT_OK_PTR(prog, name) ||
+	    !ASSERT_OK(bpf_program__set_autoload(skel->progs.set_next_task_fair, false), "disable") ||
+	    !ASSERT_OK(bpf_program__set_autoload(prog, true), "enable") ||
+	    !ASSERT_OK(bpf_program__set_flags(prog, BPF_F_EBPFOS_COMPONENT | BPF_F_SLEEPABLE),
+		       "component") ||
+	    !ASSERT_OK(bpf_program__set_attach_target(prog, 0, "double_rq_lock"), "target") ||
+	    !ASSERT_OK(bpf_program__set_log_buf(prog, log, sizeof(log)), "log") ||
+	    !ASSERT_OK(bpf_program__set_log_level(prog, 2), "log level"))
+		goto out;
+	if (safe && !ASSERT_OK(bpf_program__set_safety_policy(prog, BPF_POLICY_SAFE), "safe"))
+		goto out;
+	err = test_global_func_record__load(skel);
+	if (reason) {
+		ASSERT_ERR(err, name);
+		ASSERT_HAS_SUBSTR(log, reason, name);
+	} else {
+		ASSERT_OK(err, name);
+	}
+out:
+	test_global_func_record__destroy(skel);
+}
+
 static void subtest_address_projections(bool safe)
 {
 	const char *nullable = safe ? "invalid mem access 'rdonly_mem_or_null'" :
@@ -897,6 +930,11 @@ static void subtest_address_projections(bool safe)
 	check_projection("word_both_paths", safe, safe ? "R1 invalid mem access 'scalar'" : NULL);
 	check_projection("word_trunc_first", safe, "R1 invalid mem access 'scalar'");
 	check_projection("word_trunc_last", safe, "R1 invalid mem access 'scalar'");
+	check_kfunc("kfunc_untrusted_ok", safe,
+		    safe ? "must be referenced or trusted" : NULL);
+	check_kfunc("kfunc_untrusted_null", safe, "must be referenced or trusted");
+	check_kfunc("kfunc_untrusted_oob", safe, "must be referenced or trusted");
+	check_kfunc("kfunc_untrusted_release", safe, "must be referenced or trusted");
 	check_projection("intact_spill", safe, NULL);
 	check_projection("stack_or_object", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("map_first", safe, safe ? "same insn cannot be used" : NULL);
