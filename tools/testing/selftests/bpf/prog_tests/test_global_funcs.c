@@ -932,6 +932,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("word_trunc_last", safe, "R1 invalid mem access 'scalar'");
 	check_kfunc("kfunc_untrusted_ok", safe,
 		    safe ? "must be referenced or trusted" : NULL);
+	check_projection("untrusted_checked_add", safe, NULL);
 	check_kfunc("kfunc_untrusted_null", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_oob", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_release", safe, "must be referenced or trusted");
