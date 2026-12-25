@@ -1062,6 +1062,19 @@ NATIVE void sum_nullable_inplace(struct rq *a __arg_trusted __arg_nullable, stru
 	asm volatile("r2 = *(s32 *)(r1 + 0); r2 <<= 3; r1 += r2; "
 		     "*(u64 *)(r1 + 0) = 0" ::: "r0", "r1", "r2", "memory");
 }
+/* `scalar += untrusted pointer` keeps the probe address. */
+SEC("?component/double_rq_lock")
+NATIVE void sum_scalar_ptr(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r2 = *(s32 *)(r1 + 0); r2 <<= 3; "
+		     "r3 = *(u64 *)(%[task] + %[gl]); "
+		     "if r3 == 0 goto 1f; "
+		     "r2 += r3; r0 = *(u32 *)(r2 + %[pid]); 1:"
+		     :: [task] "r" (&init_task),
+			[gl] "i" (__builtin_offsetof(struct task_struct, group_leader)),
+			[pid] "i" (__builtin_offsetof(struct task_struct, pid))
+		     : "r0", "r2", "r3", "memory");
+}
 
 /* A bounded scalar index on a per-CPU pointer is a per-CPU address. */
 SEC("?component/double_rq_lock")
@@ -1079,4 +1092,20 @@ NATIVE void sum_unbounded(struct rq *a __arg_trusted, struct rq *b)
 {
 	asm volatile("r2 = *(u64 *)(r1 + 0); r2 += r1; "
 		     "r0 = *(u32 *)(r2 + 0)" ::: "r0", "r2", "memory");
+}
+
+/* A non-NULL sum does not prove the nullable addend non-NULL: a store
+ * still needs the addend's own check, since probe reads alone would not
+ * observe the stale ID.
+ */
+SEC("?component/double_rq_lock")
+NATIVE void sum_scalar_ptr_id(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r2 = *(s32 *)(r1 + 0); "
+		     "r3 = *(u64 *)(r1 + %[idle]); "
+		     "r2 += r3; if r2 == 0 goto 1f; "
+		     "*(u32 *)(r3 + %[pid]) = 0; 1:"
+		     :: [idle] "i" (__builtin_offsetof(struct rq, idle)),
+			[pid] "i" (__builtin_offsetof(struct task_struct, pid))
+		     : "r0", "r2", "r3", "memory");
 }
