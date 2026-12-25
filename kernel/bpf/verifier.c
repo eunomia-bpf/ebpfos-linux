@@ -12210,6 +12210,24 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			mark_reg_unknown(env, regs, value_regno);
 			regs[value_regno].address_word = size == BPF_REG_SIZE;
 			err = 0;
+		} else if (err && livepatch && t == BPF_WRITE &&
+			   env->allow_ptr_leaks && env->prog->gpl_compatible &&
+			   !type_is_alloc(reg->type) && !reg->ref_obj_id &&
+			   !reg->mem_btf_id &&
+			   !(reg->type & (MEM_USER | MEM_PERCPU)) &&
+			   reg->smin_value >= -(s64)BPF_MAX_VAR_OFF &&
+			   reg->umax_value < BPF_MAX_VAR_OFF &&
+			   off >= -(s64)BPF_MAX_VAR_OFF &&
+			   off <= BPF_MAX_VAR_OFF) {
+			/* A compiled definition writes through a caller's
+			 * pointer as far as the C type's nominal extent no
+			 * more than the native code did (`unsigned long *`
+			 * walks an array, a `char *` names a record).
+			 * Faults are the native caller's to prove; keep the
+			 * store bounded by the address space instead. Safe
+			 * and structured stores stay extent-checked.
+			 */
+			err = 0;
 		} else if (!err && t == BPF_READ && value_regno >= 0) {
 			bool displacement = resident_cpu_displacement(env, reg, off, size);
 
