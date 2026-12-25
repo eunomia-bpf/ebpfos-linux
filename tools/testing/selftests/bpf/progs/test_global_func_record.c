@@ -799,8 +799,8 @@ SEC("?component/double_rq_lock")
 __attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
 void typed_past_fetch(struct rq *a __arg_trusted, struct rq *b __arg_trusted)
 {
-	asm volatile("r1 += %[end]; r2 = 1; r0 = atomic_fetch_add((u32 *)(r1 + 0), r2); "
-		     "r0 &= 1"
+	asm volatile("r1 += %[end]; r2 = 1; r2 = atomic_fetch_add((u32 *)(r1 + 0), r2); "
+		     "r0 = r2; r0 &= 1"
 		     :: [end] "i" (sizeof(struct rq)) : "r0", "r1", "r2", "memory");
 }
 
