@@ -826,6 +826,9 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_copy_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_atomic", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_atomic_displaced", safe,
+			 safe ? "untrusted_ptr_or_null_" :
+			 "misaligned access off");
 	check_projection("probe_then_store", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_as_ptr", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");

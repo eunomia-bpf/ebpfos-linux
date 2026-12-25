@@ -532,6 +532,8 @@ NULLABLE_READ(probe_store, "*(u32 *)(r1 + %[state]) = 1")
 NULLABLE_READ(probe_atomic, "r2 = 1; lock *(u32 *)(r1 + %[state]) += r2")
 NULLABLE_READ(probe_then_store, "r0 = *(u32 *)(r1 + %[state]); *(u32 *)(r1 + %[state]) = r0")
 NULLABLE_READ(probe_as_ptr, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
+NULLABLE_READ(probe_atomic_displaced, "r1 += -1; r2 = 1; "
+	       "lock *(u32 *)(r1 + 52) += r2")
 NULLABLE_READ(probe_before, "r0 = *(u32 *)(r1 - 4)")
 /* load-acquire on a nullable record pointer is not a plain probe load */
 NULLABLE_READ(probe_acquire, ".byte 0xdb,0x10,0,0, 0,1,0,0")
