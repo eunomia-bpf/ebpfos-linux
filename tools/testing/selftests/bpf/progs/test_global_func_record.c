@@ -794,6 +794,16 @@ PROJECTION(intact_spill, "*(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 8); r0 = *
 PROJECTION(typed_before_load, "r0 = *(u32 *)(r1 - 8)")
 PROJECTION(typed_before_store, "*(u32 *)(r1 - 8) = 0")
 
+/* An atomic fetch's old value is a scalar, even past the named layout. */
+SEC("?component/double_rq_lock")
+__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
+void typed_past_fetch(struct rq *a __arg_trusted, struct rq *b __arg_trusted)
+{
+	asm volatile("r1 += %[end]; r2 = 1; r0 = atomic_fetch_add((u32 *)(r1 + 0), r2); "
+		     "r0 = *(u32 *)(r0 + 0)"
+		     :: [end] "i" (sizeof(struct rq)) : "r0", "r1", "r2", "memory");
+}
+
 /* A fixed positive displacement past the named record reaches the containing
  * object's next field (the page after list_head). */
 SEC("?component/double_rq_lock")
