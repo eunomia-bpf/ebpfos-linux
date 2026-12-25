@@ -921,6 +921,8 @@ static void subtest_address_projections(bool safe)
 	check_projection("nullable_union", safe, safe ? "pointer |= pointer prohibited" :
 			 "invalid mem access 'trusted_ptr_or_null_'");
 	check_projection("store_pointer", safe, safe ? "cannot write into rdonly_mem" : NULL);
+	check_projection("mixed_mem_store", safe, safe ? "cannot write into rdonly_mem" : NULL);
+	check_projection("mixed_mem_load", safe, NULL);
 	check_projection("store_scalar", safe, safe ? "cannot write into rdonly_mem" :
 			 "R3 invalid mem access 'scalar'");
 	check_projection("word_source_add", safe, safe ? "R1 invalid mem access 'scalar'" : NULL);

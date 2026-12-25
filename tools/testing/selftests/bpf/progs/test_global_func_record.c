@@ -192,6 +192,26 @@ NATIVE void store_scalar(struct rq *a __arg_trusted, __u64 *out __arg_nonnull RE
 		     ::: "r0", "r3", "memory");
 }
 
+/* A livepatch component reaches the shared access through a typed record
+ * pointer on one path and an untyped memory pointer on the other.
+ */
+SEC("?component/double_rq_lock")
+NATIVE void mixed_mem_store(struct rq *a __arg_trusted, __u64 *b __arg_nonnull READ_ONLY)
+{
+	asm volatile("r4 = r2; r3 = *(u32 *)(r1 + 0); r2 = r1; "
+		     "if r3 == 0 goto 1f; r2 = r4; "
+		     "1: *(u32 *)(r2 + 0) = r3" ::: "r2", "r3", "r4", "memory");
+}
+
+/* Same shared access, loading: both pointer kinds read the same word. */
+SEC("?component/double_rq_lock")
+NATIVE void mixed_mem_load(struct rq *a __arg_trusted, __u64 *b __arg_nonnull READ_ONLY)
+{
+	asm volatile("r4 = r2; r3 = *(u32 *)(r1 + 0); r2 = r1; "
+		     "if r3 == 0 goto 1f; r2 = r4; "
+		     "1: r0 = *(u32 *)(r2 + 0)" ::: "r0", "r2", "r3", "r4", "memory");
+}
+
 /* Use the resident field offset even when it exceeds the LDX displacement. */
 #define CPU_SUM_AT(name, field, ops)						\
 	SEC("?component/double_rq_lock")					\
