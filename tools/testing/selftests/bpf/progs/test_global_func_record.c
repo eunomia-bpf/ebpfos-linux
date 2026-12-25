@@ -1018,13 +1018,12 @@ NATIVE void untrusted_checked_add(struct rq *a __arg_trusted, struct rq *b)
 SEC("?component/double_rq_lock")
 NATIVE void untrusted_checked_add_id(struct rq *a __arg_trusted, struct rq *b)
 {
-	struct task_struct *p = a->idle;
-
-	if (!p)
-		return;
-	asm volatile("r2 = 8; r2 += %[p]; if r2 != 0 goto 1f; "
-		     "r0 = *(u32 *)(%[p] + 0); 1:"
-		     :: [p] "r" (p) : "r0", "r2", "memory");
+	asm volatile("r3 = *(u64 *)(r1 + %[idle]); "
+		     "r2 = 8; r2 += r3; if r2 == 0 goto 1f; "
+		     "*(u32 *)(r3 + %[state]) = 0; 1:"
+		     :: [idle] "i" (__builtin_offsetof(struct rq, idle)),
+			[state] "i" (__builtin_offsetof(struct task_struct, __state))
+		     : "r0", "r2", "r3", "memory");
 }
 
 /* An unguarded nullable pointer needs a nullable kfunc parameter. */
