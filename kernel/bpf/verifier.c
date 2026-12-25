@@ -23463,6 +23463,12 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 				sum.umax_value = U64_MAX;
 			}
 			sum.var_off = tnum_add(ptr_reg->var_off, off_reg->var_off);
+			/* A non-zero displacement or a copy into another
+			 * register can be non-NULL while ptr_reg is NULL;
+			 * do not share ptr_reg's ID with dst_reg then.
+			 */
+			if (val || dst_reg != ptr_reg)
+				sum.id = type_may_be_null(sum.type) ? ++env->id_gen : 0;
 			__mark_reg32_unbounded(&sum);
 			copy_register_state(dst_reg, &sum);
 			reg_bounds_sync(dst_reg);
