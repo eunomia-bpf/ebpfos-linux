@@ -23500,7 +23500,7 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 		 */
 		bool address = bounded && env->prog->gpl_compatible &&
 			       !type_may_be_null(ptr_reg->type) &&
-			       !(ptr_reg->type & (MEM_USER | MEM_PERCPU)) &&
+			       !(ptr_reg->type & MEM_USER) &&
 			       !type_is_alloc(ptr_reg->type);
 
 		__mark_reg_unknown(env, dst_reg);
