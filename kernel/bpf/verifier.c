@@ -11311,6 +11311,24 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		verbose(env, "relies on verifier option A: probe-safe scalar read outside a BTF field view\n");
 	}
 
+	/* A compiled definition reaches the containing record through a field
+	 * pointer at a fixed positive displacement the field's own layout
+	 * does not name (e.g. the page after a list_head). Native stored
+	 * or atomically updated that address; keep it plain for a livepatch
+	 * pointer under the same shape as the negative case. Nullable,
+	 * user, per-CPU, referenced and allocated pointers stay bounded.
+	 */
+	if (ret < 0 && is_livepatch_component(env) && env->allow_ptr_leaks &&
+	    reg->btf == btf_vmlinux && base_type(reg->type) == PTR_TO_BTF_ID &&
+	    !type_may_be_null(reg->type) && !reg->ref_obj_id &&
+	    !type_is_alloc(reg->type) && !(reg->type & (MEM_USER | MEM_PERCPU)) &&
+	    tnum_is_const(source.var_off) &&
+	    (s64)source.var_off.value >= -(s64)BPF_MAX_VAR_OFF &&
+	    (s64)source.var_off.value <= (s64)BPF_MAX_VAR_OFF - off &&
+	    off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF &&
+	    (atype == BPF_WRITE || (atype == BPF_READ && value_regno < 0)))
+		return 0;
+
 	if (ret < 0)
 		return ret;
 
