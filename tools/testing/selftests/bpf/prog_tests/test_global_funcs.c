@@ -936,6 +936,17 @@ static void subtest_address_projections(bool safe)
 	check_kfunc("kfunc_untrusted_oob", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_release", safe, "must be referenced or trusted");
 	check_projection("intact_spill", safe, NULL);
+	check_projection("sum_bounded", safe, safe ? "be out of bounds" : NULL);
+	check_projection("sum_bounded_read", safe, safe ? "be out of bounds" : NULL);
+	check_projection("sum_nullable", safe,
+			 safe ? "trusted_ptr_or_null_" : "invalid mem access 'scalar'");
+	check_projection("sum_nullable_inplace", safe,
+			 safe ? "trusted_ptr_or_null_" : "invalid mem access 'scalar'");
+	check_projection("sum_unbounded", safe,
+			 safe ? "register with unbounded min value" :
+				"invalid mem access 'scalar'");
+	check_projection("sum_percpu", safe,
+			 safe ? "be out of bounds" : NULL);
 	check_projection("stack_or_object", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("map_first", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("map_last", safe, safe ? "same insn cannot be used" : NULL);

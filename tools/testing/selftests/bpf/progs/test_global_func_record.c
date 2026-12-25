@@ -1030,3 +1030,53 @@ NATIVE void kfunc_untrusted_release(struct rq *a __arg_trusted, struct rq *b)
 	if (p)
 		bpf_task_release(p);
 }
+
+/* A bounded scalar sum on a non-null livepatch record pointer stays an
+ * address; a nullable base would allow an unchecked store through NULL.
+ */
+SEC("?component/double_rq_lock")
+NATIVE void sum_bounded(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r2 = *(s32 *)(r1 + 0); r2 <<= 3; r2 += r1; "
+		     "*(u64 *)(r2 + 0) = 0" ::: "r0", "r2", "memory");
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void sum_bounded_read(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r2 = *(s32 *)(r1 + 0); r2 <<= 3; r2 += r1; "
+		     "r0 = *(u32 *)(r2 + 0)" ::: "r0", "r2", "memory");
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void sum_nullable(struct rq *a __arg_trusted __arg_nullable, struct rq *b)
+{
+	asm volatile("r2 = *(s32 *)(r1 + 0); r2 <<= 3; r2 += r1; "
+		     "*(u64 *)(r2 + 0) = 0" ::: "r0", "r2", "memory");
+}
+
+/* In-place r1 += r2 overwrites dst_reg == ptr_reg. */
+SEC("?component/double_rq_lock")
+NATIVE void sum_nullable_inplace(struct rq *a __arg_trusted __arg_nullable, struct rq *b)
+{
+	asm volatile("r2 = *(s32 *)(r1 + 0); r2 <<= 3; r1 += r2; "
+		     "*(u64 *)(r1 + 0) = 0" ::: "r0", "r1", "r2", "memory");
+}
+
+/* A bounded scalar index on a per-CPU pointer is a per-CPU address. */
+SEC("?component/double_rq_lock")
+NATIVE void sum_percpu(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r2 = *(s32 *)(r1 + 0); r2 <<= 3; r1 = %[base]; "
+		     "r1 += r2; call %[this_cpu]; r0 = *(u32 *)(r0 + 0)"
+		     :: [base] "r" (&__percpu_area),
+			[this_cpu] "i" (BPF_FUNC_this_cpu_ptr)
+		     : "r0", "r1", "r2", "memory");
+}
+
+SEC("?component/double_rq_lock")
+NATIVE void sum_unbounded(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r2 = *(u64 *)(r1 + 0); r2 += r1; "
+		     "r0 = *(u32 *)(r2 + 0)" ::: "r0", "r2", "memory");
+}
