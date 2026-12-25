@@ -23440,6 +23440,25 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 			return 0;
 		if (ptr_reg->resident_path)
 			return -EACCES;
+		/* `scalar += untrusted pointer` is the same probe address as
+		 * `pointer += scalar`: its result keeps the pointer's record and
+		 * stays fault-handled (or a nullable probe read), with the
+		 * scalar's own bounds dropped, as on the pointer side. Read
+		 * ptr_reg before the copy: dst_reg may alias the offset.
+		 */
+		if (opcode == BPF_ADD && dst_reg != ptr_reg &&
+		    dst_reg->type == SCALAR_VALUE &&
+		    !is_livepatch_address_word(env, dst_reg) &&
+		    can_project_address(env, ptr_reg)) {
+			struct bpf_reg_state sum = *ptr_reg;
+
+			/* The scalar sum can be non-NULL while ptr_reg is NULL;
+			 * do not share ptr_reg's ID with dst_reg.
+			 */
+			sum.id = type_may_be_null(sum.type) ? ++env->id_gen : 0;
+			copy_register_state(dst_reg, &sum);
+			return 0;
+		}
 		/* An untrusted pointer contributes unknown bits to the sum.
 		 * A branch on the result must not refine the original scalar
 		 * or replace its provenance through a stale shared ID.
