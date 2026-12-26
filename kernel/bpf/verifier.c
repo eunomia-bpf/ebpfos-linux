@@ -27566,6 +27566,39 @@ static bool is_ptr_to_mem(enum bpf_reg_type type)
 	return base_type(type) == PTR_TO_MEM;
 }
 
+/* A livepatch component accesses kernel memory directly. A plain MEM
+ * access through a BTF record or a memory pointer needs no fault fixup
+ * for either kind, and both kinds share one instruction at a join.
+ * Trust, read-only and nullness flags merge conservatively.
+ */
+static enum bpf_reg_type livepatch_mem_merge(enum bpf_reg_type a,
+					    enum bpf_reg_type b)
+{
+	enum bpf_reg_type merged;
+
+	if (base_type(a) == PTR_TO_BTF_ID || base_type(b) == PTR_TO_BTF_ID)
+		merged = PTR_TO_BTF_ID;
+	else
+		merged = PTR_TO_MEM;
+	if ((a | b) & PTR_UNTRUSTED)
+		merged |= PTR_UNTRUSTED;
+	if ((a | b) & MEM_RDONLY)
+		merged |= MEM_RDONLY;
+	if ((a | b) & PTR_MAYBE_NULL)
+		merged |= PTR_MAYBE_NULL;
+	return merged;
+}
+
+static bool livepatch_mem_access(const struct bpf_insn *insn,
+				enum bpf_reg_type a, enum bpf_reg_type b)
+{
+	if (BPF_MODE(insn->code) != BPF_MEM ||
+	    (BPF_CLASS(insn->code) != BPF_LDX &&
+	     BPF_CLASS(insn->code) != BPF_ST && BPF_CLASS(insn->code) != BPF_STX))
+		return false;
+	return is_ptr_to_mem_or_btf_id(a) && is_ptr_to_mem_or_btf_id(b);
+}
+
 static bool direct_and_plain_btf(const struct bpf_insn *insn,
 				 enum bpf_reg_type direct, enum bpf_reg_type other)
 {
@@ -27632,6 +27665,9 @@ static int save_aux_ptr_type(struct bpf_verifier_env *env, enum bpf_reg_type typ
 		     is_ptr_to_mem_or_btf_id(*prev_type))) {
 			if (type != SCALAR_VALUE)
 				*prev_type = type;
+		} else if (is_livepatch_component(env) &&
+			   livepatch_mem_access(insn, type, *prev_type)) {
+			*prev_type = livepatch_mem_merge(type, *prev_type);
 		} else if (is_livepatch_component(env) &&
 			   direct_and_plain_btf(insn, type, *prev_type)) {
 			/* Both paths passed check_mem_access(). Stack accesses
