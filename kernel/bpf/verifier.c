@@ -12182,8 +12182,10 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 	} else if (reg->type == (PTR_TO_MEM | PTR_MAYBE_NULL) &&
 		   reg->resident_path == RESIDENT_INPUT_WINDOW &&
 		   is_livepatch_component(env) && t == BPF_READ && probe_scalar &&
-		   !reg->ref_obj_id && tnum_equals_const(reg->var_off, 0) &&
-		   off >= 0 && off + size <= reg->mem_size) {
+		   !reg->ref_obj_id && tnum_is_const(reg->var_off) &&
+		   (s64)reg->var_off.value >= 0 &&
+		   reg->var_off.value <= reg->mem_size &&
+		   off >= 0 && off + size <= reg->mem_size - reg->var_off.value) {
 		/* Only LDX can request a probe. Keep every alias nullable
 		 * and return plain bits even for a pointer-sized read.
 		 */
