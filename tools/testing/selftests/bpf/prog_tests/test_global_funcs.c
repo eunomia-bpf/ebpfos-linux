@@ -951,6 +951,8 @@ static void subtest_address_projections(bool safe)
 	check_kfunc("kfunc_untrusted_null", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_oob", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_release", safe, "must be referenced or trusted");
+	check_projection("kfunc_sleepable_livepatch", safe,
+			 safe ? "program must be sleepable" : NULL);
 	check_projection("intact_spill", safe, NULL);
 	check_projection("sum_bounded", safe, safe ? "be out of bounds" : NULL);
 	check_projection("sum_bounded_read", safe, safe ? "be out of bounds" : NULL);
