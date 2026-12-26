@@ -8763,6 +8763,16 @@ static int check_ptr_alignment(struct bpf_verifier_env *env,
 	 */
 	if (IS_ENABLED(CONFIG_X86_64) && is_livepatch_address_word(env, reg))
 		strict = false;
+	/* Atomic ops on x86 need no alignment promise either. A livepatch
+	 * definition writes the same locked instruction the native source
+	 * did; a tagged pointer adjusted by a constant (compound_head's -1)
+	 * stays aligned at run time although the state only knows the
+	 * displacement. Stack spills keep their strict slot layout.
+	 */
+	if (IS_ENABLED(CONFIG_X86_64) && is_livepatch_component(env) &&
+	    strict_alignment_once && base_type(reg->type) != PTR_TO_STACK &&
+	    base_type(reg->type) != PTR_TO_CTX)
+		strict = false;
 
 	switch (reg->type) {
 	case PTR_TO_PACKET:

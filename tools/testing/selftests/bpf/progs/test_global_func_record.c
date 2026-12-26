@@ -802,6 +802,14 @@ PROJECTION(intact_spill, "*(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 8); r0 = *
 PROJECTION(typed_before_load, "r0 = *(u32 *)(r1 - 8)")
 PROJECTION(typed_before_store, "*(u32 *)(r1 - 8) = 0")
 
+/* A livepatch atomic op may sit at a constant interior displacement. */
+SEC("?component/double_rq_lock")
+NATIVE void typed_atomic_displaced(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r1 += 1; r2 = 1; lock *(u32 *)(r1 + 0) += r2"
+		     ::: "r1", "r2", "memory");
+}
+
 /* An atomic fetch's old value is a scalar, even past the named layout. */
 SEC("?component/double_rq_lock")
 __attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
