@@ -11948,11 +11948,20 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
 	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
 	    reg->ref_obj_id || off < -(s64)BPF_MAX_VAR_OFF ||
-	    off > BPF_MAX_VAR_OFF ||
-	    reg->smin_value > reg->smax_value ||
-	    check_add_overflow(reg->smax_value, (s64)off, &hi) ||
-	    check_add_overflow(hi, (s64)size, &hi))
+	    off > BPF_MAX_VAR_OFF)
 		return false;
+	{
+		/* A fixed displacement is exact in var_off; the pointer's
+		 * smax can be unbounded after an untrusted fixed add.
+		 */
+		s64 top = tnum_is_const(reg->var_off) ?
+			  (s64)reg->var_off.value : reg->smax_value;
+
+		if (reg->smin_value > reg->smax_value ||
+		    check_add_overflow(top, (s64)off, &hi) ||
+		    check_add_overflow(hi, (s64)size, &hi))
+			return false;
+	}
 	type = btf_type_by_id(reg->btf, reg->btf_id);
 	if (!type || !btf_type_is_struct(type))
 		return false;
@@ -25453,18 +25462,17 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 				}
 			}
 			if (!keep) {
-				/* A checked non-null pointer keeps no nullable
-				 * provenance once a fixed add is tracked in
-				 * var_off; an index or a negation that the
-				 * state does not record keeps the marker.
+				/* A fixed add records its displacement in
+				 * var_off, so the record extent is checked
+				 * exactly; a scalar index or a sub keeps the
+				 * marker.
 				 */
 				regs[insn->dst_reg].nullable_index =
 					regs[insn->dst_reg].nullable_field &&
 					is_livepatch_component(env) &&
 					BPF_CLASS(insn->code) == BPF_ALU64 &&
 					(opcode == BPF_ADD || opcode == BPF_SUB) &&
-					(type_may_be_null(regs[insn->dst_reg].type) ||
-					 opcode != BPF_ADD ||
+					(opcode != BPF_ADD ||
 					 !tnum_is_const(regs[insn->dst_reg].var_off));
 				regs[insn->dst_reg].nullable_field = false;
 			} else if (var_index) {
