@@ -11325,9 +11325,20 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	    tnum_is_const(source.var_off) &&
 	    (s64)source.var_off.value >= -(s64)BPF_MAX_VAR_OFF &&
 	    (s64)source.var_off.value <= (s64)BPF_MAX_VAR_OFF - off &&
-	    off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF &&
-	    (atype == BPF_WRITE || (atype == BPF_READ && value_regno < 0)))
-		return 0;
+	    off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF) {
+		if (atype == BPF_WRITE || value_regno < 0)
+			return 0;
+		/* An atomic fetch reads the old value into a register: the
+		 * permission pass above sees value_regno < 0, the fill
+		 * pass sees the load register. Keep the old value a plain
+		 * scalar, as the native read did.
+		 */
+		if (atype == BPF_READ &&
+		    BPF_MODE(env->prog->insnsi[env->insn_idx].code) == BPF_ATOMIC) {
+			mark_reg_unknown(env, regs, value_regno);
+			return 0;
+		}
+	}
 
 	if (ret < 0)
 		return ret;
@@ -12209,6 +12220,24 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			note_probe_read_scope(env);
 			mark_reg_unknown(env, regs, value_regno);
 			regs[value_regno].address_word = size == BPF_REG_SIZE;
+			err = 0;
+		} else if (err && livepatch && t == BPF_WRITE &&
+			   env->allow_ptr_leaks && env->prog->gpl_compatible &&
+			   !type_is_alloc(reg->type) && !reg->ref_obj_id &&
+			   !reg->mem_btf_id &&
+			   !(reg->type & (MEM_USER | MEM_PERCPU)) &&
+			   reg->smin_value >= -(s64)BPF_MAX_VAR_OFF &&
+			   reg->umax_value < BPF_MAX_VAR_OFF &&
+			   off >= -(s64)BPF_MAX_VAR_OFF &&
+			   off <= BPF_MAX_VAR_OFF) {
+			/* A compiled definition writes through a caller's
+			 * pointer as far as the C type's nominal extent no
+			 * more than the native code did (`unsigned long *`
+			 * walks an array, a `char *` names a record).
+			 * Faults are the native caller's to prove; keep the
+			 * store bounded by the address space instead. Safe
+			 * and structured stores stay extent-checked.
+			 */
 			err = 0;
 		} else if (!err && t == BPF_READ && value_regno >= 0) {
 			bool displacement = resident_cpu_displacement(env, reg, off, size);

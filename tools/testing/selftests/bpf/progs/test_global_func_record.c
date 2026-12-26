@@ -203,6 +203,13 @@ NATIVE void mixed_mem_store(struct rq *a __arg_trusted, __u64 *b __arg_nonnull R
 		     "1: *(u32 *)(r2 + 0) = r3" ::: "r2", "r3", "r4", "memory");
 }
 
+/* A livepatch store through a writable memory pointer past the nominal extent. */
+SEC("?component/double_rq_lock")
+NATIVE void mem_past_store(struct rq *a __arg_trusted, __u64 *b __arg_nonnull)
+{
+	asm volatile("r3 = 1; *(u32 *)(r2 + 8) = r3" ::: "r2", "r3", "memory");
+}
+
 /* Same shared access, loading: both pointer kinds read the same word. */
 SEC("?component/double_rq_lock")
 NATIVE void mixed_mem_load(struct rq *a __arg_trusted, __u64 *b __arg_nonnull READ_ONLY)
@@ -786,6 +793,16 @@ PROJECTION(intact_spill, "*(u64 *)(r10 - 8) = r1; r1 = *(u64 *)(r10 - 8); r0 = *
  */
 PROJECTION(typed_before_load, "r0 = *(u32 *)(r1 - 8)")
 PROJECTION(typed_before_store, "*(u32 *)(r1 - 8) = 0")
+
+/* An atomic fetch's old value is a scalar, even past the named layout. */
+SEC("?component/double_rq_lock")
+__attribute__((btf_decl_tag("bpf:stack-args:0:0:8:8")))
+void typed_past_fetch(struct rq *a __arg_trusted, struct rq *b __arg_trusted)
+{
+	asm volatile("r1 += %[end]; r2 = 1; r2 = atomic_fetch_add((u64 *)(r1 + 0), r2); "
+		     "r0 = r2; r0 &= 1"
+		     :: [end] "i" (sizeof(struct rq)) : "r0", "r1", "r2", "memory");
+}
 
 /* A fixed positive displacement past the named record reaches the containing
  * object's next field (the page after list_head). */
