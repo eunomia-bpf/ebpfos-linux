@@ -12020,6 +12020,40 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	return off + size <= type->size;
 }
 
+/* A compiled definition stores through a nullable record pointer at a
+ * fixed offset inside the named record; the resident caller already
+ * checked the null case.  A plain scalar store keeps the record's extent.
+ */
+static bool livepatch_nullable_store(struct bpf_verifier_env *env,
+				    const struct bpf_reg_state *reg, int off,
+				    int size, int value_regno)
+{
+	const struct btf_type *type;
+	u8 code = env->prog->insnsi[env->insn_idx].code;
+	s64 lo, base;
+
+	if (!nullable_record_field(reg->type) && !type_may_be_null(reg->type))
+		return false;
+	if (!is_livepatch_component(env) || !env->allow_ptr_leaks ||
+	    !env->prog->gpl_compatible || reg->btf != btf_vmlinux ||
+	    reg->type & (MEM_USER | MEM_PERCPU | MEM_RDONLY | MEM_RCU) ||
+	    reg->ref_obj_id || type_is_alloc(reg->type) || !reg->btf_id ||
+	    BPF_MODE(code) != BPF_MEM || BPF_CLASS(code) == BPF_ATOMIC ||
+	    reg->nullable_index || !tnum_is_const(reg->var_off) ||
+	    off < -(s64)BPF_MAX_VAR_OFF || off > BPF_MAX_VAR_OFF ||
+	    reg->smin_value > reg->smax_value)
+		return false;
+	if (value_regno >= 0 && cur_regs(env)[value_regno].type != SCALAR_VALUE)
+		return false;
+	base = (s64)reg->var_off.value;
+	if (check_add_overflow(base, (s64)off, &lo) || lo < 0)
+		return false;
+	type = btf_type_by_id(reg->btf, reg->btf_id);
+	if (!type || !btf_type_is_struct(type))
+		return false;
+	return (u64)lo + size <= type->size;
+}
+
 /* A nullable probe can supply the address for one adjacent integer or
  * pointer word read. Require an intact base, a direct unqualified pointer member and
  * check the second load against its target before the first load can
@@ -12466,6 +12500,9 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		err = check_ptr_to_btf_access(env, regs, regno, off, size, t,
 					      value_regno, probe_read, probe_scalar,
 					      source_invariant, move);
+	} else if (t == BPF_WRITE &&
+		   livepatch_nullable_store(env, reg, off, size, value_regno)) {
+		return 0;
 	} else if (t == BPF_READ && probe_scalar &&
 		   livepatch_nullable_load(env, reg, off, size)) {
 		bool pointer_word;
