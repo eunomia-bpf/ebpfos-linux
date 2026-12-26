@@ -9686,6 +9686,13 @@ static int check_owned_scalar_access(struct bpf_verifier_env *env,
 	if (atype == BPF_READ && value_regno >= 0) {
 		mark_reg_unknown(env, regs, value_regno);
 		check_btf_field_ranges(env, &source, off, size, &regs[value_regno], stored_max);
+		/* A full word read out of a livepatch record is an address the
+		 * kernel supplies: the variable-offset read of a scalar
+		 * member reaches this early path without the later
+		 * address-word rule.
+		 */
+		if (size == BPF_REG_SIZE && is_livepatch_component(env))
+			regs[value_regno].address_word = true;
 	}
 	*handled = true;
 	return 0;
