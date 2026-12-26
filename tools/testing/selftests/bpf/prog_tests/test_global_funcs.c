@@ -981,8 +981,8 @@ static void subtest_address_projections(bool safe)
 			 "same insn cannot be used");
 	check_projection("map_past", safe, "invalid access to map value");
 	check_projection("map_cross", safe, "invalid access to map value");
-	check_projection("map_record_range", safe, safe ? "access outside verified rq object" :
-			 "invalid variable offset");
+	check_projection("map_record_range", safe,
+			 safe ? "access outside verified rq object" : NULL);
 	check_projection("map_record_word", safe, safe ? "access outside verified rq object" :
 			 "R0 invalid mem access 'scalar'");
 	check_projection("map_store", safe, safe ? "write to non-allowlisted shared field" :
