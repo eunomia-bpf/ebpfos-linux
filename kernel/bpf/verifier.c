@@ -12227,7 +12227,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			   !reg->mem_btf_id &&
 			   !(reg->type & (MEM_USER | MEM_PERCPU)) &&
 			   reg->smin_value >= -(s64)BPF_MAX_VAR_OFF &&
-			   reg->umax_value < BPF_MAX_VAR_OFF &&
+			   reg->umax_value <= U32_MAX &&
 			   off >= -(s64)BPF_MAX_VAR_OFF &&
 			   off <= BPF_MAX_VAR_OFF) {
 			/* A compiled definition writes through a caller's
