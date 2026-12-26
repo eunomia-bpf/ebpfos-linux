@@ -1000,6 +1000,32 @@ NATIVE void kfunc_untrusted_ok(struct rq *a __arg_trusted, struct rq *b)
 		bpf_send_signal_task(p, 0, PIDTYPE_PID, 0);
 }
 
+/* A null-checked untrusted pointer keeps its fixed offset. */
+SEC("?component/double_rq_lock")
+NATIVE void untrusted_checked_add(struct rq *a __arg_trusted, struct rq *b)
+{
+	struct task_struct *p = a->idle;
+
+	if (!p)
+		return;
+	p = (void *)p + 8;
+	b = (struct rq *)((char *)b);
+	asm volatile("r0 = *(u32 *)(%[p] + 0)"
+		     :: [p] "r" (p) : "r0", "memory");
+}
+
+/* A non-NULL displaced copy does not prove the nullable base non-NULL. */
+SEC("?component/double_rq_lock")
+NATIVE void untrusted_checked_add_id(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r3 = *(u64 *)(r1 + %[idle]); "
+		     "r2 = 8; r2 += r3; if r2 == 0 goto 1f; "
+		     "*(u32 *)(r3 + %[state]) = 0; 1:"
+		     :: [idle] "i" (__builtin_offsetof(struct rq, idle)),
+			[state] "i" (__builtin_offsetof(struct task_struct, __state))
+		     : "r0", "r2", "r3", "memory");
+}
+
 /* An unguarded nullable pointer needs a nullable kfunc parameter. */
 SEC("?component/double_rq_lock")
 NATIVE void kfunc_untrusted_null(struct rq *a __arg_trusted, struct rq *b)

@@ -23440,6 +23440,40 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 			return 0;
 		if (ptr_reg->resident_path)
 			return -EACCES;
+		/* A fixed constant add to an untrusted livepatch record pointer
+		 * keeps the displacement in var_off, so the record extent and the
+		 * kfunc offset can be checked on it.
+		 */
+		if (opcode == BPF_ADD && can_project_address(env, ptr_reg) &&
+		    !(ptr_reg->type & MEM_PERCPU) &&
+		    (dst_reg == ptr_reg || dst_reg == off_reg) &&
+		    tnum_is_const(ptr_reg->var_off) &&
+		    tnum_is_const(off_reg->var_off)) {
+			struct bpf_reg_state sum = *ptr_reg;
+			s64 val = (s64)off_reg->var_off.value;
+
+			if (check_add_overflow(sum.smin_value, val, &sum.smin_value) ||
+			    check_add_overflow(sum.smax_value, val, &sum.smax_value)) {
+				sum.smin_value = S64_MIN;
+				sum.smax_value = S64_MAX;
+			}
+			if (check_add_overflow(sum.umin_value, (u64)val, &sum.umin_value) ||
+			    check_add_overflow(sum.umax_value, (u64)val, &sum.umax_value)) {
+				sum.umin_value = 0;
+				sum.umax_value = U64_MAX;
+			}
+			sum.var_off = tnum_add(ptr_reg->var_off, off_reg->var_off);
+			/* A non-zero displacement or a copy into another
+			 * register can be non-NULL while ptr_reg is NULL;
+			 * do not share ptr_reg's ID with dst_reg then.
+			 */
+			if (val || dst_reg != ptr_reg)
+				sum.id = type_may_be_null(sum.type) ? ++env->id_gen : 0;
+			__mark_reg32_unbounded(&sum);
+			copy_register_state(dst_reg, &sum);
+			reg_bounds_sync(dst_reg);
+			return 0;
+		}
 		/* `scalar += untrusted pointer` is the same probe address as
 		 * `pointer += scalar`: its result keeps the pointer's record and
 		 * stays fault-handled (or a nullable probe read), with the
@@ -25311,11 +25345,19 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 				}
 			}
 			if (!keep) {
+				/* A checked non-null pointer keeps no nullable
+				 * provenance once a fixed add is tracked in
+				 * var_off; an index or a negation that the
+				 * state does not record keeps the marker.
+				 */
 				regs[insn->dst_reg].nullable_index =
 					regs[insn->dst_reg].nullable_field &&
 					is_livepatch_component(env) &&
 					BPF_CLASS(insn->code) == BPF_ALU64 &&
-					(opcode == BPF_ADD || opcode == BPF_SUB);
+					(opcode == BPF_ADD || opcode == BPF_SUB) &&
+					(type_may_be_null(regs[insn->dst_reg].type) ||
+					 opcode != BPF_ADD ||
+					 !tnum_is_const(regs[insn->dst_reg].var_off));
 				regs[insn->dst_reg].nullable_field = false;
 			} else if (var_index) {
 				regs[insn->dst_reg].nullable_index = true;
