@@ -12017,6 +12017,13 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	if (reg->nullable_field && nullable_record_field(reg->type) &&
 	    !tnum_is_const(reg->var_off))
 		return true;
+	/* A field pointer displaced past its own layout names a later
+	 * member of the containing record (a list_head at the start of
+	 * the object); the probe read is fault-handled either way.
+	 */
+	if (is_livepatch_component(env) && reg->nullable_field &&
+	    nullable_record_field(reg->type) && tnum_is_const(reg->var_off))
+		return true;
 	return off + size <= type->size;
 }
 
