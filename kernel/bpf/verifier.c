@@ -12197,18 +12197,44 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		bool rdonly_untrusted = rdonly_mem && (reg->type & PTR_UNTRUSTED);
 		bool livepatch = is_livepatch_component(env);
 
-		/* A compiled definition dereferences a nullable pointer
-		 * argument whose null check the resident caller already did.
-		 * Only a probe-read LDX is admitted; writes stay denied and
-		 * the register keeps its nullable type.
+		/* A compiled definition dereferences or writes a nullable
+		 * pointer argument whose null check the resident caller
+		 * already did. A load is a probe-read LDX; a plain store
+		 * stays inside the tracked byte window. The register keeps
+		 * its nullable type.
 		 */
 		if (type_may_be_null(reg->type)) {
-			s64 lo, hi;
+			s64 lo, hi, wlo, whi;
 
 			if (tnum_is_const(reg->var_off))
 				lo = hi = (s64)reg->var_off.value;
 			else
 				lo = reg->smin_value, hi = reg->smax_value;
+			/* A compiled definition stored through a nullable
+			 * pointer whose null check the resident caller already
+			 * did. Native wrote the same word and faulted on its
+			 * own page; keep the write bounded by the tracked
+			 * byte window or the address space. Safe, read-only
+			 * and structured stores stay on their paths.
+			 */
+			if (livepatch && bpf_native_func_entry(env->prog) &&
+			    t == BPF_WRITE &&
+			    BPF_MODE(env->prog->insnsi[env->insn_idx].code) == BPF_MEM &&
+			    env->allow_ptr_leaks &&
+			    env->prog->gpl_compatible && !rdonly_mem &&
+			    !reg->ref_obj_id && !type_is_alloc(reg->type) &&
+			    !(reg->type & (MEM_USER | MEM_PERCPU)) &&
+			    (value_regno < 0 ||
+			     regs[value_regno].type == SCALAR_VALUE) &&
+			    !reg->mem_btf_id && hi >= lo && hi <= U32_MAX &&
+			    lo >= -(s64)BPF_MAX_VAR_OFF &&
+			    off >= -(s64)BPF_MAX_VAR_OFF && off <= BPF_MAX_VAR_OFF &&
+			    !check_add_overflow(lo, (s64)off, &wlo) &&
+			    !check_add_overflow(hi, (s64)off, &whi) &&
+			    !check_add_overflow(whi, (s64)size, &whi) &&
+			    wlo >= 0 &&
+			    (!reg->mem_size || (u64)whi <= reg->mem_size))
+				return 0;
 			if (!livepatch || !bpf_native_func_entry(env->prog) ||
 			    t != BPF_READ || !probe_scalar || !env->allow_ptr_leaks ||
 			    !env->prog->gpl_compatible ||
