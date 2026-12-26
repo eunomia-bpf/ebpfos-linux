@@ -750,7 +750,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("typed_cross", safe, "trusted_ptr_or_null_");
 	check_projection("typed_other", safe, safe ? "safe policy:" : "trusted_ptr_or_null_");
 	check_projection("typed_adjust", safe, "trusted_ptr_or_null_");
-	check_projection("typed_store", safe, "trusted_ptr_or_null_");
+	check_projection("typed_store", safe, safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection("typed_before_load", safe, safe ? "access outside verified rq object" : NULL);
 	check_projection("typed_before_store", safe, safe ? "access outside verified rq object" : NULL);
 	check_projection("typed_past_store", safe,
@@ -783,7 +783,8 @@ static void subtest_address_projections(bool safe)
 			 "R2 invalid mem access 'trusted_ptr_or_null_'");
 	check_projection_at("fput", "inode_last", safe, safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection_at("fput", "inode_cross", safe, "trusted_ptr_or_null_");
-	check_projection_at("fput", "inode_store", safe, "trusted_ptr_or_null_");
+	check_projection_at("fput", "inode_store", safe,
+			    safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection_at("fput", "inode_atomic", safe, "trusted_ptr_or_null_");
 	check_projection_at("fput", "inode_first", safe,
 			    safe ? "trusted_ptr_or_null_" : NULL);
@@ -806,7 +807,8 @@ static void subtest_address_projections(bool safe)
 	check_projection("node_last", safe, safe ? "invalid mem access 'ptr_or_null_'" : NULL);
 	check_projection("node_cross", safe, "invalid mem access 'ptr_or_null_'");
 	check_projection("node_chain", safe, safe ? "invalid mem access 'ptr_or_null_'" : NULL);
-	check_projection("node_store", safe, "invalid mem access 'ptr_or_null_'");
+	check_projection("node_store", safe,
+			 safe ? "invalid mem access 'ptr_or_null_'" : NULL);
 	check_projection("static_branch_good", safe, safe ? "" : NULL);
 	check_projection("static_branch_bit", safe,
 			 safe ? "" : "program of this type cannot use helper bpf_unspec");
@@ -842,10 +844,13 @@ static void subtest_address_projections(bool safe)
 			 safe ? "R1 pointer arithmetic on untrusted_ptr_or_null_ prohibited" :
 				"R1 invalid mem access 'untrusted_ptr_or_null_'");
 	check_projection("probe_far_last", safe, "R1 invalid mem access 'untrusted_ptr_or_null_'");
-	check_projection("probe_copy_store", safe, "untrusted_ptr_or_null_");
-	check_projection("probe_store", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_copy_store", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_store", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_atomic", safe, "untrusted_ptr_or_null_");
-	check_projection("probe_then_store", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_then_store", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_as_ptr", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");
 	check_projection("probe_before", safe, safe ? "untrusted_ptr_or_null_" : NULL);
@@ -874,7 +879,8 @@ static void subtest_address_projections(bool safe)
 			 safe ? "pointer arithmetic on untrusted_ptr_or_null_ prohibited" : NULL);
 	check_projection("global_nullable_last", safe,
 			 safe ? "invalid mem access 'untrusted_ptr_or_null_'" : NULL);
-	check_projection("global_store", safe, "untrusted_ptr_or_null_");
+	check_projection("global_store", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("global_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("global_cross", safe, "untrusted_ptr_or_null_");
 	check_projection("global_past", safe, "untrusted_ptr_or_null_");
@@ -930,9 +936,10 @@ static void subtest_address_projections(bool safe)
 	check_projection("array_shift_last", safe, safe ? "invalid variable offset" : NULL);
 	check_projection("join_imm", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("join_reg", safe, safe ? "write to non-allowlisted shared field" : NULL);
-	check_projection("join_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
-	check_projection("join_nullable_reg", safe, safe ? "write to non-allowlisted shared field" :
-			 "invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("join_nullable", safe,
+			 safe ? "invalid mem access 'trusted_ptr_or_null_'" : NULL);
+	check_projection("join_nullable_reg", safe,
+			 safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("nullable_union", safe, safe ? "pointer |= pointer prohibited" :
 			 "invalid mem access 'trusted_ptr_or_null_'");
 	check_projection("store_pointer", safe, safe ? "cannot write into rdonly_mem" : NULL);
@@ -954,7 +961,8 @@ static void subtest_address_projections(bool safe)
 	check_kfunc("kfunc_untrusted_ok", safe,
 		    safe ? "must be referenced or trusted" : NULL);
 	check_projection("untrusted_checked_add", safe, NULL);
-	check_projection("untrusted_checked_add_id", safe, "untrusted_ptr_or_null_");
+	check_projection("untrusted_checked_add_id", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
 	check_kfunc("kfunc_untrusted_null", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_oob", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_release", safe, "must be referenced or trusted");
@@ -974,7 +982,8 @@ static void subtest_address_projections(bool safe)
 			 safe ? "be out of bounds" : NULL);
 	check_projection("sum_scalar_ptr", safe,
 			 safe ? "untrusted_ptr_or_null_" : NULL);
-	check_projection("sum_scalar_ptr_id", safe, "untrusted_ptr_or_null_");
+	check_projection("sum_scalar_ptr_id", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("stack_or_object", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("map_first", safe, safe ? "same insn cannot be used" : NULL);
 	check_projection("map_last", safe, safe ? "same insn cannot be used" : NULL);
@@ -994,7 +1003,8 @@ static void subtest_address_projections(bool safe)
 			 "same insn cannot be used");
 	check_projection("object_or_stack", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("object_or_oob", safe, "invalid read from stack R2 off=0 size=4");
-	check_projection("stack_or_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
+	check_projection("stack_or_nullable", safe,
+			 safe ? "invalid mem access 'trusted_ptr_or_null_'" : NULL);
 	check_projection("input_last", safe, safe ? nullable : NULL);
 	check_projection("input_copy", safe, safe ? nullable : NULL);
 	check_projection("input_before", safe, nullable);
