@@ -12050,7 +12050,10 @@ static bool livepatch_nullable_store(struct bpf_verifier_env *env,
 	    off < -(s64)BPF_MAX_VAR_OFF || off > BPF_MAX_VAR_OFF ||
 	    reg->smin_value > reg->smax_value)
 		return false;
-	if (value_regno >= 0 && cur_regs(env)[value_regno].type != SCALAR_VALUE)
+	if (value_regno >= 0 &&
+	    cur_regs(env)[value_regno].type != SCALAR_VALUE &&
+	    !(size == sizeof(void *) &&
+	      base_type(cur_regs(env)[value_regno].type) == PTR_TO_BTF_ID))
 		return false;
 	base = (s64)reg->var_off.value;
 	if (check_add_overflow(base, (s64)off, &lo) || lo < 0)
