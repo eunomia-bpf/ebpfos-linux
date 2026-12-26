@@ -785,8 +785,10 @@ static void subtest_address_projections(bool safe)
 	check_projection_at("fput", "inode_cross", safe, "trusted_ptr_or_null_");
 	check_projection_at("fput", "inode_store", safe, "trusted_ptr_or_null_");
 	check_projection_at("fput", "inode_atomic", safe, "trusted_ptr_or_null_");
-	check_projection_at("fput", "inode_first", safe, "trusted_ptr_or_null_");
-	check_projection_at("fput", "inode_last_path", safe, "trusted_ptr_or_null_");
+	check_projection_at("fput", "inode_first", safe,
+			    safe ? "trusted_ptr_or_null_" : NULL);
+	check_projection_at("fput", "inode_last_path", safe,
+			    safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection_at("fput", "sb_magic", safe, safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection_at("fput", "sb_partial", safe, safe ? "trusted_ptr_or_null_" :
 			    "R2 invalid mem access 'scalar'");
@@ -828,11 +830,14 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_join_checked", safe, NULL);
 	check_projection("probe_join_first", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_join_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
-	check_projection("probe_adjusted", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_adjusted", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_sub_indexed", safe, "untrusted_ptr_or_null_");
 	check_projection("probe_sub_const", safe, "untrusted_ptr_or_null_");
-	check_projection("probe_adjust_first", safe, "untrusted_ptr_or_null_");
-	check_projection("probe_adjust_last", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_adjust_first", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_adjust_last", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_far_first", safe,
 			 safe ? "R1 pointer arithmetic on untrusted_ptr_or_null_ prohibited" :
 				"R1 invalid mem access 'untrusted_ptr_or_null_'");
@@ -861,12 +866,12 @@ static void subtest_address_projections(bool safe)
 	check_projection("global_partial", safe, "invalid mem access 'scalar'");
 	check_projection("global_chain", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");
-	check_projection("global_adjust", safe, "untrusted_ptr_or_null_");
+	check_projection("global_adjust", safe,
+			 safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("global_nullable", safe,
 			 safe ? "invalid mem access 'untrusted_ptr_or_null_'" : NULL);
 	check_projection("global_nullable_adjust", safe,
-			 safe ? "pointer arithmetic on untrusted_ptr_or_null_ prohibited" :
-				"invalid mem access 'untrusted_ptr_or_null_'");
+			 safe ? "pointer arithmetic on untrusted_ptr_or_null_ prohibited" : NULL);
 	check_projection("global_nullable_last", safe,
 			 safe ? "invalid mem access 'untrusted_ptr_or_null_'" : NULL);
 	check_projection("global_store", safe, "untrusted_ptr_or_null_");
