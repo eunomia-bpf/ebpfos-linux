@@ -11128,14 +11128,16 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		 * probe-safe for a livepatch record pointer. Writes, nullable
 		 * and special address-space pointers keep their bounds.
 		 */
-		if (atype == BPF_READ && value_regno >= 0 &&
-		    is_livepatch_component(env) && env->allow_ptr_leaks &&
-		    env->prog->gpl_compatible && reg->btf == btf_vmlinux &&
-		    base_type(reg->type) == PTR_TO_BTF_ID &&
-		    !type_may_be_null(reg->type) && !reg->ref_obj_id &&
-		    !type_is_alloc(reg->type) && !(reg->type & (MEM_USER | MEM_PERCPU)) &&
-		    off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF &&
-		    reg->smin_value >= 0 && reg->umax_value < BPF_MAX_VAR_OFF) {
+		bool livepatch_index = is_livepatch_component(env) &&
+			env->allow_ptr_leaks && env->prog->gpl_compatible &&
+			reg->btf == btf_vmlinux && base_type(reg->type) == PTR_TO_BTF_ID &&
+			!type_may_be_null(reg->type) && !reg->ref_obj_id &&
+			!type_is_alloc(reg->type) &&
+			!(reg->type & (MEM_USER | MEM_PERCPU)) &&
+			off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF &&
+			reg->smin_value >= 0 && reg->umax_value < BPF_MAX_VAR_OFF;
+
+		if (livepatch_index && atype == BPF_READ && value_regno >= 0) {
 			outside_field_view = true;
 			if (probe_scalar)
 				*probe_scalar = true;
@@ -11147,6 +11149,13 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			verbose(env, "relies on verifier option A: probe-safe scalar read at a variable offset\n");
 			return 0;
 		}
+		/* A compiled definition also writes through a bounded index
+		 * (`pool->attrs[cpu] = ...`); native stored to that address.
+		 * The permission pass of an atomic op has value_regno < 0.
+		 */
+		if (livepatch_index && (atype == BPF_WRITE || value_regno < 0) &&
+		    (value_regno < 0 || regs[value_regno].type == SCALAR_VALUE))
+			return 0;
 		{
 			char tn_buf[48];
 

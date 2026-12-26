@@ -761,6 +761,8 @@ static void subtest_address_projections(bool safe)
 			 safe ? "access outside verified rq object" : NULL);
 	check_projection("typed_index_read", safe,
 			 safe ? "access outside verified rq object" : NULL);
+	check_projection("typed_index_store", safe,
+			 safe ? "access outside verified rq object" : NULL);
 	check_projection("typed_atomic_displaced", safe,
 			 safe ? "misaligned access" : NULL);
 	check_projection("typed_before_null_store", safe, "trusted_ptr_or_null_");
