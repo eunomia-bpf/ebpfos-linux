@@ -12097,10 +12097,10 @@ static bool livepatch_probe_pair(struct bpf_verifier_env *env, const struct bpf_
 		if (!member->name_off || __btf_member_bitfield_size(record, member) ||
 		    __btf_member_bit_offset(record, member) != off * BITS_PER_BYTE)
 			continue;
-		ptr = btf_type_by_id(reg->btf, member->type);
+		ptr = btf_type_skip_modifiers(reg->btf, member->type, NULL);
 		if (!ptr || !btf_type_is_ptr(ptr))
 			continue;
-		target = btf_type_by_id(reg->btf, ptr->type);
+		target = btf_type_skip_modifiers(reg->btf, ptr->type, NULL);
 		name = btf_name_by_offset(reg->btf, member->name_off);
 		if (!target || !__btf_type_is_struct(target) ||
 		    insn[1].off + width > target->size ||
