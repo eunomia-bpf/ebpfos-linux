@@ -11325,9 +11325,20 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	    tnum_is_const(source.var_off) &&
 	    (s64)source.var_off.value >= -(s64)BPF_MAX_VAR_OFF &&
 	    (s64)source.var_off.value <= (s64)BPF_MAX_VAR_OFF - off &&
-	    off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF &&
-	    (atype == BPF_WRITE || (atype == BPF_READ && value_regno < 0)))
-		return 0;
+	    off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF) {
+		if (atype == BPF_WRITE || value_regno < 0)
+			return 0;
+		/* An atomic fetch reads the old value into a register: the
+		 * permission pass above sees value_regno < 0, the fill
+		 * pass sees the load register. Keep the old value a plain
+		 * scalar, as the native read did.
+		 */
+		if (atype == BPF_READ &&
+		    BPF_MODE(env->prog->insnsi[env->insn_idx].code) == BPF_ATOMIC) {
+			mark_reg_unknown(env, regs, value_regno);
+			return 0;
+		}
+	}
 
 	if (ret < 0)
 		return ret;
