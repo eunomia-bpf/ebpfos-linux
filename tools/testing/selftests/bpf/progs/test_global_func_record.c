@@ -210,6 +210,14 @@ NATIVE void mem_past_store(struct rq *a __arg_trusted, __u64 *b __arg_nonnull)
 	asm volatile("r3 = 1; *(u32 *)(r2 + 8) = r3" ::: "r2", "r3", "memory");
 }
 
+/* A livepatch store through a memory pointer at a 32-bit byte offset. */
+SEC("?component/double_rq_lock")
+NATIVE void mem_wide_store(struct rq *a __arg_trusted, __u64 *b __arg_nonnull)
+{
+	asm volatile("r3 = *(u32 *)(r2 + 0); r3 &= -1; r2 += r3; r3 = 1; "
+		     "*(u32 *)(r2 + 0) = r3" ::: "r2", "r3", "memory");
+}
+
 /* Same shared access, loading: both pointer kinds read the same word. */
 SEC("?component/double_rq_lock")
 NATIVE void mixed_mem_load(struct rq *a __arg_trusted, __u64 *b __arg_nonnull READ_ONLY)
