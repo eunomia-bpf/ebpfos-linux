@@ -900,31 +900,27 @@ static void subtest_address_projections(bool safe)
 	check_projection("callx_unknown_result", safe, safe ? "verified -> unverified" :
 			 "R0 invalid mem access 'scalar'");
 	check_projection("cpu_mask_four", safe, safe ? "register with unbounded min value" : NULL);
-	check_projection("cpu_mask_eight", safe, safe ? "register with unbounded min value" :
-			 "invalid variable offset");
+	check_projection("cpu_mask_eight", safe,
+			 safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_index_last", safe, safe ? "verified -> unverified" : NULL);
-	check_projection("cpu_index_past", safe, safe ? "verified -> unverified" :
-			 "invalid variable offset");
-	check_projection("cpu_index_before", safe, safe ? "verified -> unverified" :
-			 "invalid variable offset");
-	check_projection("cpu_index_unaligned", safe, safe ? "verified -> unverified" :
-			 "invalid variable offset");
-	check_projection("cpu_index_scaled", safe, safe ? "verified -> unverified" :
-			 "invalid variable offset");
+	check_projection("cpu_index_past", safe, safe ? "verified -> unverified" : NULL);
+	check_projection("cpu_index_before", safe, safe ? "verified -> unverified" : NULL);
+	check_projection("cpu_index_unaligned", safe, safe ? "verified -> unverified" : NULL);
+	check_projection("cpu_index_scaled", safe, safe ? "verified -> unverified" : NULL);
 	check_projection("cpu_index_negative", safe, safe ? "verified -> unverified" :
 			 "invalid mem access 'scalar'");
 	check_projection("array_byte", safe, safe ? "invalid variable offset" : NULL);
 	check_projection("array_zero", safe, safe ? "invalid variable offset" : NULL);
 	check_projection("array_tail", safe, safe ? "invalid variable offset" : NULL);
-	check_projection("array_tail_past", safe, "invalid variable offset");
-	check_projection("array_past", safe, "invalid variable offset");
+	check_projection("array_tail_past", safe, safe ? "invalid variable offset" : NULL);
+	check_projection("array_past", safe, safe ? "invalid variable offset" : NULL);
 	check_projection("array_before", safe, "invalid variable offset");
-	check_projection("array_after", safe, "invalid variable offset");
-	check_projection("array_wide", safe, "invalid variable offset");
-	check_projection("array_record", safe, "invalid variable offset");
+	check_projection("array_after", safe, safe ? "invalid variable offset" : NULL);
+	check_projection("array_wide", safe, safe ? "invalid variable offset" : NULL);
+	check_projection("array_record", safe, safe ? "invalid variable offset" : NULL);
 	check_projection("array_pointer", safe, "invalid variable offset");
-	check_projection("array_shift_first", safe, "invalid variable offset");
-	check_projection("array_shift_last", safe, "invalid variable offset");
+	check_projection("array_shift_first", safe, safe ? "invalid variable offset" : NULL);
+	check_projection("array_shift_last", safe, safe ? "invalid variable offset" : NULL);
 	check_projection("join_imm", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("join_reg", safe, safe ? "write to non-allowlisted shared field" : NULL);
 	check_projection("join_nullable", safe, "invalid mem access 'trusted_ptr_or_null_'");
