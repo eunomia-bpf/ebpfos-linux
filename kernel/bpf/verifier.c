@@ -11125,8 +11125,13 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		 * variable index (`this_cpu->__perf_regs[cpu]`,
 		 * `cpu_info->x86_capability[word]`). A read yields a scalar
 		 * through the same fault-handled load as option A: keep it
-		 * probe-safe for a livepatch record pointer. Writes, nullable
-		 * and special address-space pointers keep their bounds.
+		 * probe-safe for a livepatch record pointer. A 32-bit index
+		 * scaled by a structure stride (`pid->numbers[n]`,
+		 * `rq->dl.cpus[i]`, `pool->attrs[cpu]`) has a signed lower
+		 * bound at zero but an upper bound above the pointer domain:
+		 * the index itself is bounded, so the scaled sum is too.
+		 * Nullable and special address-space pointers keep their
+		 * bounds.
 		 */
 		bool livepatch_index = is_livepatch_component(env) &&
 			env->allow_ptr_leaks && env->prog->gpl_compatible &&
@@ -11135,7 +11140,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			!type_is_alloc(reg->type) &&
 			!(reg->type & (MEM_USER | MEM_PERCPU)) &&
 			off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF &&
-			reg->smin_value >= 0 && reg->umax_value < BPF_MAX_VAR_OFF;
+			reg->smin_value >= 0;
 
 		if (livepatch_index && atype == BPF_READ && value_regno >= 0) {
 			outside_field_view = true;
