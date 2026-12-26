@@ -12257,9 +12257,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			/* A compiled definition stored through a nullable
 			 * pointer whose null check the resident caller already
 			 * did. Native wrote the same word and faulted on its
-			 * own page; keep the write bounded by the tracked
-			 * byte window or the address space. Safe, read-only
-			 * and structured stores stay on their paths.
+			 * own page; keep the write bounded by the address
+			 * space, as for a non-nullable memory pointer, since
+			 * the C pointee does not give the extent of the
+			 * caller's object. Safe, read-only and structured
+			 * stores stay on their paths.
 			 */
 			if (livepatch && bpf_native_func_entry(env->prog) &&
 			    t == BPF_WRITE &&
@@ -12276,8 +12278,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			    !check_add_overflow(lo, (s64)off, &wlo) &&
 			    !check_add_overflow(hi, (s64)off, &whi) &&
 			    !check_add_overflow(whi, (s64)size, &whi) &&
-			    wlo >= 0 &&
-			    (!reg->mem_size || (u64)whi <= reg->mem_size))
+			    wlo >= 0)
 				return 0;
 			if (!livepatch || !bpf_native_func_entry(env->prog) ||
 			    t != BPF_READ || !probe_scalar || !env->allow_ptr_leaks ||
