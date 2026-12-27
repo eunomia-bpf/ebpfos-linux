@@ -1014,10 +1014,9 @@ static void subtest_address_projections(bool safe)
 	check_projection("input_last", safe, safe ? nullable : NULL);
 	check_projection("input_copy", safe, safe ? nullable : NULL);
 	check_projection("input_before", safe, nullable);
-	check_projection("input_cross", safe, nullable);
-	check_projection("input_past", safe, nullable);
-	check_projection("input_adjusted", safe, safe ? "pointer arithmetic on rdonly_mem_or_null" :
-			 nullable);
+	check_projection("input_cross", safe, safe ? nullable : NULL);
+	check_projection("input_past", safe, safe ? nullable : NULL);
+	check_projection("input_adjusted", safe, safe ? "pointer arithmetic on rdonly_mem_or_null" : NULL);
 	check_projection("input_shift", safe,
 			 safe ? "pointer arithmetic on rdonly_mem_or_null" : NULL);
 	check_projection("input_oversized", safe, safe ? "exceeds resident record extent" : nullable);

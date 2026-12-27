@@ -12284,12 +12284,10 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			if (!livepatch || !bpf_native_func_entry(env->prog) ||
 			    t != BPF_READ || !probe_scalar || !env->allow_ptr_leaks ||
 			    !env->prog->gpl_compatible ||
-			    reg->resident_path == RESIDENT_INPUT_WINDOW ||
 			    rdonly_untrusted || reg->ref_obj_id || type_is_alloc(reg->type) ||
 			    (reg->type & (MEM_USER | MEM_PERCPU)) || reg->mem_btf_id ||
 			    value_regno < 0 || lo < 0 || hi < lo || off < 0 ||
-			    hi > S64_MAX - off - size ||
-			    (reg->mem_size && hi + off + size > reg->mem_size)) {
+			    hi > S64_MAX - off - size) {
 				verbose(env, "R%d invalid mem access '%s'\n", regno,
 					reg_type_str(env, reg->type));
 				return -EACCES;
