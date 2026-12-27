@@ -12037,7 +12037,7 @@ static bool livepatch_nullable_store(struct bpf_verifier_env *env,
 {
 	const struct btf_type *type;
 	u8 code = env->prog->insnsi[env->insn_idx].code;
-	s64 lo, base;
+	s64 lo, base, hi;
 
 	if (!nullable_record_field(reg->type) && !type_may_be_null(reg->type))
 		return false;
@@ -12061,7 +12061,15 @@ static bool livepatch_nullable_store(struct bpf_verifier_env *env,
 	type = btf_type_by_id(reg->btf, reg->btf_id);
 	if (!type || !btf_type_is_struct(type))
 		return false;
-	return (u64)lo + size <= type->size;
+	/* A fixed positive displacement past the named record reaches the
+	 * containing object's next field, as the non-nullable path admits.
+	 * The native code stored to that address; a NULL base stores to
+	 * NULL as native did. Keep the displacement inside the pointer
+	 * domain so the sum cannot wrap.
+	 */
+	if (check_add_overflow(lo, (s64)size, &hi) || hi < lo)
+		return false;
+	return (u64)hi <= (s64)BPF_MAX_VAR_OFF;
 }
 
 /* A nullable probe can supply the address for one adjacent integer or
