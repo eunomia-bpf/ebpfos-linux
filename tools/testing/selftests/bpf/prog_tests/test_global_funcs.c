@@ -954,6 +954,8 @@ static void subtest_address_projections(bool safe)
 			 safe ? "R2 cannot write into rdonly_mem" : NULL);
 	check_projection("mem_wide_store", safe,
 			 safe ? "R2 cannot write into rdonly_mem" : NULL);
+	check_projection("mem_scaled_store", safe,
+			 safe ? "R2 cannot write into rdonly_mem" : NULL);
 	check_projection("mixed_mem_load", safe, NULL);
 	check_projection("store_scalar", safe, safe ? "cannot write into rdonly_mem" :
 			 "R3 invalid mem access 'scalar'");
