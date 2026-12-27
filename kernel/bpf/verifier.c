@@ -17625,6 +17625,15 @@ int bpf_get_helper_proto(struct bpf_verifier_env *env, int func_id,
 	return *ptr && (*ptr)->func ? 0 : -EINVAL;
 }
 
+static bool livepatch_sleepable(const struct bpf_verifier_env *env)
+{
+	/* A compiled definition replaces a native body and runs in the
+	 * caller's context. Safe keeps requiring the program flag.
+	 */
+	return is_livepatch_component(env) && env->allow_ptr_leaks &&
+	       env->prog->gpl_compatible;
+}
+
 /* Check if we're in a sleepable context. */
 static inline bool in_sleepable_context(struct bpf_verifier_env *env)
 {
@@ -17632,7 +17641,7 @@ static inline bool in_sleepable_context(struct bpf_verifier_env *env)
 	       !env->cur_state->active_preempt_locks &&
 	       !env->cur_state->active_locks &&
 	       !env->cur_state->active_irq_id &&
-	       in_sleepable(env);
+	       (in_sleepable(env) || livepatch_sleepable(env));
 }
 
 static const char *non_sleepable_context_description(struct bpf_verifier_env *env)
@@ -22583,7 +22592,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	}
 
 	sleepable = bpf_is_kfunc_sleepable(&meta);
-	if (sleepable && !in_sleepable(env)) {
+	if (sleepable && !in_sleepable(env) && !livepatch_sleepable(env)) {
 		verbose(env, "program must be sleepable to call sleepable kfunc %s\n", func_name);
 		return -EACCES;
 	}

@@ -1058,6 +1058,17 @@ INPUT_ADDRESS(input_address_store, "*(u64 *)(r1 + 0) = 0")
 
 extern int bpf_send_signal_task(struct task_struct *task, int sig, enum pid_type type, u64 value) __ksym;
 extern void bpf_task_release(struct task_struct *p) __ksym;
+extern int bpf_copy_from_user_str(void *dst, u32 dst__sz, const void *unsafe_ptr__ign,
+				u64 flags) __weak __ksym;
+
+/* A livepatch body runs in the native caller's context, which could sleep. */
+SEC("?component/double_rq_lock")
+NATIVE void kfunc_sleepable_livepatch(struct rq *a __arg_trusted, struct rq *b)
+{
+	char buf[8];
+
+	bpf_copy_from_user_str(buf, sizeof(buf), (const void *)0, 0);
+}
 
 /* Livepatch passes an untrusted record pointer to a non-destructive,
  * non-release native kfunc as the source did.
