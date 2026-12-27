@@ -11140,7 +11140,8 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			!type_is_alloc(reg->type) &&
 			!(reg->type & (MEM_USER | MEM_PERCPU)) &&
 			off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF &&
-			reg->smin_value >= 0;
+			reg->smin_value >= 0 &&
+			reg->umax_value <= (1ULL << 40);
 
 		if (livepatch_index && atype == BPF_READ && value_regno >= 0) {
 			outside_field_view = true;
