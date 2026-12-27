@@ -20487,9 +20487,19 @@ static int native_prototype_record_result(struct bpf_verifier_env *env,
 			if (err)
 				return err;
 			mark_btf_func_reg_size(env, regno, min(8u, type->size - offset));
-			if (!pointer)
+			if (!pointer) {
 				mark_native_result_prefix(env, regno,
 					bpf_native_result_bytes(&abi, type->size, physical - 1));
+				/* A one-word integer record (e.g. struct fd)
+				 * is a kernel address the caller splits with a
+				 * mask and dereferences; keep it an address
+				 * word for a livepatch caller.
+				 */
+				if (is_livepatch_component(env) && !offset &&
+				    type->size <= sizeof(u64) &&
+				    btf_scalar_record_return(btf, proto->type))
+					cur_regs(env)[regno].address_word = true;
+			}
 			offset += 8;
 		}
 	}
@@ -21508,6 +21518,14 @@ static int check_native_prototype_call(struct bpf_verifier_env *env,
 		mark_reg_unknown(env, regs, BPF_REG_0);
 		mark_btf_func_reg_size(env, BPF_REG_0, min_t(u32, type->size, sizeof(u64)));
 		mark_native_scalar_result(env, type);
+		/* A one-word integer record (e.g. fdget()'s struct fd) is a
+		 * kernel address the caller splits with a mask and
+		 * dereferences; keep it an address word for a livepatch caller.
+		 */
+		if (is_livepatch_component(env) && !btf_type_is_scalar(type) &&
+		    type->size <= sizeof(u64) &&
+		    btf_scalar_record_return(btf, meta.func_proto->type))
+			regs[BPF_REG_0].address_word = true;
 		if (direct && btf == btf_vmlinux && !btf_type_vlen(prototype))
 			mark_resident_index(env, desc, type);
 		if (btf_record_return_words(btf, meta.func_proto->type) == 2) {
@@ -22854,6 +22872,14 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			__mark_reg_const_zero(env, &regs[BPF_REG_0]);
 		mark_btf_func_reg_size(env, BPF_REG_0, min_t(u32, t->size, sizeof(u64)));
 		mark_native_scalar_result(env, t);
+		/* A one-word integer record (e.g. fdget()'s struct fd) is a
+		 * kernel address the caller splits with a mask and
+		 * dereferences; keep it an address word for a livepatch caller.
+		 */
+		if (is_livepatch_component(env) && !btf_type_is_scalar(t) &&
+		    t->size <= sizeof(u64) &&
+		    btf_scalar_record_return(desc_btf, meta.func_proto->type))
+			regs[BPF_REG_0].address_word = true;
 		if (btf_record_return_words(desc_btf, meta.func_proto->type) == 2) {
 			mark_reg_unknown(env, regs, BPF_REG_3);
 			mark_btf_func_reg_size(env, BPF_REG_3, t->size - sizeof(u64));

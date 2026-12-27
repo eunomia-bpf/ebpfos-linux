@@ -154,6 +154,22 @@ NATIVE __u64 bpf_fexit_test_ret_ppfile(void)
 
 /* The caller declares a full word but the resident parameter is a char. */
 extern int bpf_strchr(const char *s, int c) __weak __ksym;
+extern struct fd fdget(unsigned int fd) __weak __ksym;
+
+/* A callee's one-word integer record (struct fd) carries a kernel address
+ * the caller masks and dereferences.
+ */
+SEC("?component/double_rq_lock")
+NATIVE void word_record_return(struct rq *a, struct rq *b)
+{
+	struct fd f = fdget(0);
+	struct file *file;
+
+	if (!f.word)
+		return;
+	file = (struct file *)(f.word & ~3UL);
+	asm volatile("" :: "r" (file->f_mode) : "memory");
+}
 
 SEC("?component/bpf_fentry_test1")
 NATIVE int promoted_char(int value)

@@ -939,6 +939,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("mixed_mem_load", safe, NULL);
 	check_projection("store_scalar", safe, safe ? "cannot write into rdonly_mem" :
 			 "R3 invalid mem access 'scalar'");
+	check_projection("word_record_return", safe, safe ? "verified -> unverified" : NULL);
 	check_projection("word_source_add", safe, safe ? "R1 invalid mem access 'scalar'" : NULL);
 	check_projection("word_source_sub", safe, "R1 invalid mem access 'scalar'");
 	check_projection("word_source_add32", safe, "R1 invalid mem access 'scalar'");
