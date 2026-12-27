@@ -1126,6 +1126,18 @@ NATIVE void untrusted_checked_add(struct rq *a __arg_trusted, struct rq *b)
 		     :: [p] "r" (p) : "r0", "memory");
 }
 
+/* A loop advancing a fixed displacement on a record pointer must converge. */
+SEC("?component/double_rq_lock")
+NATIVE void untrusted_fixed_loop(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r1 = *(u64 *)(r1 + %[idle]); if r1 == 0 goto 2f; "
+		     "r3 = 0; "
+		     "1: r1 += 8; r3 += 1; if r3 < 8 goto 1b; "
+		     "r0 = *(u32 *)(r1 + 0); 2:"
+		     :: [idle] "i" (__builtin_offsetof(struct rq, idle))
+		     : "r0", "r1", "r3", "memory");
+}
+
 /* A non-NULL displaced copy does not prove the nullable base non-NULL. */
 SEC("?component/double_rq_lock")
 NATIVE void untrusted_checked_add_id(struct rq *a __arg_trusted, struct rq *b)

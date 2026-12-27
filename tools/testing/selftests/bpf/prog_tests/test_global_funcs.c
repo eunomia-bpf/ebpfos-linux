@@ -949,6 +949,7 @@ static void subtest_address_projections(bool safe)
 	check_kfunc("kfunc_untrusted_ok", safe,
 		    safe ? "must be referenced or trusted" : NULL);
 	check_projection("untrusted_checked_add", safe, NULL);
+	check_projection("untrusted_fixed_loop", safe, NULL);
 	check_projection("untrusted_checked_add_id", safe, "untrusted_ptr_or_null_");
 	check_kfunc("kfunc_untrusted_null", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_oob", safe, "must be referenced or trusted");
