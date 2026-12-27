@@ -1024,6 +1024,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("input_store", safe,
 			 safe ? "R1 invalid mem access 'rdonly_mem_or_null'" : NULL);
 	check_projection("input_store_past", safe, safe ? "R1 invalid mem access 'rdonly_mem_or_null'" : NULL);
+	check_projection("input_store_index", safe, safe ? nullable : NULL);
 	check_projection("input_alias_store", safe,
 			 safe ? "R1 invalid mem access 'rdonly_mem_or_null'" : NULL);
 	check_projection("input_atomic", safe, safe ? "R1 invalid mem access 'rdonly_mem_or_null'" :

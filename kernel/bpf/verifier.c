@@ -12272,7 +12272,8 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			    !(reg->type & (MEM_USER | MEM_PERCPU)) &&
 			    (value_regno < 0 ||
 			     regs[value_regno].type == SCALAR_VALUE) &&
-			    !reg->mem_btf_id && hi >= lo && hi <= U32_MAX &&
+			    !reg->mem_btf_id && hi >= lo &&
+			    hi <= (s64)U32_MAX + BPF_MAX_VAR_OFF &&
 			    lo >= -(s64)BPF_MAX_VAR_OFF &&
 			    off >= -(s64)BPF_MAX_VAR_OFF && off <= BPF_MAX_VAR_OFF &&
 			    !check_add_overflow(lo, (s64)off, &wlo) &&
