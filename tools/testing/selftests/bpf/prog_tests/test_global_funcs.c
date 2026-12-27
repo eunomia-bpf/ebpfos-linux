@@ -1007,6 +1007,8 @@ static void subtest_address_projections(bool safe)
 			 "R2 invalid mem access 'mem_or_null'");
 	check_projection("input_atomic", safe, safe ? "R1 invalid mem access 'rdonly_mem_or_null'" :
 			 "R1 invalid mem access 'mem_or_null'");
+	check_projection("input_acquire", safe, safe ? "R1 invalid mem access 'rdonly_mem_or_null'" :
+			 "R1 invalid mem access 'mem_or_null'");
 	check_projection("input_deref", safe, safe ? nullable : "R2 invalid mem access 'scalar'");
 	check_projection("input_user", safe, safe ? "safe policy: arg#0 address space differs" :
 			 "R1 invalid mem access 'user_mem_or_null'");

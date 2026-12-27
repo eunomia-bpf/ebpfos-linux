@@ -752,6 +752,8 @@ INPUT_WINDOW(input_alias_store, u64, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r
 INPUT_WINDOW(input_atomic, u64, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
 INPUT_WINDOW(input_deref, u64, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
 INPUT_WINDOW(input_store_past, u64, "*(u32 *)(r1 + 8) = 1")
+/* Load-acquire has no fault-handled fixup; a nullable window stays denied. */
+INPUT_WINDOW(input_acquire, u64, ".byte 0xdb,0x10,0,0, 0,1,0,0")
 #undef INPUT_WINDOW
 
 #define INPUT_TAG(name, tag, ops)						\

@@ -12192,12 +12192,15 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 				lo = hi = (s64)reg->var_off.value;
 			else
 				lo = reg->smin_value, hi = reg->smax_value;
+			/* A nullable memory pointer has no BTF view to widen; an
+			 * ordinary LDX is the only read with a fault-handled
+			 * fixup, so require a probe request (probe_scalar != NULL).
+			 */
 			if (!livepatch || !bpf_native_func_entry(env->prog) ||
 			    t != BPF_READ || !probe_scalar || !env->allow_ptr_leaks ||
 			    !env->prog->gpl_compatible ||
-			    reg->resident_path == RESIDENT_INPUT_WINDOW ||
 			    rdonly_untrusted || reg->ref_obj_id || type_is_alloc(reg->type) ||
-			    (reg->type & (MEM_USER | MEM_PERCPU)) || reg->mem_btf_id ||
+			    (reg->type & (MEM_USER | MEM_PERCPU)) ||
 			    value_regno < 0 || lo < 0 || hi < lo || off < 0 ||
 			    hi > S64_MAX - off - size ||
 			    (reg->mem_size && hi + off + size > reg->mem_size)) {
@@ -12205,6 +12208,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 					reg_type_str(env, reg->type));
 				return -EACCES;
 			}
+			*probe_scalar = true;
 			env->insn_aux_data[insn_idx].probe_load = true;
 			note_probe_read_scope(env);
 			mark_reg_unknown(env, regs, value_regno);
