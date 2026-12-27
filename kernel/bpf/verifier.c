@@ -11121,13 +11121,41 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	    livepatch_cpu_array_store(env, reg, off, size))
 		array_access = true;
 	if (!tnum_is_const(reg->var_off) && !array_access) {
-		char tn_buf[48];
+		/* A compiled definition indexes a structure array by a bounded
+		 * variable index (`this_cpu->__perf_regs[cpu]`,
+		 * `cpu_info->x86_capability[word]`). A read yields a scalar
+		 * through the same fault-handled load as option A: keep it
+		 * probe-safe for a livepatch record pointer. Writes, nullable
+		 * and special address-space pointers keep their bounds.
+		 */
+		if (atype == BPF_READ && value_regno >= 0 &&
+		    is_livepatch_component(env) && env->allow_ptr_leaks &&
+		    env->prog->gpl_compatible && reg->btf == btf_vmlinux &&
+		    base_type(reg->type) == PTR_TO_BTF_ID &&
+		    !type_may_be_null(reg->type) && !reg->ref_obj_id &&
+		    !type_is_alloc(reg->type) && !(reg->type & (MEM_USER | MEM_PERCPU)) &&
+		    off >= -(s64)BPF_MAX_VAR_OFF && off <= (s64)BPF_MAX_VAR_OFF &&
+		    reg->smin_value >= 0 && reg->umax_value < BPF_MAX_VAR_OFF) {
+			outside_field_view = true;
+			if (probe_scalar)
+				*probe_scalar = true;
+			env->insn_aux_data[env->insn_idx].probe_load = true;
+			mark_reg_unknown(env, regs, value_regno);
+			if (size == BPF_REG_SIZE)
+				regs[value_regno].address_word = true;
+			note_probe_read_scope(env);
+			verbose(env, "relies on verifier option A: probe-safe scalar read at a variable offset\n");
+			return 0;
+		}
+		{
+			char tn_buf[48];
 
-		tnum_strn(tn_buf, sizeof(tn_buf), reg->var_off);
-		verbose(env,
-			"R%d is ptr_%s invalid variable offset: off=%d, var_off=%s\n",
-			regno, tname, off, tn_buf);
-		return -EACCES;
+			tnum_strn(tn_buf, sizeof(tn_buf), reg->var_off);
+			verbose(env,
+				"R%d is ptr_%s invalid variable offset: off=%d, var_off=%s\n",
+				regno, tname, off, tn_buf);
+			return -EACCES;
+		}
 	}
 
 	if (!array_access)
