@@ -12462,7 +12462,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		env->insn_aux_data[insn_idx].probe_load = true;
 		note_probe_read_scope(env);
 		mark_reg_unknown(env, regs, value_regno);
-		regs[value_regno].address_word = per_cpu_word;
+		/* A full word read through a nullable record pointer is an
+		 * address the kernel supplied, the same rule option A applies
+		 * outside every field view (e.g. super_block->s_fs_info).
+		 */
+		regs[value_regno].address_word = per_cpu_word || size == BPF_REG_SIZE;
 		if (pair)
 			regs[value_regno].resident_path = pointer_word ?
 				RESIDENT_PROBE_PTR : RESIDENT_PROBE_NEXT;
