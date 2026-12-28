@@ -12192,12 +12192,15 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 				lo = hi = (s64)reg->var_off.value;
 			else
 				lo = reg->smin_value, hi = reg->smax_value;
+			/* A nullable memory pointer has no BTF view to widen; an
+			 * ordinary LDX is the only read with a fault-handled
+			 * fixup, so require a probe request (probe_scalar != NULL).
+			 */
 			if (!livepatch || !bpf_native_func_entry(env->prog) ||
 			    t != BPF_READ || !probe_scalar || !env->allow_ptr_leaks ||
 			    !env->prog->gpl_compatible ||
-			    reg->resident_path == RESIDENT_INPUT_WINDOW ||
 			    rdonly_untrusted || reg->ref_obj_id || type_is_alloc(reg->type) ||
-			    (reg->type & (MEM_USER | MEM_PERCPU)) || reg->mem_btf_id ||
+			    (reg->type & (MEM_USER | MEM_PERCPU)) ||
 			    value_regno < 0 || lo < 0 || hi < lo || off < 0 ||
 			    hi > S64_MAX - off - size ||
 			    (reg->mem_size && hi + off + size > reg->mem_size)) {
@@ -12205,6 +12208,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 					reg_type_str(env, reg->type));
 				return -EACCES;
 			}
+			*probe_scalar = true;
 			env->insn_aux_data[insn_idx].probe_load = true;
 			note_probe_read_scope(env);
 			mark_reg_unknown(env, regs, value_regno);
@@ -23549,40 +23553,6 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env,
 			return 0;
 		if (ptr_reg->resident_path)
 			return -EACCES;
-		/* A fixed constant add to an untrusted livepatch record pointer
-		 * keeps the displacement in var_off, so the record extent and the
-		 * kfunc offset can be checked on it.
-		 */
-		if (opcode == BPF_ADD && can_project_address(env, ptr_reg) &&
-		    !(ptr_reg->type & MEM_PERCPU) &&
-		    (dst_reg == ptr_reg || dst_reg == off_reg) &&
-		    tnum_is_const(ptr_reg->var_off) &&
-		    tnum_is_const(off_reg->var_off)) {
-			struct bpf_reg_state sum = *ptr_reg;
-			s64 val = (s64)off_reg->var_off.value;
-
-			if (check_add_overflow(sum.smin_value, val, &sum.smin_value) ||
-			    check_add_overflow(sum.smax_value, val, &sum.smax_value)) {
-				sum.smin_value = S64_MIN;
-				sum.smax_value = S64_MAX;
-			}
-			if (check_add_overflow(sum.umin_value, (u64)val, &sum.umin_value) ||
-			    check_add_overflow(sum.umax_value, (u64)val, &sum.umax_value)) {
-				sum.umin_value = 0;
-				sum.umax_value = U64_MAX;
-			}
-			sum.var_off = tnum_add(ptr_reg->var_off, off_reg->var_off);
-			/* A non-zero displacement or a copy into another
-			 * register can be non-NULL while ptr_reg is NULL;
-			 * do not share ptr_reg's ID with dst_reg then.
-			 */
-			if (val || dst_reg != ptr_reg)
-				sum.id = type_may_be_null(sum.type) ? ++env->id_gen : 0;
-			__mark_reg32_unbounded(&sum);
-			copy_register_state(dst_reg, &sum);
-			reg_bounds_sync(dst_reg);
-			return 0;
-		}
 		/* `scalar += untrusted pointer` is the same probe address as
 		 * `pointer += scalar`: its result keeps the pointer's record and
 		 * stays fault-handled (or a nullable probe read), with the
@@ -25424,9 +25394,6 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		err = err ?: adjust_reg_min_max_vals(env, insn);
 		if (err)
 			return err;
-		/* Untrusted pointer arithmetic can leave var_off unchanged.
-		 * Only an intact copy can still use the field's record extent.
-		 */
 		/* A livepatch scalar-indexed nullable record pointer keeps its
 		 * field provenance; the read is fault-handled either way.
 		 * Constant adds still lose the field view (boundary checks stay).
@@ -25454,19 +25421,11 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 				}
 			}
 			if (!keep) {
-				/* A checked non-null pointer keeps no nullable
-				 * provenance once a fixed add is tracked in
-				 * var_off; an index or a negation that the
-				 * state does not record keeps the marker.
-				 */
 				regs[insn->dst_reg].nullable_index =
 					regs[insn->dst_reg].nullable_field &&
 					is_livepatch_component(env) &&
 					BPF_CLASS(insn->code) == BPF_ALU64 &&
-					(opcode == BPF_ADD || opcode == BPF_SUB) &&
-					(type_may_be_null(regs[insn->dst_reg].type) ||
-					 opcode != BPF_ADD ||
-					 !tnum_is_const(regs[insn->dst_reg].var_off));
+					(opcode == BPF_ADD || opcode == BPF_SUB);
 				regs[insn->dst_reg].nullable_field = false;
 			} else if (var_index) {
 				regs[insn->dst_reg].nullable_index = true;

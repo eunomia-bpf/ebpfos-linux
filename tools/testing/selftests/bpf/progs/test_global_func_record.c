@@ -752,6 +752,8 @@ INPUT_WINDOW(input_alias_store, u64, "r2 = r1; r0 = *(u32 *)(r1 + 0); *(u32 *)(r
 INPUT_WINDOW(input_atomic, u64, "r2 = 1; lock *(u32 *)(r1 + 0) += r2")
 INPUT_WINDOW(input_deref, u64, "r2 = *(u64 *)(r1 + 0); r0 = *(u32 *)(r2 + 0)")
 INPUT_WINDOW(input_store_past, u64, "*(u32 *)(r1 + 8) = 1")
+/* Load-acquire has no fault-handled fixup; a nullable window stays denied. */
+INPUT_WINDOW(input_acquire, u64, ".byte 0xdb,0x10,0,0, 0,1,0,0")
 #undef INPUT_WINDOW
 
 #define INPUT_TAG(name, tag, ops)						\
@@ -1124,6 +1126,18 @@ NATIVE void untrusted_checked_add(struct rq *a __arg_trusted, struct rq *b)
 	b = (struct rq *)((char *)b);
 	asm volatile("r0 = *(u32 *)(%[p] + 0)"
 		     :: [p] "r" (p) : "r0", "memory");
+}
+
+/* A loop advancing a fixed displacement on a record pointer must converge. */
+SEC("?component/double_rq_lock")
+NATIVE void untrusted_fixed_loop(struct rq *a __arg_trusted, struct rq *b)
+{
+	asm volatile("r1 = *(u64 *)(r1 + %[idle]); if r1 == 0 goto 2f; "
+		     "r3 = 0; "
+		     "1: r1 += 8; r3 += 1; if r3 < 8 goto 1b; "
+		     "r0 = *(u32 *)(r1 + 0); 2:"
+		     :: [idle] "i" (__builtin_offsetof(struct rq, idle))
+		     : "r0", "r1", "r3", "memory");
 }
 
 /* A non-NULL displaced copy does not prove the nullable base non-NULL. */

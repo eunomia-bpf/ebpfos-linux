@@ -949,6 +949,7 @@ static void subtest_address_projections(bool safe)
 	check_kfunc("kfunc_untrusted_ok", safe,
 		    safe ? "must be referenced or trusted" : NULL);
 	check_projection("untrusted_checked_add", safe, NULL);
+	check_projection("untrusted_fixed_loop", safe, NULL);
 	check_projection("untrusted_checked_add_id", safe, "untrusted_ptr_or_null_");
 	check_kfunc("kfunc_untrusted_null", safe, "must be referenced or trusted");
 	check_kfunc("kfunc_untrusted_oob", safe, "must be referenced or trusted");
@@ -1005,6 +1006,8 @@ static void subtest_address_projections(bool safe)
 	check_projection("input_alias_store", safe, safe ? "R1 invalid mem access 'rdonly_mem_or_null'" :
 			 "R2 invalid mem access 'mem_or_null'");
 	check_projection("input_atomic", safe, safe ? "R1 invalid mem access 'rdonly_mem_or_null'" :
+			 "R1 invalid mem access 'mem_or_null'");
+	check_projection("input_acquire", safe, safe ? "R1 invalid mem access 'rdonly_mem_or_null'" :
 			 "R1 invalid mem access 'mem_or_null'");
 	check_projection("input_deref", safe, safe ? nullable : "R2 invalid mem access 'scalar'");
 	check_projection("input_user", safe, safe ? "safe policy: arg#0 address space differs" :
