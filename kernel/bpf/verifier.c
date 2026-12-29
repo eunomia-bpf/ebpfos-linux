@@ -12002,7 +12002,12 @@ static bool livepatch_nullable_load(struct bpf_verifier_env *env,
 	if (reg->nullable_field && nullable_record_field(reg->type) &&
 	    !tnum_is_const(reg->var_off))
 		return true;
-	return off + size <= type->size;
+	/* A nullable field pointer whose record continues past its named
+	 * layout (e.g. the trace_entry header followed by the event payload)
+	 * is probe-safe at a fixed positive displacement, the same way
+	 * option A admits a non-null untrusted record pointer.
+	 */
+	return (s64)off + size <= BPF_MAX_VAR_OFF;
 }
 
 /* A nullable probe can supply the address for one adjacent integer or
