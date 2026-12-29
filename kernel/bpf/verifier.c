@@ -12436,25 +12436,6 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		   livepatch_nullable_load(env, reg, off, size)) {
 		bool pointer_word;
 		bool pair = livepatch_probe_pair(env, reg, off, size, &pointer_word);
-		bool per_cpu_word = false;
-
-		/* A full word read of a per-CPU pointer member is the address
-		 * this_cpu_ptr() adds the current CPU offset to (e.g.
-		 * net->mib.net_statistics). Classify the base before marking
-		 * the destination can overwrite it.
-		 */
-		if (size == BPF_REG_SIZE && !reg->nullable_index && off >= 0 &&
-		    tnum_equals_const(reg->var_off, 0) &&
-		    !reg->smin_value && !reg->smax_value) {
-			enum bpf_type_flag field_flags = 0;
-			bool nullable;
-			u32 pointee;
-
-			if (btf_struct_store_access(&env->log, reg, off, size, &pointee,
-						   &field_flags, &nullable, NULL) == PTR_TO_BTF_ID &&
-			    (field_flags & MEM_PERCPU))
-				per_cpu_word = true;
-		}
 
 		/* Only LDX passes probe_scalar. Force the fault-handled fixup
 		 * even if another path reached this load with a checked base.
@@ -12466,7 +12447,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		 * address the kernel supplied, the same rule option A applies
 		 * outside every field view (e.g. super_block->s_fs_info).
 		 */
-		regs[value_regno].address_word = per_cpu_word || size == BPF_REG_SIZE;
+		regs[value_regno].address_word = size == BPF_REG_SIZE;
 		if (pair)
 			regs[value_regno].resident_path = pointer_word ?
 				RESIDENT_PROBE_PTR : RESIDENT_PROBE_NEXT;
