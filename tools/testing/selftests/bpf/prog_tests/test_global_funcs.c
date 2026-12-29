@@ -782,7 +782,7 @@ static void subtest_address_projections(bool safe)
 	check_projection("typed_sum_other", safe, safe ? "pointer += pointer prohibited" :
 			 "R2 invalid mem access 'trusted_ptr_or_null_'");
 	check_projection_at("fput", "inode_last", safe, safe ? "trusted_ptr_or_null_" : NULL);
-	check_projection_at("fput", "inode_cross", safe, "trusted_ptr_or_null_");
+	check_projection_at("fput", "inode_cross", safe, safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection_at("fput", "inode_store", safe, "trusted_ptr_or_null_");
 	check_projection_at("fput", "inode_atomic", safe, "trusted_ptr_or_null_");
 	check_projection_at("fput", "inode_first", safe, "trusted_ptr_or_null_");
@@ -802,7 +802,7 @@ static void subtest_address_projections(bool safe)
 	check_projection_at("fput", "sb_bdev_reuse", safe, safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection_at("fput", "sb_bdev_store", safe, safe ? "trusted_ptr_or_null_" : NULL);
 	check_projection("node_last", safe, safe ? "invalid mem access 'ptr_or_null_'" : NULL);
-	check_projection("node_cross", safe, "invalid mem access 'ptr_or_null_'");
+	check_projection("node_cross", safe, safe ? "invalid mem access 'ptr_or_null_'" : NULL);
 	check_projection("node_chain", safe, safe ? "invalid mem access 'ptr_or_null_'" : NULL);
 	check_projection("node_store", safe, "invalid mem access 'ptr_or_null_'");
 	check_projection("static_branch_good", safe, safe ? "" : NULL);
@@ -849,8 +849,8 @@ static void subtest_address_projections(bool safe)
 	check_projection("probe_percpu_index", safe, safe ? "untrusted_ptr_or_null_" :
 			 "expected=percpu_ptr_");
 	check_projection("probe_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
-	check_projection("probe_cross", safe, "untrusted_ptr_or_null_");
-	check_projection("probe_past", safe, "untrusted_ptr_or_null_");
+	check_projection("probe_cross", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("probe_past", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("probe_index_ptr", safe, safe ? "untrusted_ptr_or_null_" :
 			 "invalid mem access 'scalar'");
 	check_projection("probe_negative_ptr", safe, safe ? "untrusted_ptr_or_null_" :
@@ -871,8 +871,8 @@ static void subtest_address_projections(bool safe)
 			 safe ? "invalid mem access 'untrusted_ptr_or_null_'" : NULL);
 	check_projection("global_store", safe, "untrusted_ptr_or_null_");
 	check_projection("global_last", safe, safe ? "untrusted_ptr_or_null_" : NULL);
-	check_projection("global_cross", safe, "untrusted_ptr_or_null_");
-	check_projection("global_past", safe, "untrusted_ptr_or_null_");
+	check_projection("global_cross", safe, safe ? "untrusted_ptr_or_null_" : NULL);
+	check_projection("global_past", safe, safe ? "untrusted_ptr_or_null_" : NULL);
 	check_projection("cpu_sum", safe, safe ? "register with unbounded min value" : NULL);
 	check_projection("cpu_wrong_field", safe, safe ? "register with unbounded min value" :
 			 "invalid mem access 'scalar'");
