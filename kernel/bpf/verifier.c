@@ -24287,6 +24287,85 @@ static int check_arena_stack(struct bpf_verifier_env *env)
 	return bpf_arena_stack_init(env->prog->aux->arena);
 }
 
+/* The ABI assigns storage by size, while scalar range checks use the
+ * integer encoding. A native parameter or result must describe one whole
+ * C integer. Bitfields inside records have their own layout rules.
+ */
+static bool native_integer_layout(const struct btf *btf, u32 id)
+{
+	const struct btf_type *t;
+
+	if (!id)
+		return true;
+	t = btf_type_skip_modifiers(btf, id, NULL);
+	if (!t)
+		return false;
+	if (!btf_type_is_int(t))
+		return true;
+	return btf_type_is_primitive(t) && t->size == btf_int_bits(t) / BITS_PER_BYTE &&
+	       (!(btf_int_encoding(t) & BTF_INT_BOOL) || t->size == sizeof(bool));
+}
+
+/* Native C entries declare their stack contract in a BTF decl tag
+ * "bpf:stack-args:incoming:outgoing:local:alignment" on the entry function.
+ * Plan the x86 integer ABI and copy the frame fields onto the subprog.
+ */
+static int check_native_frames(struct bpf_verifier_env *env)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+	struct btf *btf = aux->btf;
+
+	if (!btf || !aux->func_info)
+		return 0;
+	for (u32 i = 0; i < aux->func_info_cnt; i++) {
+		const struct btf_type *fn = btf_type_by_id(btf, aux->func_info[i].type_id);
+		struct bpf_subprog_info *sub = &env->subprog_info[i];
+		const struct btf_type *proto;
+		int id = btf_named_start_id(btf, false) - 1, err;
+
+		while ((id = btf_find_next_decl_tag(btf, fn, -1, "bpf:stack-args:", id)) > 0) {
+			const struct btf_type *tag = btf_type_by_id(btf, id);
+			const char *value = btf_name_by_offset(btf, tag->name_off) + 15;
+			u32 incoming, outgoing, local, alignment;
+			char extra;
+
+			if (sub->native_frame ||
+			    sscanf(value, "%5u:%5u:%5u:%5u%c", &incoming, &outgoing,
+				   &local, &alignment, &extra) != 4 ||
+			    (incoming | outgoing | local | alignment) > U16_MAX ||
+			    alignment < 8 || !is_power_of_2(alignment)) {
+				verbose(env, "invalid native frame declaration for func#%u\n", i);
+				return -EINVAL;
+			}
+			proto = btf_type_by_id(btf, fn->type);
+			err = bpf_native_abi_plan(btf, proto, &sub->native_abi, aux->trusted_kernel);
+			if (!err)
+				err = bpf_native_abi_tail(btf, fn, &sub->native_abi);
+			if (err) {
+				verbose(env, "invalid native ABI layout for func#%u\n", i);
+				return err;
+			}
+			if (!aux->trusted_kernel && aux->safety_policy == BPF_POLICY_SAFE &&
+			    incoming != sub->native_abi.stack_size) {
+				verbose(env, "safe policy: native input size differs from ABI for func#%u\n", i);
+				return -EINVAL;
+			}
+			sub->native_frame = true;
+			sub->native_arg_in = incoming;
+			sub->native_arg_out = outgoing;
+			sub->native_local_stack = local;
+			sub->native_stack_align = alignment;
+			sub->stack_depth = max(sub->stack_depth, local);
+		}
+	}
+	aux->native_frame = env->subprog_info[0].native_frame;
+	aux->native_arg_in = env->subprog_info[0].native_arg_in;
+	aux->native_arg_out = env->subprog_info[0].native_arg_out;
+	aux->native_local_stack = env->subprog_info[0].native_local_stack;
+	aux->native_stack_align = env->subprog_info[0].native_stack_align;
+	return 0;
+}
+
 /*
  * Check that insns are sane and rewrite pseudo imm in ld_imm64 instructions:
  *
@@ -27932,6 +28011,7 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr,
 
 	/* Validate BTF before reporting subprogram layout errors. */
 	ret = bpf_check_btf_info(env, attr, uattr);
+	ret = ret ?: check_native_frames(env);
 	if (ret < 0)
 		goto skip_full_check;
 

@@ -5,6 +5,7 @@
 #define _LINUX_BPF_VERIFIER_H 1
 
 #include <linux/bpf.h> /* for enum bpf_reg_type */
+#include <linux/bpf_native_abi.h>
 #include <linux/btf.h> /* for struct btf and btf_id() */
 #include <linux/filter.h> /* for MAX_BPF_STACK */
 #include <linux/tnum.h>
@@ -1585,6 +1586,7 @@ struct bpf_subprog_info {
 	/* it keeps the state of may_goto in the cpu register */
 	bool may_goto_in_reg: 1;
 	/* native C frame contract for native entries (see bpf_native_abi_plan) */
+	struct bpf_native_abi native_abi;
 	u16 native_arg_in, native_arg_out, native_local_stack, native_stack_align;
 	bool native_frame: 1;
 	/* a call insn or callx calls it */
