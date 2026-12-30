@@ -134,9 +134,3 @@ void __init ebpfos_register_index_result(struct ebpfos_index_result *rule)
 	rule->next = index_results;
 	index_results = rule;
 }
-
-int bpf_jit_aot(struct bpf_prog *prog, struct bpf_aot_request *request,
-		void **object, u32 *size)
-{
-	return -EOPNOTSUPP;
-}

@@ -170,6 +170,9 @@ static const int reg2hex[] = {
 	[BPF_REG_8] = 6,  /* R14 callee saved */
 	[BPF_REG_9] = 7,  /* R15 callee saved */
 	[BPF_REG_FP] = 5, /* RBP readonly */
+	[BPF_REG_ARG6] = 1, /* R9 sixth native argument */
+	[BPF_REG_ARG_SP] = 4, /* RSP outgoing arguments */
+	[BPF_REG_ARG_FP] = 5, /* RBP incoming arguments */
 	[BPF_REG_ARENA_SP] = 1, /* R9 */
 	[BPF_REG_AX] = 2, /* R10 temp register */
 	[X86_REG_R11] = 3, /* R11 state of may_goto, or AUX_REG */
@@ -184,6 +187,7 @@ static const int reg2pt_regs[] = {
 	[BPF_REG_3] = offsetof(struct pt_regs, dx),
 	[BPF_REG_4] = offsetof(struct pt_regs, cx),
 	[BPF_REG_5] = offsetof(struct pt_regs, r8),
+	[BPF_REG_ARG6] = offsetof(struct pt_regs, r9),
 	[BPF_REG_6] = offsetof(struct pt_regs, bx),
 	[BPF_REG_7] = offsetof(struct pt_regs, r13),
 	[BPF_REG_8] = offsetof(struct pt_regs, r14),
@@ -207,6 +211,7 @@ static bool is_atomic_fetch_op(const struct bpf_insn *insn)
 static bool is_ereg(u32 reg)
 {
 	return (1 << reg) & (BIT(BPF_REG_5) |
+			     BIT(BPF_REG_ARG6) |
 			     BIT(X86_REG_R11) |
 			     BIT(BPF_REG_7) |
 			     BIT(BPF_REG_8) |
@@ -227,7 +232,8 @@ static bool is_ereg_8l(u32 reg)
 	return is_ereg(reg) ||
 	    (1 << reg) & (BIT(BPF_REG_1) |
 			  BIT(BPF_REG_2) |
-			  BIT(BPF_REG_FP));
+			  BIT(BPF_REG_FP) | BIT(BPF_REG_ARG_SP) |
+			  BIT(BPF_REG_ARG_FP));
 }
 
 static bool is_axreg(u32 reg)
@@ -621,6 +627,54 @@ static int emit_call(u8 **pprog, void *func, void *ip)
 	return emit_patch(pprog, func, ip, 0xE8);
 }
 
+static int emit_aot_named_branch(u8 **pprog, u8 *ip, const char *name,
+				 u8 opcode, s64 addend, struct jit_context *ctx)
+{
+	u8 *prog = *pprog;
+	int err;
+
+	err = aot_record(ctx->aot, ip - ctx->aot->image + 1,
+			 opcode == 0xe8 ? R_X86_64_PLT32 : R_X86_64_PC32,
+			 name, addend - 4, false);
+	if (err)
+		return err;
+	EMIT1_off32(opcode, 0);
+	*pprog = prog;
+	return 0;
+}
+
+static int emit_aot_indirect(u8 **pprog, u8 *ip, unsigned int reg, u8 opcode,
+			     struct jit_context *ctx)
+{
+	static const char * const registers[] = {
+		"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+		"r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+	};
+	char symbol[64];
+
+	snprintf(symbol, sizeof(symbol), "__x86_indirect_thunk_%s", registers[reg]);
+	return emit_aot_named_branch(pprog, ip, symbol, opcode, 0, ctx);
+}
+
+/* AOT uses the same encoders, with link-time displacement operands. */
+static int emit_aot_branch(u8 **pprog, void *func, void *ip, u8 opcode,
+			   struct jit_context *ctx)
+{
+	u8 *prog = *pprog;
+	int err;
+
+	if (!ctx->aot)
+		return emit_patch(pprog, func, ip, opcode);
+	err = aot_record_address(ctx->aot, (u8 *)ip - ctx->aot->image + 1,
+				opcode == 0xe8 ? R_X86_64_PLT32 : R_X86_64_PC32,
+				(unsigned long)func, -4);
+	if (err)
+		return err;
+	EMIT1_off32(opcode, 0);
+	*pprog = prog;
+	return 0;
+}
+
 /* x86_call_depth_emit_accounting() stores. Let emit_code() decide about that. */
 static int emit_call_depth_accounting(u8 **pprog, void *func, void *ip)
 {
@@ -829,24 +883,31 @@ static u8 *its_thunk(int reg)
 	return IS_ENABLED(CONFIG_MITIGATION_ITS) ? __x86_indirect_its_thunk_array[reg] : NULL;
 }
 
-static void emit_indirect_jump(u8 **pprog, int bpf_reg, u8 *ip)
+static void emit_indirect_jump_ctx(u8 **pprog, int bpf_reg, u8 *ip,
+				  struct jit_context *ctx)
 {
 	u8 *prog = *pprog;
 	int reg = reg2hex[bpf_reg];
 	bool ereg = is_ereg(bpf_reg);
 
-	if (cpu_feature_enabled(X86_FEATURE_INDIRECT_THUNK_ITS)) {
+	if (ctx->aot && IS_ENABLED(CONFIG_MITIGATION_RETPOLINE)) {
+		emit_aot_indirect(&prog, ip, reg + 8 * ereg, 0xe9, ctx);
+	} else if (!ctx->aot && cpu_feature_enabled(X86_FEATURE_INDIRECT_THUNK_ITS)) {
 		OPTIMIZER_HIDE_VAR(reg);
 		emit_jump(&prog, its_thunk(reg + 8*ereg), ip);
-	} else if (cpu_feature_enabled(X86_FEATURE_RETPOLINE_LFENCE)) {
+	} else if (ctx->aot && IS_ENABLED(CONFIG_MITIGATION_RETPOLINE_LFENCE)) {
 		EMIT_LFENCE();
 		__emit_indirect_jump(&prog, reg, ereg);
-	} else if (cpu_feature_enabled(X86_FEATURE_RETPOLINE)) {
+	} else if (!ctx->aot && cpu_feature_enabled(X86_FEATURE_RETPOLINE_LFENCE)) {
+		EMIT_LFENCE();
+		__emit_indirect_jump(&prog, reg, ereg);
+	} else if (cpu_feature_enabled(X86_FEATURE_CALL_DEPTH) && !ctx->aot) {
 		OPTIMIZER_HIDE_VAR(reg);
-		if (cpu_feature_enabled(X86_FEATURE_CALL_DEPTH))
-			emit_jump(&prog, &__x86_indirect_jump_thunk_array[reg + 8*ereg], ip);
-		else
-			emit_jump(&prog, &__x86_indirect_thunk_array[reg + 8*ereg], ip);
+		emit_jump(&prog, &__x86_indirect_jump_thunk_array[reg + 8*ereg], ip);
+	} else if ((ctx->aot && IS_ENABLED(CONFIG_MITIGATION_RETPOLINE)) ||
+		   cpu_feature_enabled(X86_FEATURE_RETPOLINE)) {
+		OPTIMIZER_HIDE_VAR(reg);
+		emit_aot_branch(&prog, &__x86_indirect_thunk_array[reg + 8*ereg], ip, 0xe9, ctx);
 	} else {
 		__emit_indirect_jump(&prog, reg, ereg);
 		if (IS_ENABLED(CONFIG_MITIGATION_RETPOLINE) || IS_ENABLED(CONFIG_MITIGATION_SLS))
@@ -854,6 +915,13 @@ static void emit_indirect_jump(u8 **pprog, int bpf_reg, u8 *ip)
 	}
 
 	*pprog = prog;
+}
+
+static void emit_indirect_jump(u8 **pprog, int bpf_reg, u8 *ip)
+{
+	struct jit_context ctx = {};
+
+	emit_indirect_jump_ctx(pprog, bpf_reg, ip, &ctx);
 }
 
 static void __emit_indirect_call(u8 **pprog, int reg, bool ereg, bool rex)
@@ -905,11 +973,13 @@ static int emit_indirect_call(u8 **pprog, int bpf_reg, u8 *ip, bool rex)
 	return err;
 }
 
-static void emit_return(u8 **pprog, u8 *ip)
+static void emit_return_ctx(u8 **pprog, u8 *ip, struct jit_context *ctx)
 {
 	u8 *prog = *pprog;
 
-	if (cpu_wants_rethunk_at(ip)) {
+	if (ctx->aot && IS_ENABLED(CONFIG_MITIGATION_RETHUNK)) {
+		emit_aot_named_branch(&prog, ip, "__x86_return_thunk", 0xe9, 0, ctx);
+	} else if (cpu_wants_rethunk_at(ip)) {
 		emit_jump(&prog, x86_return_thunk, ip);
 	} else if (cpu_wants_rethunk()) {
 		/* The size must not depend on the address */
@@ -921,6 +991,13 @@ static void emit_return(u8 **pprog, u8 *ip)
 	}
 
 	*pprog = prog;
+}
+
+static void emit_return(u8 **pprog, u8 *ip)
+{
+	struct jit_context ctx = {};
+
+	emit_return_ctx(pprog, ip, &ctx);
 }
 
 #define BPF_TAIL_CALL_CNT_PTR_STACK_OFF(stack)	(-16 - round_up(stack, 8))
@@ -4107,7 +4184,9 @@ populate_extable:
 					emit_ldx(&prog, BPF_DW, X86_REG_R11, BPF_REG_FP, r11_off);
 				pop_callee_regs(&prog, callee_regs_used);
 				EMIT1(0xC9);         /* leave */
-				if (emit_jump(&prog, func, ip + (prog - start)))
+				if (ctx->aot ?
+				    emit_aot_branch(&prog, func, ip + (prog - start), 0xe9, ctx) :
+				    emit_jump(&prog, func, ip + (prog - start)))
 					return -EINVAL;
 				after_call_len = after_call_cancel_len = 0;
 				break;
@@ -4161,9 +4240,15 @@ populate_extable:
 				push_r9(&prog);
 				ip += 2;
 			}
-			ip += x86_call_depth_emit_accounting(&prog, func, ip);
-			if (emit_call(&prog, func, ip))
-				return -EINVAL;
+			if (ctx->aot) {
+				err = emit_aot_branch(&prog, func, ip, 0xe8, ctx);
+				if (err)
+					return err;
+			} else {
+				ip += x86_call_depth_emit_accounting(&prog, func, ip);
+				if (emit_call(&prog, func, ip))
+					return -EINVAL;
+			}
 			ret_addr = prog;
 			if (priv_frame_ptr)
 				pop_r9(&prog);
@@ -4204,7 +4289,12 @@ populate_extable:
 				push_r9(&prog);
 				ip += 2;
 			}
-			if (emit_indirect_call(&prog, insn->dst_reg, ip,
+			if (ctx->aot) {
+				u32 reg = reg2hex[insn->dst_reg] + 8 * is_ereg(insn->dst_reg);
+				err = emit_aot_indirect(&prog, ip, reg, 0xe8, ctx);
+				if (err)
+					return err;
+			} else if (emit_indirect_call(&prog, insn->dst_reg, ip,
 					       call_has_cancel_goto(insn, insn_cnt - i)))
 				return -EINVAL;
 			ret_addr = prog;
@@ -4503,7 +4593,7 @@ emit_cond_jmp:		/* Convert BPF opcode to x86 */
 			break;
 
 		case BPF_JMP | BPF_JA | BPF_X:
-			emit_indirect_jump(&prog, insn->dst_reg, ip);
+			emit_indirect_jump_ctx(&prog, insn->dst_reg, ip, ctx);
 			break;
 		case BPF_JMP | BPF_JA:
 		case BPF_JMP32 | BPF_JA:
@@ -4605,7 +4695,7 @@ emit_jmp:
 			EMIT1(0xC9);         /* leave */
 			bpf_prog->aux->ksym.fp_ret = proglen + (prog - temp) - cfi_get_offset();
 
-			emit_return(&prog, image + addrs[i - 1] + (prog - temp));
+			emit_return_ctx(&prog, image + addrs[i - 1] + (prog - temp), ctx);
 			break;
 
 		default:
@@ -4712,6 +4802,129 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 	err = __do_jit(env, bpf_prog, addrs, image, rw_image, oldproglen, ctx,
 		       jmp_padding, temp, size + BPF_INSN_SAFETY);
 	kvfree(temp);
+	return err;
+}
+
+/* Produce a new, unplaced image from the already rewritten program. All
+ * transient emission state belongs to this request, never to the live program.
+ */
+int bpf_jit_aot(struct bpf_prog *root, struct bpf_aot_request *request,
+	       void **object, u32 *size)
+{
+	struct bpf_aot_context aot = { .root = root };
+	struct jit_context ctx = { .aot = &aot };
+	struct bpf_prog_aux *aux = NULL;
+	struct bpf_prog *source, *prog = NULL;
+	const char *name;
+	u8 *image = NULL;
+	int *addrs = NULL;
+	int pass, oldlen = 0, len = 0, err = -ENOMEM;
+	u32 i;
+
+	*object = NULL;
+	*size = 0;
+	aot.patchable_jumps = request->flags & BPF_AOT_F_PATCHABLE_JUMPS;
+	source = root->aux->func_cnt ? root->aux->func[request->func_index] : root;
+	aot.source = source;
+	if (source->aux->btf && source->aux->func_info &&
+	    source->aux->func_idx < source->aux->func_info_cnt) {
+		const struct btf_type *function = btf_type_by_id(source->aux->btf,
+			source->aux->func_info[source->aux->func_idx].type_id);
+		const char *pic = function ? btf_find_decl_tag_value(source->aux->btf,
+			function, -1, "aot:pic") : ERR_PTR(-ENOENT);
+		const char *kernel_model = function ? btf_find_decl_tag_value(source->aux->btf,
+			function, -1, "aot:kernel-code-model") : ERR_PTR(-ENOENT);
+		const char *section = function ? btf_find_decl_tag_value(source->aux->btf,
+			function, -1, "aot:section:") : ERR_PTR(-ENOENT);
+
+		aot.position_independent = !IS_ERR(pic) && !*pic;
+		aot.kernel_code_model = !IS_ERR(kernel_model) && !*kernel_model;
+		aot.section = IS_ERR(section) ? NULL : section;
+	}
+	name = aot_function_name(source);
+	if (request->nr_relocs) {
+		aot.operands = memdup_user(u64_to_user_ptr(request->relocs),
+					  array_size(request->nr_relocs, sizeof(*aot.operands)));
+		if (IS_ERR(aot.operands))
+			return PTR_ERR(aot.operands);
+		aot.nr_operands = request->nr_relocs;
+	}
+
+	prog = kmemdup(source, bpf_prog_size(source->len), GFP_KERNEL);
+	aux = kmemdup(source->aux, sizeof(*aux), GFP_KERNEL);
+	if (aux) {
+		aux->extable = NULL;
+		aux->native_image = NULL;
+		aux->poke_tab = NULL;
+	}
+	addrs = kvmalloc_array(source->len + 1, sizeof(*addrs), GFP_KERNEL);
+	if (!prog || !aux || !addrs)
+		goto out;
+	prog->aux = aux;
+	aot.entries = bitmap_zalloc(source->len, GFP_KERNEL);
+	if (aot.entries)
+		set_bit(0, aot.entries);
+	if (source->aux->size_poke_tab) {
+		aux->poke_tab = kmemdup(source->aux->poke_tab,
+			array_size(source->aux->size_poke_tab, sizeof(*aux->poke_tab)),
+			GFP_KERNEL);
+		if (!aux->poke_tab)
+			goto out;
+	}
+	for (i = 0; i <= source->len; i++)
+		addrs[i] = (i + 1) * 64;
+	ctx.cleanup_addr = addrs[source->len];
+	for (pass = 0; ; pass++) {
+		len = do_jit(NULL, prog, addrs, NULL, NULL, oldlen, &ctx, pass >= 15);
+		if (len <= 0) {
+			err = len ?: -EINVAL;
+			goto out;
+		}
+		if (len == oldlen)
+			break;
+		oldlen = len;
+		cond_resched();
+	}
+
+	image = kvzalloc(ALIGN(len, 4) + aux->num_exentries * sizeof(*aux->extable),
+			 GFP_KERNEL);
+	if (!image)
+		goto out;
+	jit_fill_hole(image, len);
+	aot.image = image;
+	aot.final = true;
+	if (aux->num_exentries)
+		aux->extable = (void *)(image + ALIGN(len, 4));
+	err = do_jit(NULL, prog, addrs, image, image, len, &ctx, pass >= 15);
+	if (err <= 0 || aot.error) {
+		err = aot.error ?: (err < 0 ? err : -EFAULT);
+		goto out;
+	}
+	len = err;
+	for (i = 0; i < source->len; i++)
+		if (source->insnsi[i].code == (BPF_LD | BPF_IMM | BPF_DW))
+			addrs[++i] = -1;
+	aot.extable = aux->extable;
+	aot.nr_exentries = aux->num_exentries;
+	err = native_aot_data(prog, addrs, &aot);
+	if (err)
+		goto out;
+	err = aot_build_elf(&aot, name, image, len, addrs, source->len + 1,
+			    object, size);
+out:
+	if (aux)
+		native_image_free(aux->native_image);
+	kvfree(image);
+	kvfree(addrs);
+	if (aux)
+		kfree(aux->poke_tab);
+	kfree(aux);
+	kfree(prog);
+	aot_records_free_names(&aot);
+	kvfree(aot.records);
+	kvfree(aot.native_data);
+	kfree(aot.operands);
+	bitmap_free(aot.entries);
 	return err;
 }
 
