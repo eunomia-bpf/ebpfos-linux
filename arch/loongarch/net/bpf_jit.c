@@ -1827,7 +1827,7 @@ int arch_bpf_trampoline_skip(void *nop, void *target)
 
 int bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 		       enum bpf_text_poke_type new_t, void *old_addr,
-		       void *new_addr)
+		       void *new_addr, u8 *saved_nop)
 {
 	int ret;
 	bool is_call;

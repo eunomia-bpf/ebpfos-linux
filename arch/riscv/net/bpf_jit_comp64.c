@@ -919,7 +919,7 @@ static int gen_poke_insn(void *target, void *ip, void *plt_slot, u32 *insn,
 
 int bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 		       enum bpf_text_poke_type new_t, void *old_addr,
-		       void *new_addr)
+		       void *new_addr, u8 *saved_nop)
 {
 	u64 old_plt = 0ULL, new_plt = 0ULL;
 	u32 old_insn, new_insn;

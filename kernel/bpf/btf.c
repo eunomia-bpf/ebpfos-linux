@@ -2230,6 +2230,254 @@ const struct btf_type *btf_type_id_size(const struct btf *btf,
 	return size_type;
 }
 
+enum btf_region_access {
+	BTF_SCALAR_READ,
+	BTF_SCALAR_WRITE,
+	BTF_FIELD_WRITE,
+	BTF_SLOT_WRITE,
+};
+
+/* Padding is scalar storage too. Any overlapping pointer or managed field
+ * keeps its ordinary typed access, including inside arrays and unions.
+ */
+static bool btf_check_region(const struct btf *btf, u32 id, u32 off,
+			     u32 size, enum btf_region_access access, bool *has_bool)
+{
+	const struct btf_type *t = btf_type_by_id(btf, id);
+	const struct btf_array *array;
+	struct btf_struct_meta *meta;
+	u32 bytes, first, last, i;
+
+	while (t && btf_type_is_modifier(t)) {
+		if (access != BTF_SCALAR_READ && btf_kind(t) == BTF_KIND_CONST)
+			return false;
+		id = t->type;
+		t = btf_type_by_id(btf, id);
+	}
+	if (!t || !size ||
+	    IS_ERR(btf_resolve_size(btf, t, &bytes)) || off > bytes || size > bytes - off)
+		return false;
+	/* Only the slot and its containing objects must be writable.
+	 * Qualifiers on the pointee describe a separate object.
+	 */
+	if (btf_type_is_ptr(t))
+		return access == BTF_SLOT_WRITE && !off && size == sizeof(void *);
+	/* A byte view must preserve every overlapping boolean, including
+	 * members of embedded records and elements of scalar arrays.
+	 */
+	if (has_bool && btf_type_is_int(t) && (btf_int_encoding(t) & BTF_INT_BOOL)) {
+		if (t->size != 1)
+			return false;
+		*has_bool = true;
+	}
+	if (btf_type_is_int(t) || btf_is_any_enum(t) || btf_kind(t) == BTF_KIND_FLOAT)
+		return access != BTF_SLOT_WRITE;
+	if (btf_type_is_array(t)) {
+		array = btf_type_array(t);
+		t = btf_type_by_id(btf, array->type);
+		if (!t || IS_ERR(btf_resolve_size(btf, t, &bytes)) || !bytes)
+			return false;
+		first = off / bytes;
+		last = (off + size - 1) / bytes;
+		if (first == last)
+			return btf_check_region(btf, array->type, off % bytes, size, access, has_bool);
+		if (access == BTF_SLOT_WRITE)
+			return false;
+		return btf_check_region(btf, array->type, off % bytes,
+					bytes - off % bytes, access, has_bool) &&
+		       btf_check_region(btf, array->type, 0,
+					(off + size - 1) % bytes + 1, access, has_bool) &&
+		       (last == first + 1 ||
+			btf_check_region(btf, array->type, 0, bytes, access, has_bool));
+	}
+	if (!btf_type_is_struct(t))
+		return false;
+	/* A field request has no discriminator for a union member. */
+	if ((access == BTF_FIELD_WRITE || access == BTF_SLOT_WRITE) &&
+	    btf_kind(t) == BTF_KIND_UNION)
+		return false;
+	meta = btf_find_struct_meta(btf, id);
+	if (meta && meta->record)
+		for (i = 0; i < meta->record->cnt; i++) {
+			const struct btf_field *field = &meta->record->fields[i];
+
+			if ((u64)off < (u64)field->offset + field->size && field->offset < off + size)
+				return false;
+		}
+	for (i = 0; i < btf_type_vlen(t); i++) {
+		const struct btf_member *m = &btf_type_member(t)[i];
+		const struct btf_type *member = btf_type_by_id(btf, m->type);
+		u32 begin = __btf_member_bit_offset(t, m) / 8, end;
+
+		if (!member)
+			return false;
+		member = btf_resolve_size(btf, member, &bytes);
+		if (IS_ERR(member))
+			return false;
+		if (__btf_member_bitfield_size(t, m)) {
+			u32 bit = __btf_member_bit_offset(t, m);
+
+			if (access != BTF_SCALAR_READ && begin < off + size &&
+			    (u64)bit + __btf_member_bitfield_size(t, m) > (u64)off * 8)
+				return false;
+			if (!btf_type_is_int(member) && !btf_is_any_enum(member))
+				return false;
+			continue;
+		}
+		end = min_t(u64, (u64)begin + bytes, off + size);
+		if (begin >= off + size || (u64)begin + bytes <= off)
+			continue;
+		/* Field requests name a whole scalar. Arrays retain byte ranges,
+		 * and nested records check their own members below.
+		 */
+		if (access == BTF_FIELD_WRITE && !btf_type_is_struct(member) &&
+		    !btf_type_is_array(member) && (begin != off || size != bytes))
+			return false;
+		if (access == BTF_SLOT_WRITE)
+			return begin <= off && end == off + size &&
+			       btf_check_region(btf, m->type, off - begin, size, access, has_bool);
+		if (!btf_check_region(btf, m->type, max(off, begin) - begin,
+				      end - max(off, begin), access, has_bool))
+			return false;
+	}
+	return access != BTF_SLOT_WRITE;
+}
+
+bool btf_type_is_scalar_region(const struct btf *btf, u32 type_id,
+			      u32 off, u32 size)
+{
+	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_READ, NULL);
+}
+
+bool btf_writable_scalar_region(const struct btf *btf, u32 type_id,
+				u32 off, u32 size, bool *has_bool)
+{
+	if (has_bool)
+		*has_bool = false;
+	return btf_check_region(btf, type_id, off, size, BTF_SCALAR_WRITE, has_bool);
+}
+
+bool btf_writable_scalar_field(const struct btf *btf, u32 type_id,
+			       u32 off, u32 size)
+{
+	return btf_check_region(btf, type_id, off, size, BTF_FIELD_WRITE, NULL);
+}
+
+bool btf_writable_pointer_slot(const struct btf *btf, u32 type_id, u32 off)
+{
+	return btf_check_region(btf, type_id, off, sizeof(void *), BTF_SLOT_WRITE, NULL);
+}
+
+/* True when reading `size` bytes at `off` is exactly one integer member of
+ * this type, so the word read is that field's own value rather than a byte
+ * range spanning several fields. Descends nested structs and arrays with the
+ * same member partition the walk above uses, and never looks at a bitfield:
+ * its bytes are shared with neighbours.
+ */
+static bool __btf_int_word_field(const struct btf *btf, u32 id, u32 off,
+				 u32 size, u32 depth)
+{
+	const struct btf_array *array;
+	const struct btf_type *t;
+	u32 i, bytes, elem;
+
+	if (!btf || !id)
+		return false;
+	t = btf_type_skip_modifiers(btf, id, &id);
+	if (!t)
+		return false;
+	if (btf_type_is_int(t))
+		return off == 0 && !IS_ERR(btf_resolve_size(btf, t, &bytes)) &&
+		       bytes == size;
+	if (btf_type_is_array(t)) {
+		array = btf_type_array(t);
+		if (IS_ERR(btf_resolve_size(btf, btf_type_by_id(btf, array->type),
+					    &bytes)) || !bytes)
+			return false;
+		elem = off / bytes;
+		if (elem >= array->nelems)
+			return false;
+		return __btf_int_word_field(btf, array->type, off % bytes, size,
+					    depth + 1);
+	}
+	if (!btf_type_is_struct(t))
+		return false;
+	for (i = 0; i < btf_type_vlen(t); i++) {
+		const struct btf_member *m = &btf_type_member(t)[i];
+		const struct btf_type *member;
+		u32 begin;
+
+		if (__btf_member_bitfield_size(t, m))
+			continue;
+		member = btf_type_by_id(btf, m->type);
+		if (!member || IS_ERR(btf_resolve_size(btf, member, &bytes)))
+			continue;
+		begin = __btf_member_bit_offset(t, m) / 8;
+		if (begin > off || (u64)off + size > (u64)begin + bytes)
+			continue;
+		if (__btf_int_word_field(btf, m->type, off - begin, size,
+					 depth + 1))
+			return true;
+	}
+	return false;
+}
+
+bool btf_int_word_field(const struct btf *btf, u32 type_id, u32 off, u32 size)
+{
+	return __btf_int_word_field(btf, type_id, off, size, 0);
+}
+
+/* Match the byte partition for a bounded scalar region across program and
+ * kernel BTF. No pointer target contract is imported: actual pointer fields
+ * and managed fields are checked using the destination BTF, as before.
+ */
+static bool __btf_same_scalar_layout(const struct btf *left, u32 left_id,
+				     const struct btf *right, u32 right_id, u32 depth)
+{
+	const struct btf_type *a = btf_type_skip_modifiers(left, left_id, NULL);
+	const struct btf_type *b = btf_type_skip_modifiers(right, right_id, NULL);
+	u32 i;
+
+	if (!a || !b || a->info != b->info)
+		return false;
+	if (btf_type_is_ptr(a))
+		return true;
+	if (btf_type_is_array(a)) {
+		const struct btf_array *x = btf_type_array(a), *y = btf_type_array(b);
+
+		return x->nelems == y->nelems &&
+			__btf_same_scalar_layout(left, x->type, right, y->type, depth + 1);
+	}
+	if (a->size != b->size)
+		return false;
+	if (btf_type_is_int(a))
+		return *(const u32 *)(a + 1) == *(const u32 *)(b + 1);
+	if (btf_is_any_enum(a) || BTF_INFO_KIND(a->info) == BTF_KIND_FLOAT)
+		return true;
+	if (!btf_type_is_struct(a))
+		return false;
+	if (strcmp(btf_name_by_offset(left, a->name_off),
+		   btf_name_by_offset(right, b->name_off)))
+		return false;
+	for (i = 0; i < btf_type_vlen(a); i++) {
+		const struct btf_member *x = &btf_type_member(a)[i];
+		const struct btf_member *y = &btf_type_member(b)[i];
+
+		if (x->offset != y->offset ||
+		    strcmp(btf_name_by_offset(left, x->name_off),
+			   btf_name_by_offset(right, y->name_off)) ||
+		    !__btf_same_scalar_layout(left, x->type, right, y->type, depth + 1))
+			return false;
+	}
+	return true;
+}
+
+bool btf_same_scalar_layout(const struct btf *left, u32 left_id,
+			    const struct btf *right, u32 right_id)
+{
+	return __btf_same_scalar_layout(left, left_id, right, right_id, 0);
+}
+
 static int btf_df_check_member(struct btf_verifier_env *env,
 			       const struct btf_type *struct_type,
 			       const struct btf_member *member,
@@ -10226,6 +10474,45 @@ u32 *btf_kfunc_flags(const struct btf *btf, u32 kfunc_btf_id, const struct bpf_p
 	hook = bpf_prog_type_to_kfunc_hook(prog_type);
 	return btf_kfunc_id_set_contains(btf, hook, kfunc_btf_id);
 }
+
+bool btf_kfunc_is_registered(const struct btf *btf, u32 kfunc_btf_id)
+{
+	enum btf_kfunc_hook hook;
+
+	for (hook = 0; hook < BTF_KFUNC_HOOK_MAX; hook++)
+		if (btf_kfunc_id_set_contains(btf, hook, kfunc_btf_id))
+			return true;
+	return false;
+}
+
+/* resolve_btfids omits implicit arguments from the public BPF prototype.
+ * Native C still passes them, using the retained _impl prototype.
+ */
+int btf_native_func_proto_id(const struct btf *btf, u32 func_id,
+			     const struct bpf_prog *prog)
+{
+	const struct btf_type *function = btf_type_by_id(btf, func_id);
+	long ret = function->type;
+
+	if (btf_kfunc_flags(btf, func_id, prog) &&
+	    (*btf_kfunc_flags(btf, func_id, prog) & KF_IMPLICIT_ARGS)) {
+		char name[KSYM_NAME_LEN];
+		int id;
+
+		if (snprintf(name, sizeof(name), "%s_impl",
+			     btf_name_by_offset(btf, function->name_off)) >= sizeof(name))
+			return -ENAMETOOLONG;
+		id = btf_find_by_name_kind(btf, name, BTF_KIND_FUNC);
+		if (id <= 0)
+			return id ?: -ENOENT;
+		function = btf_type_by_id(btf, id);
+		ret = function->type;
+	}
+	if (ret > BTF_MAX_TYPE)
+		return -EINVAL;
+	return ret;
+}
+
 
 /*
  * Check a single KF_* @flag on a kfunc across all of its hook sets.
