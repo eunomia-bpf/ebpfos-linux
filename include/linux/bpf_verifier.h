@@ -1605,6 +1605,11 @@ struct bpf_subprog_info {
 	bool may_goto_in_reg: 1;
 	/* native C frame contract for native entries (see bpf_native_abi_plan) */
 	struct bpf_native_abi native_abi;
+	/* safe policy: independently checked stable return contracts */
+	u32 readonly_result_size;
+	bool readonly_kernel_result;
+	bool null_result;
+	u32 readonly_result_btf_id;
 	u16 native_arg_in, native_arg_out, native_local_stack, native_stack_align;
 	bool native_frame: 1;
 	/* a call insn or callx calls it */

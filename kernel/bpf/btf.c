@@ -9399,6 +9399,37 @@ int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog)
 		bpf_log(log, "Invalid type of function %s()\n", tname);
 		return -EFAULT;
 	}
+	if (prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		const char *ro = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_mem:");
+		const char *rk = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_mem:");
+		const char *null = btf_find_decl_tag_value(btf, fn_t, -1, "ret:null");
+		const char *rbtf = btf_find_decl_tag_value(btf, fn_t, -1, "ret:ro_kernel_btf");
+		const struct btf_type *res = btf_type_skip_modifiers(btf, t->type, NULL);
+
+		if (!IS_ERR(ro) || !IS_ERR(rk)) {
+			const char *tag = !IS_ERR(rk) ? rk : ro;
+			u32 bytes = 0;
+
+			if (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
+			    !res || !btf_type_is_ptr(res) ||
+			    kstrtou32(tag, 10, &bytes) || !bytes || bytes >= BPF_MAX_VAR_SIZ) {
+				bpf_log(log, "safe policy: invalid read-only result contract\n");
+				return -EACCES;
+			}
+			sub->readonly_result_size = bytes;
+			sub->readonly_kernel_result = !IS_ERR(rk);
+		}
+		if (!IS_ERR(null) || !IS_ERR(rbtf)) {
+			if (IS_ERR(btf_find_decl_tag_value(btf, fn_t, -1, "ret:")) ||
+			    !res || !btf_type_is_ptr(res) ||
+			    (!IS_ERR(null) && *null) || (!IS_ERR(rbtf) && *rbtf)) {
+				bpf_log(log, "safe policy: invalid nullable result contract\n");
+				return -EACCES;
+			}
+			if (!IS_ERR(null))
+				sub->null_result = true;
+		}
+	}
 	args = (const struct btf_param *)(t + 1);
 	nargs = btf_type_vlen(t);
 	sub->arg_slot_cnt = min_t(u32, nargs, MAX_BPF_FUNC_ARGS);

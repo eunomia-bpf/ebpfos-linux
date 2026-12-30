@@ -21356,6 +21356,32 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 	    !bpf_is_unwind_exit(&env->prog->insnsi[env->insn_idx]))
 		return 0;
 
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		const struct bpf_subprog_info *sub = &env->subprog_info[subprog];
+
+		if (sub->readonly_result_size || sub->null_result) {
+			struct bpf_reg_state *r0 = reg_state(env, BPF_REG_0);
+
+			err = check_reg_arg(env, BPF_REG_0, SRC_OP);
+			if (err)
+				return err;
+			if (sub->null_result) {
+				if (!bpf_register_is_null(r0)) {
+					verbose(env, "safe policy: expected a NULL result\n");
+					return -EACCES;
+				}
+				return 0;
+			}
+			if (r0->type == PTR_TO_MEM && (r0->type & MEM_RDONLY) &&
+			    r0->mem_size >= sub->readonly_result_size &&
+			    /* stable kernel storage (global VAR / permanent object) */
+			    (sub->readonly_kernel_result ?
+			     r0->mem_size == sub->readonly_result_size : true))
+				return 0;
+			verbose(env, "safe policy: read-only result requires stable read-only storage\n");
+			return -EACCES;
+		}
+	}
 	nregs = bpf_ret_reg_pair(env, subprog) ? 2 : 1;
 	if (env->subprog_info[subprog].native_frame &&
 	    env->subprog_info[subprog].native_abi.result_words == 2)
