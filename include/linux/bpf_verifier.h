@@ -3201,6 +3201,7 @@ enum bpf_reg_arg_type {
 struct bpf_kfunc_desc {
 	struct btf_func_model func_model;
 	struct bpf_func_proto proto;
+	const struct bpf_kop *kop;
 	u32 func_id;
 	u16 offset;
 	unsigned long addr;

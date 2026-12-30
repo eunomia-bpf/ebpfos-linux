@@ -4223,6 +4223,38 @@ bool __weak bpf_jit_supports_private_stack(void)
 	return false;
 }
 
+bool bpf_prog_has_kfunc_call(const struct bpf_prog *prog)
+{
+	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
+	u32 i;
+
+	if (!tab)
+		return false;
+	for (i = 0; i < tab->nr_descs; i++)
+		if (!tab->descs[i].kop)
+			return true;
+	return false;
+}
+
+bool bpf_prog_has_kop_call(const struct bpf_prog *prog)
+{
+	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
+	u32 i;
+
+	if (!tab)
+		return prog->aux->ebpfos_kop_requirements_valid &&
+		       prog->aux->ebpfos_kop_count;
+	for (i = 0; i < tab->nr_descs; i++)
+		if (tab->descs[i].kop)
+			return true;
+	return false;
+}
+
+bool __weak bpf_jit_supports_native_args(void)
+{
+	return false;
+}
+
 /* Whether JIT supports BPF_ATOMIC_LOCAL */
 bool __weak bpf_jit_supports_local_atomics(void)
 {
