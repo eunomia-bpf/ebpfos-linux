@@ -1735,6 +1735,24 @@ static void emit_stx(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int off)
 }
 
 /* STX: *(u8*)(dst_reg + index_reg + off) = src_reg */
+/* Native arguments sit below saved registers, while local offsets keep
+ * their existing frame-pointer layout. Saves and restores need no SP moves.
+ */
+static void emit_native_frame_regs(u8 **pprog, bool *used, u32 local, u32 frame_reg, bool restore)
+{
+	int offset = -round_up(local, 8);
+
+	for (int i = 0; i < 4; i++) {
+		if (!used[i])
+			continue;
+		offset -= 8;
+		if (restore)
+			emit_ldx(pprog, BPF_DW, BPF_REG_6 + i, frame_reg, offset);
+		else
+			emit_stx(pprog, BPF_DW, frame_reg, BPF_REG_6 + i, offset);
+	}
+}
+
 static void emit_stx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, u32 index_reg, int off)
 {
 	u8 *prog = *pprog;
@@ -3151,6 +3169,8 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 	/* the number of landings in this pass, and their size in bytes so far */
 	int nr_landings = 0, tail = 0;
 	bool sibling_calls;
+	bool native_realign_ctx = false, push_saves_ctx = false;
+	u32 native_fp_ctx = BPF_REG_FP, native_depth_ctx = 0;
 	int err;
 
 	stack_depth = bpf_prog->aux->stack_depth;
@@ -3210,22 +3230,88 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 
 	detect_reg_usage(insn, insn_cnt, callee_regs_used);
 
-	cfi_stub = bpf_prog_cfi_stub(env, bpf_prog);
-	if (cfi_stub)
-		arity = x86_arity(bpf_prog_args(bpf_subprog_main_prog(env, bpf_prog->aux->func_idx)));
-	if (bpf_prog->aux->direct_calls_only && !tail_call_reachable)
-		emit_short_prologue(&prog, stack_depth);
-	else
-		emit_prologue(&prog, image, stack_depth,
-			      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
-			      bpf_is_subprog(bpf_prog), cfi_stub, arity);
+	{
+		struct bpf_native_image *native = bpf_prog->aux->native_image;
+		const struct bpf_prog_aux *main = bpf_prog->aux->main_prog_aux ?: bpf_prog->aux;
+		u32 alignment = bpf_native_stack_alignment(bpf_prog, 0, bpf_prog->len,
+							  bpf_prog->aux->native_stack_align);
+		u32 spill_size = native ? native->spill_size : 0;
+		s32 spill_offset = -(s32)round_up(stack_depth, 8) - 8;
+		u32 native_depth = stack_depth, saved_bytes = 0;
+		u32 native_fp;
+		bool native_realign, push_saves;
 
-	bpf_prog->aux->ksym.fp_start = prog - temp - cfi_get_offset();
-	bpf_prog->aux->ksym.fp_end = U32_MAX;
+		native_realign = bpf_prog->aux->native_frame && alignment > 8;
+		native_fp = native_realign ? X86_REG_R12 : BPF_REG_FP;
+		push_saves = !native_realign && !bpf_prog->aux->native_arg_out &&
+			     !main->trusted_kernel && main->safety_policy == BPF_POLICY_SAFE;
+		if (native_realign) {
+			spill_offset = -16;
+			for (int reg = 0; reg < 4; reg++)
+				spill_offset -= callee_regs_used[reg] ? 8 : 0;
+		} else {
+			stack_depth += spill_size;
+			native_depth = stack_depth;
+		}
+		if (native)
+			for (int seq = 0; seq < native->count; seq++)
+				native->sequences[seq].spill_offset = spill_offset;
+		if (bpf_prog->aux->native_frame) {
+			native_depth = round_up(stack_depth, 8) +
+				       round_up(bpf_prog->aux->native_arg_out, 8);
+			for (int reg = 0; reg < 4; reg++)
+				saved_bytes += callee_regs_used[reg] ? 8 : 0;
+			native_depth += saved_bytes;
+			if (native_realign)
+				native_depth += spill_size;
+			native_depth = round_up(native_depth, 16);
+			if (push_saves)
+				native_depth -= saved_bytes;
+		}
 
-	if (sets_arena_base)
-		push_r12(&prog);
-	push_callee_regs(&prog, callee_regs_used);
+		cfi_stub = bpf_prog_cfi_stub(env, bpf_prog);
+		if (cfi_stub)
+			arity = x86_arity(bpf_prog_args(bpf_subprog_main_prog(env, bpf_prog->aux->func_idx)));
+		if (bpf_prog->aux->direct_calls_only && !tail_call_reachable)
+			emit_short_prologue(&prog, native_depth);
+		else
+			emit_prologue(&prog, image, native_depth + (native_realign ? 8 : 0),
+				      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
+				      bpf_is_subprog(bpf_prog), cfi_stub, arity);
+
+		bpf_prog->aux->ksym.fp_start = prog - temp - cfi_get_offset();
+		bpf_prog->aux->ksym.fp_end = U32_MAX;
+
+		if (bpf_prog->aux->native_frame) {
+			if (native_realign) {
+				u32 private_depth = round_up(stack_depth, 8) +
+						    round_up(bpf_prog->aux->native_arg_out, 8);
+
+				emit_stx(&prog, BPF_DW, BPF_REG_ARG_FP, X86_REG_R12, -8);
+				emit_native_frame_regs(&prog, callee_regs_used, 8,
+						      BPF_REG_ARG_FP, false);
+				EMIT3_off32(0x48, 0x81, 0xE4, -(s32)alignment);
+				EMIT_mov(X86_REG_R12, BPF_REG_ARG_SP);
+				if (private_depth)
+					EMIT3_off32(0x49, 0x81, 0xC4, private_depth);
+			} else if (push_saves) {
+				push_callee_regs(&prog, callee_regs_used);
+			} else {
+				emit_native_frame_regs(&prog, callee_regs_used, stack_depth,
+						      native_fp, false);
+			}
+		} else {
+			if (sets_arena_base)
+				push_r12(&prog);
+			push_callee_regs(&prog, callee_regs_used);
+		}
+
+		/* Remember for per-insn FP remap and epilogue below. */
+		native_realign_ctx = native_realign;
+		native_fp_ctx = native_fp;
+		native_depth_ctx = native_depth;
+		push_saves_ctx = push_saves;
+	}
 
 	/* Compute callee-saved register area size. */
 	callee_saved_size = 0;
@@ -3320,6 +3406,12 @@ static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int
 
 		r11_used = false;
 		spill_off = 0;
+		if (native_realign_ctx) {
+			if (src_reg == BPF_REG_FP)
+				src_reg = native_fp_ctx;
+			if (dst_reg == BPF_REG_FP)
+				dst_reg = native_fp_ctx;
+		}
 		if (bpf_prog->aux->may_goto_in_reg && !insn_preserves_r11(bpf_prog, insn))
 			spill_off = r11_off;
 		if (spill_off)
@@ -4689,10 +4781,26 @@ emit_jmp:
 				emit_ldx(&prog, BPF_DW, X86_REG_R11, BPF_REG_FP, r11_off);
 			/* Deallocate outgoing args 7+ area and the slot of BPF_REG_ARENA_SP. */
 			emit_add_rsp(&prog, outgoing_rsp + (arena_sp_save ? 8 : 0));
-			pop_callee_regs(&prog, callee_regs_used);
-			if (sets_arena_base)
-				pop_r12(&prog);
-			EMIT1(0xC9);         /* leave */
+			if (bpf_prog->aux->native_frame) {
+				if (native_realign_ctx) {
+					emit_native_frame_regs(&prog, callee_regs_used, 8,
+							      BPF_REG_ARG_FP, true);
+					emit_ldx(&prog, BPF_DW, X86_REG_R12, BPF_REG_ARG_FP, -8);
+				} else if (push_saves_ctx) {
+					pop_callee_regs(&prog, callee_regs_used);
+				} else {
+					emit_native_frame_regs(&prog, callee_regs_used, stack_depth,
+							      native_fp_ctx, true);
+				}
+			} else {
+				pop_callee_regs(&prog, callee_regs_used);
+				if (sets_arena_base)
+					pop_r12(&prog);
+			}
+			if (push_saves_ctx && !native_depth_ctx)
+				EMIT1(0x5D); /* pop rbp */
+			else
+				EMIT1(0xC9); /* leave */
 			bpf_prog->aux->ksym.fp_ret = proglen + (prog - temp) - cfi_get_offset();
 
 			emit_return_ctx(&prog, image + addrs[i - 1] + (prog - temp), ctx);
@@ -6166,6 +6274,11 @@ bool bpf_jit_supports_callx(void)
 	 * callx doesn't do that yet.
 	 */
 	return cfi_mode != CFI_FINEIBT;
+}
+
+bool bpf_jit_supports_native_args(void)
+{
+	return true;
 }
 
 bool bpf_jit_supports_kfunc_call(void)
