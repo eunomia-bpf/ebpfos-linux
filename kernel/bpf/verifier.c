@@ -274,6 +274,7 @@ struct bpf_kfunc_meta {
 };
 
 struct btf *btf_vmlinux;
+static int check_native_call_stack(struct bpf_verifier_env *env, u32 required);
 
 typedef struct argno {
 	int argno;
@@ -16900,6 +16901,18 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	err = bpf_fetch_kfunc_arg_meta(env, insn->imm, insn->off, &meta);
 	if (!err && env->main_cnt > 1 && !btf_kfunc_is_allowed(meta.btf, meta.func_id, env->prog))
 		err = -EACCES;
+	if (!err && env->subprog_info[cur_func(env)->subprogno].native_frame) {
+		struct bpf_native_abi abi;
+		struct btf *decl = meta.btf;
+		const struct btf_type *decl_t = btf_type_by_id(decl, meta.func_id);
+
+		if (!bpf_native_abi_plan(decl, meta.func_proto, &abi,
+					 env->prog->aux->trusted_kernel)) {
+			if (decl_t)
+				bpf_native_abi_tail(decl, decl_t, &abi);
+			err = check_native_call_stack(env, abi.stack_size);
+		}
+	}
 	if (err == -EACCES && meta.func_name) {
 		verbose(env, "calling kernel function %s is not allowed\n", meta.func_name);
 		operation = bpf_diag_fmt(env, "kfunc %s", meta.func_name);
@@ -24574,6 +24587,22 @@ static int native_prototype_record_result(struct bpf_verifier_env *env,
 	}
 	if (abi.result_words == 2)
 		cur_aux(env)->returns_two_regs = true;
+	return 0;
+}
+
+/* Under `safe`, a native call cannot rely on a caller-provided stack area
+ * beyond the frame's declared outgoing slot budget.
+ */
+static int check_native_call_stack(struct bpf_verifier_env *env, u32 required)
+{
+	const struct bpf_subprog_info *caller = &env->subprog_info[cur_func(env)->subprogno];
+
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    required > caller->native_arg_out) {
+		verbose(env, "safe policy: native call needs %u stack bytes, caller reserves %u\n",
+			required, caller->native_arg_out);
+		return -EACCES;
+	}
 	return 0;
 }
 
