@@ -275,6 +275,10 @@ struct bpf_kfunc_meta {
 
 struct btf *btf_vmlinux;
 static int check_native_call_stack(struct bpf_verifier_env *env, u32 required);
+static int check_native_call_args(struct bpf_verifier_env *env, struct btf *btf,
+				 const struct btf_type *proto,
+				 const struct bpf_native_abi *abi,
+				 struct bpf_call_arg_meta *meta, int insn_idx);
 
 typedef struct argno {
 	int argno;
@@ -16946,6 +16950,9 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			if (decl_t)
 				bpf_native_abi_tail(decl, decl_t, &abi);
 			err = check_native_call_stack(env, abi.stack_size);
+			if (!err)
+				err = check_native_call_args(env, decl, meta.func_proto,
+							    &abi, &meta, env->insn_idx);
 		}
 	}
 	if (err == -EACCES && meta.func_name) {
@@ -24628,6 +24635,69 @@ static int native_prototype_record_result(struct bpf_verifier_env *env,
 /* Under `safe`, a native call cannot rely on a caller-provided stack area
  * beyond the frame's declared outgoing slot budget.
  */
+/* Under `safe`, check the physical words a native ABI argument occupies:
+ * register words must be initialized, and stack words must be inside the
+ * caller's outgoing area and initialized there.
+ */
+static int check_native_call_args(struct bpf_verifier_env *env,
+				 struct btf *btf, const struct btf_type *proto,
+				 const struct bpf_native_abi *abi,
+				 struct bpf_call_arg_meta *meta, int insn_idx)
+{
+	struct bpf_native_abi plan;
+	const struct btf_param *params = btf_params(proto);
+	u32 nargs = btf_type_vlen(proto), i;
+	struct bpf_func_state *caller = cur_func(env);
+	struct bpf_reg_state *regs = cur_regs(env);
+	struct bpf_native_abi named_abi;
+	int err;
+
+	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+		return 0;
+	if (abi) {
+		named_abi = *abi;
+	} else {
+		err = bpf_native_abi_plan(btf, proto, &plan,
+					  env->prog->aux->trusted_kernel);
+		if (err)
+			return err;
+		named_abi = plan;
+	}
+	if (nargs && !params[nargs - 1].type)
+		nargs--;
+	for (i = 0; i < nargs; i++) {
+		const struct bpf_native_arg *arg =
+			&named_abi.args[i + named_abi.result_buffer];
+		struct bpf_reg_state *sp = &regs[BPF_REG_ARG_SP];
+		argno_t argno = argno_from_arg(i + 1);
+
+		if (arg->reg >= 0) {
+			u32 word;
+
+			for (word = 0; word < arg->words; word++) {
+				u32 regno = bpf_arg_regno(arg->reg + word);
+
+				err = check_reg_arg(env, regno, SRC_OP);
+				if (err)
+					return err;
+			}
+			continue;
+		}
+		if (!env->subprog_info[caller->subprogno].native_frame ||
+		    sp->type != PTR_TO_STACK ||
+		    sp->native_stack_region != 1 ||
+		    !tnum_is_const(sp->var_off)) {
+			verbose(env, "safe policy: native stack argument %u has no outgoing area\n", i);
+			return -EACCES;
+		}
+		err = check_stack_range_initialized(env, sp, argno, arg->stack_offset,
+						   arg->size, false, BPF_READ, meta);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
 static int check_native_call_stack(struct bpf_verifier_env *env, u32 required)
 {
 	const struct bpf_subprog_info *caller = &env->subprog_info[cur_func(env)->subprogno];
