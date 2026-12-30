@@ -24909,6 +24909,67 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 	return check_native_ref(env, name, arg_id);
 }
 
+static bool ebpfos_native_kfunc_exists(u32 id)
+{
+	/* Native provider ids are resolved by kfunc registration. */
+	return btf_kfunc_is_registered(btf_vmlinux, id);
+}
+
+static const char *safe_unverified_target(struct bpf_verifier_env *env,
+					 const struct bpf_insn *insn)
+{
+	struct bpf_kfunc_meta kfunc;
+	const char *name;
+
+	if (!insn->src_reg && insn->imm == BPF_FUNC_tail_call)
+		return "<tail call>";
+	if (insn->src_reg != BPF_PSEUDO_KFUNC_CALL &&
+	    !bpf_pseudo_kop_call(insn))
+		return NULL;
+	if (fetch_kfunc_meta(env, insn->imm, insn->off, &kfunc))
+		return "<unresolved>";
+	name = kfunc.name;
+	if (kfunc.btf != btf_vmlinux)
+		return name;
+	if (btf_kfunc_is_registered(kfunc.btf, kfunc.id)) {
+		if (!btf_kfunc_is_allowed(kfunc.btf, kfunc.id, env->prog))
+			return name;
+		return NULL;
+	}
+	if (ebpfos_blocking_primitive(name) ||
+	    ebpfos_native_lock_acquire(name) || ebpfos_native_lock_release(name) ||
+	    ebpfos_native_ref_acquire(name) || ebpfos_native_ref_release(name))
+		return NULL;
+	return name;
+}
+
+/* Under `safe`, a compiled component may call only verified resident native
+ * code (or blocks/locks/refs paired by the verifier), never arbitrary
+ * kernel functions that the verifier cannot model.
+ */
+static int check_safe_native_targets(struct bpf_verifier_env *env)
+{
+	struct bpf_insn *insn = env->prog->insnsi;
+	int i, n = env->prog->len;
+
+	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+		return 0;
+	for (i = 0; i < n; i++) {
+		const struct bpf_insn *call = &insn[i];
+		const char *target;
+
+		if (call->code != (BPF_JMP | BPF_CALL) || BPF_SRC(call->code) == BPF_X)
+			continue;
+		target = safe_unverified_target(env, call);
+		if (target) {
+			verbose(env, "safe policy: insn %d verified -> unverified: %s\n",
+				i, target);
+			return -EACCES;
+		}
+	}
+	return 0;
+}
+
 /* Under `safe`, a native call cannot rely on a caller-provided stack area
  * beyond the frame's declared outgoing slot budget.
  */
@@ -28858,6 +28919,10 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr,
 
 	/* Build kfunc prototypes after resolving program resources. */
 	ret = add_kfuncs(env);
+	if (ret < 0)
+		goto skip_full_check;
+
+	ret = check_safe_native_targets(env);
 	if (ret < 0)
 		goto skip_full_check;
 
