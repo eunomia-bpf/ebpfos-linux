@@ -12059,6 +12059,8 @@ static int setup_func_entry(struct bpf_verifier_env *env, int subprog, int calls
 			state->curframe + 1 /* frameno within this callchain */,
 			subprog /* subprog number within this prog */);
 	callee->entry_refs = state->acquired_refs;
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+		callee->inherited_rcu_locks = state->active_rcu_locks;
 	callee->entry_rcu_locks = state->active_rcu_locks;
 	callee->entry_preempt_locks = state->active_preempt_locks;
 	callee->call_rcu_locks = state->active_rcu_locks;
@@ -13484,6 +13486,19 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 
 	callee = state->frame[state->curframe];
 	r0 = &callee->regs[BPF_REG_0];
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    state->active_rcu_locks != callee->inherited_rcu_locks) {
+		verbose(env, "safe policy: unbalanced RCU read lock on subprogram return\n");
+		return -EINVAL;
+	}
+	/* A hidden result buffer is written through the caller's pointer; exporting
+	 * that stack address as a second result is not part of the contract.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    env->subprog_info[callee->subprogno].native_frame &&
+	    env->subprog_info[callee->subprogno].native_abi.result_buffer &&
+	    !callee->in_callback_fn)
+		bpf_mark_reg_not_init(env, &callee->regs[BPF_REG_0]);
 	/*
 	 * A callback passes on R0 alone, whatever its prototype says, both when it returns to
 	 * the helper and when it unwinds through the unwind label of the helper. R2 stays the

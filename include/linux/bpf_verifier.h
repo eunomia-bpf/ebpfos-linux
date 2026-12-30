@@ -783,6 +783,7 @@ struct bpf_func_state {
 	 * This frame must release all the rest.
 	 */
 	u32 entry_refs;
+	u32 inherited_rcu_locks; /* safe policy: RCU read locks at frame entry */
 	u32 entry_rcu_locks;
 	u32 entry_preempt_locks;
 	/* the sections of the state when the frame was called. A landing pad restores them. */
