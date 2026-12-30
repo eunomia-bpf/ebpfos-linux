@@ -13800,8 +13800,22 @@ static int check_reference_leak(struct bpf_verifier_env *env)
 	bool refs_lingering = false;
 	int i;
 
-	if (cur_func(env)->frameno)
+	if (cur_func(env)->frameno) {
+		if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+			return 0;
+		/* A later call can reuse this frame number. Its locks must be gone. */
+		for (i = 0; i < state->acquired_refs; i++) {
+			const struct bpf_reference_state *ref = &state->refs[i];
+
+			if (!(ref->type & REF_TYPE_LOCK_MASK) ||
+			    ref->lock_frameno != env->cur_state->curframe)
+				continue;
+			verbose(env, "safe policy: returning with a local lock acquired at insn %d\n",
+				ref->insn_idx);
+			return -EINVAL;
+		}
 		return 0;
+	}
 
 	for (i = 0; i < state->acquired_refs; i++) {
 		if (state->refs[i].type != REF_TYPE_PTR)
