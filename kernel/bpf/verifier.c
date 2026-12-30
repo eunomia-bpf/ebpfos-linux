@@ -13,6 +13,7 @@
 #include <linux/bpf_unwind.h>
 #include <linux/btf.h>
 #include <linux/bpf_verifier.h>
+#include "ebpfos_policy.h"
 #include <linux/filter.h>
 #include <net/netlink.h>
 #include <linux/file.h>
@@ -275,6 +276,11 @@ struct bpf_kfunc_meta {
 
 struct btf *btf_vmlinux;
 static int check_native_call_stack(struct bpf_verifier_env *env, u32 required);
+static u32 native_ref_id(const struct bpf_reg_state *reg);
+static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
+					   struct btf *btf, u32 kfunc_flags,
+					   const struct btf_type *declaration,
+					   u32 arg_id, u32 lock_id, u32 lock_off);
 static int check_native_call_args(struct bpf_verifier_env *env, struct btf *btf,
 				 const struct btf_type *proto,
 				 const struct bpf_native_abi *abi,
@@ -17077,6 +17083,24 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (err < 0)
 		return err;
 
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		const struct bpf_reg_state *arg = &cur_regs(env)[BPF_REG_1];
+		const struct btf_type *decl = btf_type_by_id(meta.btf, meta.func_id);
+		u32 arg_id = 0, lock_id = 0, lock_off = 0;
+
+		if (base_type(arg->type) == PTR_TO_BTF_ID && tnum_is_const(arg->var_off)) {
+			arg_id = native_ref_id(arg);
+			if (arg->id) {
+				lock_id = arg->id;
+				lock_off = arg->var_off.value;
+			}
+		}
+		err = check_ebpfos_safe_native_effects(env, meta.btf, meta.kfunc_flags,
+						       decl, arg_id, lock_id, lock_off);
+		if (err)
+			return err;
+	}
+
 	err = mark_raw_stack(env, &meta, insn_idx);
 	if (err)
 		return err;
@@ -24666,6 +24690,141 @@ static int native_prototype_record_result(struct bpf_verifier_env *env,
 	if (abi.result_words == 2)
 		cur_aux(env)->returns_two_regs = true;
 	return 0;
+}
+
+static int check_native_ref(struct bpf_verifier_env *env, const char *name, u32 arg_id)
+{
+	struct bpf_verifier_state *state = env->cur_state;
+	bool release = false;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ebpfos_ref_pairs); i++) {
+		const struct ebpfos_ref_pair *pair = &ebpfos_ref_pairs[i];
+		struct bpf_reference_state *ref;
+
+		if (!strcmp(name, pair->acquire)) {
+			u32 id = pair->holds_argument ? arg_id :
+				 native_ref_id(&cur_regs(env)[BPF_REG_0]);
+
+			if (!id) {
+				verbose(env, "safe policy: %s requires a tracked object\n", name);
+				return -EINVAL;
+			}
+			ref = acquire_reference_state(env, env->insn_idx);
+			if (!ref)
+				return -ENOMEM;
+			ref->type = REF_TYPE_NATIVE_REF;
+			ref->id = id;
+			ref->ptr = (void *)pair->acquire;
+			return 0;
+		}
+		if (strcmp(name, pair->release))
+			continue;
+		release = true;
+		for (int j = 0; j < state->acquired_refs; j++) {
+			ref = &state->refs[j];
+			if (ref->type != REF_TYPE_NATIVE_REF || ref->id != arg_id ||
+			    ref->ptr != pair->acquire)
+				continue;
+			release_reference_state(state, j);
+			if (!pair->holds_argument) {
+				struct bpf_func_state *frame;
+				struct bpf_reg_state *reg;
+
+				bpf_for_each_reg_in_vstate(state, frame, reg, ({
+					if (base_type(reg->type) == PTR_TO_BTF_ID &&
+					    reg->id == arg_id)
+						mark_reg_invalid(env, reg);
+				}));
+			}
+			return 0;
+		}
+	}
+	if (!release)
+		return 0;
+	verbose(env, "safe policy: %s without a matching reference to this object\n", name);
+	return -EINVAL;
+}
+
+static u32 native_ref_id(const struct bpf_reg_state *reg)
+{
+	if (base_type(reg->type) != PTR_TO_BTF_ID || !tnum_equals_const(reg->var_off, 0))
+		return 0;
+	return reg->id;
+}
+
+/* Safe-policy static effects of one native (kernel BTF FUNC) call: B1
+ * sleepable rejection in atomic context, B2 lock/refcount pairing through
+ * the reference state. The livepatch policy never enters here.
+ */
+static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
+					   struct btf *btf, u32 kfunc_flags,
+					   const struct btf_type *declaration,
+					   u32 arg_id, u32 lock_id, u32 lock_off)
+{
+	const char *name, *lock, *unlock;
+
+	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+		return 0;
+	if (!btf || !declaration || !btf_type_is_func(declaration))
+		return 0;
+	name = btf_name_by_offset(btf, declaration->name_off);
+	if (!name || !*name)
+		return 0;
+
+	if (((kfunc_flags & KF_SLEEPABLE) ||
+	     ebpfos_fn_is_sleepable(btf, declaration, name)) &&
+	    !in_sleepable_context(env)) {
+		verbose(env, "safe policy: sleepable native call %s in %s\n",
+			name, non_sleepable_context_description(env));
+		return -EACCES;
+	}
+
+	lock = ebpfos_native_lock_acquire(name);
+	unlock = ebpfos_native_lock_release(name);
+	if (lock || unlock) {
+		if (!btf_type_vlen(btf_type_by_id(btf, declaration->type))) {
+			lock_id = 0;
+			lock_off = 0;
+		} else if (!lock_id && !lock_off) {
+			verbose(env, "safe policy: %s requires a tracked lock object\n", name);
+			return -EINVAL;
+		}
+	}
+	if (lock) {
+		struct bpf_reference_state *s;
+
+		if (find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id,
+				    (void *)lock)) {
+			verbose(env, "safe policy: %s acquires a second native lock in one function\n",
+				name);
+			return -EINVAL;
+		}
+		s = acquire_reference_state(env, env->insn_idx);
+		if (!s)
+			return -ENOMEM;
+		s->type = REF_TYPE_NATIVE_LOCK;
+		s->id = lock_id;
+		s->ptr = (void *)lock;
+		s->lock_off = lock_off;
+		s->lock_frameno = env->cur_state->curframe;
+		return 0;
+	}
+	if (unlock) {
+		struct bpf_reference_state *held;
+
+		held = find_lock_state(env->cur_state, REF_TYPE_NATIVE_LOCK, lock_id,
+				       (void *)unlock);
+		if (!held || held->lock_off != lock_off) {
+			verbose(env, "safe policy: %s without a matching acquire of the same lock in this function\n",
+				name);
+			return -EINVAL;
+		}
+		release_reference_state(env->cur_state, held - env->cur_state->refs);
+		return 0;
+	}
+
+	return check_native_ref(env, name, arg_id);
 }
 
 /* Under `safe`, a native call cannot rely on a caller-provided stack area

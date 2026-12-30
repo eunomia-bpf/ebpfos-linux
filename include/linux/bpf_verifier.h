@@ -378,7 +378,10 @@ struct bpf_reference_state {
 		REF_TYPE_LOCK		= (1 << 3),
 		REF_TYPE_RES_LOCK 	= (1 << 4),
 		REF_TYPE_RES_LOCK_IRQ	= (1 << 5),
-		REF_TYPE_LOCK_MASK	= REF_TYPE_LOCK | REF_TYPE_RES_LOCK | REF_TYPE_RES_LOCK_IRQ,
+		REF_TYPE_NATIVE_LOCK	= (1 << 6),
+		REF_TYPE_NATIVE_REF	= (1 << 7),
+		REF_TYPE_LOCK_MASK	= REF_TYPE_LOCK | REF_TYPE_RES_LOCK | REF_TYPE_RES_LOCK_IRQ |
+					  REF_TYPE_NATIVE_LOCK,
 	} type;
 	/* Track each reference created with a unique id, even if the same
 	 * instruction creates the reference multiple times (eg, via CALL).
@@ -393,6 +396,7 @@ struct bpf_reference_state {
 	/* the insn that brought it into its frame: insn_idx, or a call that returned with it */
 	int origin;
 	u16 lock_frameno; /* frame that acquired a lock, see release_lock_state() */
+	u32 lock_off; /* resident lock member offset of a native lock */
 	union {
 		/* For REF_TYPE_PTR. Compared and hashed as 8 bytes, see same_refs(): no holes. */
 		struct {
