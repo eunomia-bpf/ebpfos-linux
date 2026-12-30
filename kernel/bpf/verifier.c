@@ -24048,6 +24048,9 @@ static int check_alu_fields(struct bpf_verifier_env *env, struct bpf_insn *insn)
 				verbose(env, "BPF_MOV uses reserved fields\n");
 				return -EINVAL;
 			}
+		} else if (class == BPF_ALU64 &&
+			   insn->src_reg == BPF_PSEUDO_KOP_SIDECAR) {
+			/* KOperation payload carrier; consumed by the CALL after it */
 		} else if (insn->src_reg != BPF_REG_0 || insn->off != 0) {
 			verbose(env, "BPF_MOV uses reserved fields\n");
 			return -EINVAL;
@@ -24086,6 +24089,9 @@ static int check_jmp_fields(struct bpf_verifier_env *env, struct bpf_insn *insn)
 
 	switch (opcode) {
 	case BPF_CALL:
+		if (insn->code == (BPF_JMP | BPF_CALL) &&
+		    insn->src_reg == BPF_PSEUDO_NATIVE_SEQ)
+			return 0;
 		if (bpf_is_callx(insn)) {
 			/* callx dst_reg */
 			if (insn->src_reg != BPF_REG_0 || insn->imm != 0 || insn->off != 0) {

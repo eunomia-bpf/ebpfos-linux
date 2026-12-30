@@ -1584,6 +1584,9 @@ struct bpf_subprog_info {
 	bool called_by_kernel: 1;
 	/* it keeps the state of may_goto in the cpu register */
 	bool may_goto_in_reg: 1;
+	/* native C frame contract for native entries (see bpf_native_abi_plan) */
+	u16 native_arg_in, native_arg_out, native_local_stack, native_stack_align;
+	bool native_frame: 1;
 	/* a call insn or callx calls it */
 	bool is_called: 1;
 	bool args_cached: 1;
