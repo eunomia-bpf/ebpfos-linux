@@ -5,6 +5,7 @@
 #define _LINUX_BPF_H 1
 
 #include <uapi/linux/bpf.h>
+#include <uapi/linux/bpf_kernel_rule.h>
 #include <uapi/linux/filter.h>
 #include <linux/bpf_defs.h>
 
@@ -358,6 +359,7 @@ struct bpf_map {
 
 #define BPF_MAP_USER_MANY	1UL
 #define BPF_MAP_USER_PATCHED	1UL
+void bpf_map_write_active_dec(struct bpf_map *map);
 
 static inline const char *btf_field_type_name(enum btf_field_type type)
 {
@@ -1115,6 +1117,93 @@ struct bpf_func_proto {
 	bool (*allowed)(const struct bpf_prog *prog);
 };
 
+/* Section-relative Linux exception records within one native emission. */
+struct bpf_kop_exception {
+	u16 insn_offset;
+	u16 fixup_offset;
+	u32 data;
+};
+
+struct bpf_kop_reloc {
+	u16 offset;
+	u8 size;
+	bool is_signed;
+	const char *symbol;
+	s64 addend;
+};
+
+struct bpf_kop {
+	struct module *owner; /* NULL for built-in/vmlinux descriptors */
+	/* Retained in the native data layout. CALL exception metadata is
+	 * carried by the ordinary MAY_GOTO/CALL pair.
+	 */
+	bool call_exception_annotation;
+	u16 max_insn_cnt;
+	u16 max_emit_bytes;
+	u16 num_exentries;
+	int (*exception_entry)(u64 payload, unsigned int index,
+			       struct bpf_kop_exception *entry);
+	/*
+	 * A no-return operation with this flag emits one iteration effect and
+	 * reaches an immediately following, verifier-hidden native backedge.
+	 * The verifier validates that continuation before replacing the pair by
+	 * its proof and still treats the operation itself as terminal.
+	 */
+	bool noreturn_native_backedge;
+	/* Fixed capability and effect metadata for this operation. */
+	u64 capability_mask;
+	u64 effect_mask;
+	/* One exact typed effect call allowed inside this descriptor's proof. */
+	u32 proof_kfunc_id;
+	/* Select one exact typed proof service for a declarative payload instance. */
+	u32 (*proof_kfunc_id_for_payload)(u64 payload);
+	/* Registers preserved by helper calls used only in this proof. The
+	 * native recipe supplies this contract; ordinary helper calls keep
+	 * their normal clobbers. This mask never changes emitted instructions.
+	 */
+	u16 proof_helper_preserve_mask;
+	int (*instantiate_insn)(u64 payload, struct bpf_insn *insn_buf);
+
+	int (*emit_x86)(u8 *image, u32 *off, bool emit,
+			u64 payload, const struct bpf_prog *prog,
+			const u8 *final_ip);
+	/* Link-time symbolic operands of the same native instruction recipe. */
+	u16 num_x86_relocs;
+	int (*x86_reloc)(u64 payload, unsigned int index,
+			 struct bpf_kop_reloc *reloc);
+	int (*emit_arm64)(u32 *image, int *idx, bool emit,
+			  u64 payload, const struct bpf_prog *prog,
+			  const u32 *final_ip);
+};
+
+static inline bool bpf_kop_has_native_emit(const struct bpf_kop *kop)
+{
+	if (!kop)
+		return false;
+#ifdef CONFIG_X86
+	if (kop->emit_x86)
+		return true;
+#endif
+#ifdef CONFIG_ARM64
+	if (kop->emit_arm64)
+		return true;
+#endif
+	return false;
+}
+
+static inline bool bpf_kop_is_sidecar_insn(const struct bpf_insn *insn)
+{
+	return insn->code == (BPF_ALU64 | BPF_MOV | BPF_K) &&
+	       insn->src_reg == BPF_PSEUDO_KOP_SIDECAR;
+}
+
+static inline u64 bpf_kop_sidecar_payload(const struct bpf_insn *insn)
+{
+	return (u64)(insn->dst_reg & 0xf) |
+	       ((u64)(u16)insn->off << 4) |
+	       ((u64)(u32)insn->imm << 20);
+}
+
 /* bpf_context is intentionally undefined structure. Pointer to bpf_context is
  * the first argument to eBPF programs.
  * For socket filters: 'struct bpf_context *' == 'struct sk_buff *'
@@ -1168,6 +1257,7 @@ enum bpf_reg_type {
 	PTR_TO_ARENA,
 	PTR_TO_BUF,		 /* reg points to a read/write buffer */
 	PTR_TO_FUNC,		 /* reg points to a bpf program function */
+	PTR_TO_BTF_FUNC,		 /* callable field with a BTF function prototype */
 	PTR_TO_INSN,		 /* reg points to a bpf program instruction */
 	CONST_PTR_TO_DYNPTR,	 /* reg points to a const struct bpf_dynptr */
 	__BPF_REG_TYPE_MAX,
@@ -1207,6 +1297,7 @@ struct bpf_insn_access_aux {
 	u32 mem_size;
 	struct bpf_verifier_log *log; /* for verbose logs */
 	bool is_retval; /* is accessing function return value ? */
+	bool resident_borrow; /* Subsystem-checked callback argument. */
 };
 
 static inline void
@@ -1288,6 +1379,12 @@ struct bpf_prog_offload {
 /* The argument is aligned to 16 bytes. */
 #define BTF_FMODEL_ALIGN16_ARG		BIT(0)
 
+/* The maximum number of arguments passed through registers
+ * a single function may have.
+ */
+#define MAX_BPF_FUNC_REG_ARGS 5
+#define MAX_BPF_NATIVE_REG_ARGS 6
+
 /* The argument is signed. */
 #define BTF_FMODEL_SIGNED_ARG		BIT(1)
 
@@ -1301,10 +1398,11 @@ struct bpf_prog_offload {
 #define BTF_FMODEL_BOOL_RET		BIT(4)
 
 struct btf_func_model {
-	u8 ret_size;
+	u32 ret_size;
 	u8 ret_flags;
 	u8 nr_args;
-	u8 arg_size[MAX_BPF_FUNC_ARGS];
+	bool native_stack;
+	u32 arg_size[MAX_BPF_FUNC_ARGS];
 	u8 arg_flags[MAX_BPF_FUNC_ARGS];
 };
 
@@ -1364,6 +1462,11 @@ static inline u32 btf_func_model_arg_slots(const struct btf_func_model *m, u32 a
  * the number of programs: the index of a session cookie fits in its 8 bits,
  * and the offsets into the stack frame fit in the instructions of each JIT.
  */
+/* Ordinary C call, without a preceding instrumentation call frame. */
+#define BPF_TRAMP_F_NATIVE_CALL		BIT(9)
+/* Exclusive native body replacement; incompatible with IPMODIFY sharing. */
+#define BPF_TRAMP_F_NATIVE_REPLACE	BIT(10)
+
 #define BPF_TRAMP_IMAGE_MAX_SIZE	SZ_4K
 
 #define BPF_TRAMP_COOKIE_INDEX_SHIFT	8
@@ -1417,6 +1520,10 @@ int arch_bpf_trampoline_skip(void *nop, void *target);
 int arch_bpf_trampoline_size(const struct btf_func_model *m, u32 flags,
 			     struct bpf_tramp_nodes *tnodes, void *func_addr);
 
+u64 notrace __bpf_prog_enter_recur(struct bpf_prog *prog,
+				 struct bpf_tramp_run_ctx *run_ctx);
+void notrace __bpf_prog_exit_recur(struct bpf_prog *prog, u64 start,
+				 struct bpf_tramp_run_ctx *run_ctx);
 u64 notrace __bpf_prog_enter_sleepable_recur(struct bpf_prog *prog,
 					     struct bpf_tramp_run_ctx *run_ctx);
 void notrace __bpf_prog_exit_sleepable_recur(struct bpf_prog *prog, u64 start,
@@ -1485,6 +1592,10 @@ struct bpf_tramp_image {
 	struct list_head list;
 	int nr_skips;
 	struct bpf_tramp_skip *skips;
+	/* Owned through the image's last invocation, including sleeping bodies. */
+	struct bpf_prog *replacement_prog;
+	void *ip_after_call;
+	void *ip_epilogue;
 	union {
 		struct rcu_head rcu;
 		struct work_struct work;
@@ -1519,12 +1630,15 @@ struct bpf_trampoline {
 		struct btf_func_model model;
 		void *addr;
 		bool ftrace_managed;
+		/* x86 restores its original five-byte NOP encoding. */
+		u8 entry_nop[5];
 	} func;
 	/* if !NULL this is BPF_PROG_TYPE_EXT program that extends another BPF
 	 * program by replacing one of its functions. func.addr is the address
 	 * of the function it replaced.
 	 */
 	struct bpf_prog *extension_prog;
+	struct bpf_tramp_link *extension_link;
 	/* list of BPF programs using this trampoline */
 	struct hlist_head progs_hlist[BPF_TRAMP_MAX];
 	/* Number of attached programs. A counter per kind. */
@@ -1646,6 +1760,12 @@ int bpf_trampoline_link_prog(struct bpf_tramp_node *node,
 int bpf_trampoline_unlink_prog(struct bpf_tramp_node *node,
 			       struct bpf_trampoline *tr,
 			       struct bpf_prog *tgt_prog);
+int bpf_trampoline_detach_link(struct bpf_tramp_link *link,
+			       struct bpf_trampoline *tr,
+			       struct bpf_prog *tgt_prog);
+int bpf_trampoline_update_link(struct bpf_tramp_link *link,
+			       struct bpf_trampoline *tr,
+			       struct bpf_prog *new_prog, struct bpf_prog *expected);
 struct bpf_trampoline *bpf_trampoline_get(u64 key,
 					  struct bpf_attach_target_info *tgt_info);
 void bpf_trampoline_put(struct bpf_trampoline *tr);
@@ -1755,6 +1875,19 @@ static inline int bpf_trampoline_unlink_prog(struct bpf_tramp_node *node,
 {
 	return -ENOTSUPP;
 }
+static inline int bpf_trampoline_detach_link(struct bpf_tramp_link *link,
+				       struct bpf_trampoline *tr,
+				       struct bpf_prog *tgt_prog)
+{
+	return -EOPNOTSUPP;
+}
+static inline int bpf_trampoline_update_link(struct bpf_tramp_link *link,
+					      struct bpf_trampoline *tr,
+					      struct bpf_prog *new_prog,
+					      struct bpf_prog *expected)
+{
+	return -ENOTSUPP;
+}
 static inline struct bpf_trampoline *bpf_trampoline_get(u64 key,
 							struct bpf_attach_target_info *tgt_info)
 {
@@ -1807,6 +1940,8 @@ struct bpf_subprog_arg_info {
 };
 
 struct bpf_func_info_aux {
+	/* Verified unread pointer formals; no input capability is initialized. */
+	u64 unused_arg_mask;
 	u16 linkage;
 	bool unreliable;
 	/* The function returns in R0:R2 */
@@ -1917,6 +2052,12 @@ struct bpf_prog_aux {
 	atomic64_t refcnt;
 	u32 used_map_cnt;
 	u32 used_btf_cnt;
+	u32 max_ctx_offset;
+	u32 max_pkt_offset;
+	u32 max_tp_access;
+	u32 stack_depth;
+	u16 native_arg_in, native_arg_out, native_local_stack, native_stack_align;
+	bool native_frame;
 	u32 id;
 	u32 func_cnt; /* used by non-func prog as the number of func progs */
 	u32 exception_callback_subprog; /* index in func[], 0 if there is none */
@@ -1947,15 +2088,11 @@ struct bpf_prog_aux {
 	 * Up to cgroup_storage: what the verifier has found in the insns, for those who attach
 	 * and run the prog. An entry gets it from its owner, see finish_entry().
 	 */
-	u32 max_ctx_offset;
-	u32 max_pkt_offset;
-	u32 max_tp_access;
 	u32 max_rdonly_access;
 	u32 max_rdwr_access;
 	/* [min, max): the bytes of a rdwr buffer that may be written */
 	u32 min_rdwr_write;
 	u32 max_rdwr_write;
-	u32 stack_depth;
 	/*
 	 * The size of the stack in arena that the program needs, a multiple of
 	 * the page size. 0 when r12 is not used.
@@ -1998,6 +2135,38 @@ struct bpf_prog_aux {
 		u8 keyring_type;
 		u8 verdict;
 	} sig;
+	bool exception_cb;
+	bool exception_boundary;
+	bool is_extended; /* true if extended by freplace program */
+	bool ebpfos_component;
+	bool trusted_kernel;
+	/* Load's admission profile: BPF_POLICY_SAFE enforces the static
+	 * sleepable-call, lock/refcount pairing and field-write allowlist
+	 * checks and admits the verified tier only.
+	 */
+	u8 safety_policy;
+	/* Safe-policy field write allowlist (B3): rows copied from the load
+	 * request's ebpfos_field_accesses, validated against vmlinux BTF.
+	 */
+	struct bpf_ebpfos_field_access *ebpfos_field_accesses;
+	u32 ebpfos_field_access_cnt;
+	/* A warning grant for an entry must match the eventual native target. */
+	u32 ebpfos_warn_target;
+	/* A borrowed field is valid only at its original native entry. */
+	u32 ebpfos_resident_target;
+	void *native_seqs;
+	u32 native_seqs_size;
+	struct bpf_native_image *native_image;
+	/* Cold native bindings must supply any context assumed by verification. */
+	bool requires_rcu;
+	u32 ebpfos_load_insn_cnt;
+	/* Verifier-sealed KOperation identity survives kfunc_tab JIT teardown. */
+	bool ebpfos_kop_requirements_valid;
+	/* A terminal KOperation may be JIT-compiled but not test-run unadmitted. */
+	bool kop_terminal_effect;
+	u32 ebpfos_kop_count;
+	u64 ebpfos_kop_capability_mask;
+	u64 ebpfos_kop_effect_mask;
 	u64 prog_array_member_cnt; /* counts how many times as member of prog_array */
 	struct mutex ext_mutex; /* mutex for freplace_link_cnt and prog_array_member_cnt */
 	struct bpf_arena *arena;
@@ -2012,6 +2181,7 @@ struct bpf_prog_aux {
 	void *jit_data; /* JIT specific data. arch dependent */
 	struct bpf_jit_poke_descriptor *poke_tab;
 	struct bpf_kfunc_desc_tab *kfunc_tab;
+	bool has_callx;
 	struct bpf_kfunc_btf_tab *kfunc_btf_tab;
 	u32 size_poke_tab;
 #ifdef CONFIG_FINEIBT
@@ -2079,6 +2249,10 @@ struct bpf_prog_aux {
 	spinlock_t st_ops_assoc_lock; /* protects st_ops_assoc */
 	struct bpf_map __rcu *st_ops_assoc;
 	u32 st_ops_links; /* of entries in st_ops_assoc */
+	/* Resolved ldimm64 operands which came from symbolic references. */
+	unsigned long *jit_addr_insns;
+	/* Source-BTF names of address-only native storage operands. */
+	u32 *jit_native_symbol_ids;
 };
 
 struct bpf_prog_stats {
@@ -2704,7 +2878,13 @@ int bpf_array_get_next_key(struct bpf_map *map, void *key, void *next_key);
  * the longest program. The verifier limits the cost of a load, not the number
  * of processed insns, see BPF_MAX_COST.
  */
-#define BPF_COMPLEXITY_LIMIT_INSNS      1000000 /* yes. 1M insns */
+#define BPF_COMPLEXITY_LIMIT_INSNS      32000000
+
+/* A compiled definition keeps the source's fully inlined body, which the
+ * stock bound cuts off; the native function has no verification at all. Only
+ * the verifier's own work count grows.
+ */
+#define BPF_COMPONENT_LIMIT_INSNS       128000000
 #define MAX_TAIL_CALL_CNT 33
 
 /* Maximum number of loops for bpf_loop and bpf_iter_num.
@@ -3579,6 +3759,10 @@ int btf_struct_access(struct bpf_verifier_log *log,
 		      const struct bpf_reg_state *reg,
 		      int off, int size, enum bpf_access_type atype,
 		      u32 *next_btf_id, enum bpf_type_flag *flag, const char **field_name);
+int btf_struct_store_access(struct bpf_verifier_log *log,
+			    const struct bpf_reg_state *reg, int off, int size,
+			    u32 *pointee_id, enum bpf_type_flag *flag, bool *nullable,
+			    const char **field_name);
 bool btf_struct_ids_match(struct bpf_verifier_log *log,
 			  const struct btf *btf, u32 id, int off,
 			  const struct btf *need_btf, u32 need_type_id,
@@ -3589,9 +3773,16 @@ int btf_distill_func_proto(struct bpf_verifier_log *log,
 			   const struct btf_type *func_proto,
 			   const char *func_name,
 			   struct btf_func_model *m);
+int btf_distill_native_func_proto(struct bpf_verifier_log *log,
+			   struct btf *btf,
+			   const struct btf_type *func_proto,
+			   const char *func_name,
+			   struct btf_func_model *m, bool trusted_native);
 
 struct bpf_reg_state;
 int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog);
+int btf_argument_result(const struct bpf_prog *prog, const struct btf_type *fn,
+			u32 *argument, s32 *offset, bool *nullable);
 int btf_check_type_match(struct bpf_verifier_log *log, const struct bpf_prog *prog,
 			 struct btf *btf, const struct btf_type *t);
 const char *btf_find_decl_tag_value(const struct btf *btf, const struct btf_type *pt,
@@ -3607,9 +3798,20 @@ const struct bpf_func_proto *bpf_base_func_proto(enum bpf_func_id func_id,
 						 const struct bpf_prog *prog);
 void bpf_task_storage_free(struct task_struct *task);
 void bpf_cgrp_storage_free(struct cgroup *cgroup);
+bool bpf_prog_has_kfunc_call(const struct bpf_prog *prog);
+bool bpf_prog_has_kop_call(const struct bpf_prog *prog);
+int bpf_prog_kop_requirements(const struct bpf_prog *prog,
+			      u64 *capability_mask, u64 *effect_mask);
 const struct btf_func_model *
 bpf_jit_find_kfunc_model(const struct bpf_prog *prog,
 			 const struct bpf_insn *insn);
+int bpf_jit_get_kop_payload(const struct bpf_prog *prog,
+			    const struct bpf_insn *insn,
+			    const struct bpf_kop **kop,
+			    u64 *payload);
+int bpf_jit_get_call_exception(const struct bpf_prog *prog,
+			       const struct bpf_insn *call,
+			       u32 *recovery, u32 *data);
 int bpf_get_kfunc_addr(const struct bpf_prog *prog, u32 func_id,
 		       u16 desc_idx, u8 **func_addr);
 
@@ -3950,6 +4152,23 @@ static inline void bpf_task_storage_free(struct task_struct *task)
 {
 }
 
+static inline bool bpf_prog_has_kfunc_call(const struct bpf_prog *prog)
+{
+	return false;
+}
+
+static inline bool bpf_prog_has_kop_call(const struct bpf_prog *prog)
+{
+	return false;
+}
+
+static inline int
+bpf_prog_kop_requirements(const struct bpf_prog *prog,
+			  u64 *capability_mask, u64 *effect_mask)
+{
+	return -EOPNOTSUPP;
+}
+
 static inline const struct btf_func_model *
 bpf_jit_find_kfunc_model(const struct bpf_prog *prog,
 			 const struct bpf_insn *insn)
@@ -3958,10 +4177,27 @@ bpf_jit_find_kfunc_model(const struct bpf_prog *prog,
 }
 
 static inline int
+bpf_jit_get_kop_payload(const struct bpf_prog *prog,
+			const struct bpf_insn *insn,
+			const struct bpf_kop **kop,
+			u64 *payload)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
 bpf_get_kfunc_addr(const struct bpf_prog *prog, u32 func_id,
 		   u16 desc_idx, u8 **func_addr)
 {
 	return -ENOTSUPP;
+}
+
+static inline int
+bpf_jit_get_call_exception(const struct bpf_prog *prog,
+			   const struct bpf_insn *call,
+			   u32 *recovery, u32 *data)
+{
+	return -ENOENT;
 }
 
 static inline bool unprivileged_ebpf_enabled(void)
@@ -4038,6 +4274,10 @@ void __bpf_free_used_maps(struct bpf_prog_aux *aux,
 
 bool bpf_prog_get_ok(struct bpf_prog *, enum bpf_prog_type *, bool);
 
+int bpf_prog_test_run_syscall(struct bpf_prog *prog,
+			      const union bpf_attr *kattr,
+			      union bpf_attr __user *uattr);
+
 int bpf_prog_offload_compile(struct bpf_prog *prog);
 void bpf_prog_dev_bound_destroy(struct bpf_prog *prog);
 int bpf_prog_offload_info_fill(struct bpf_prog_info *info,
@@ -4065,6 +4305,12 @@ void bpf_offload_dev_netdev_unregister(struct bpf_offload_dev *offdev,
 bool bpf_offload_dev_match(struct bpf_prog *prog, struct net_device *netdev);
 
 void unpriv_ebpf_notify(int new_state);
+
+#ifdef CONFIG_NET
+bool bpf_dev_bound_kfunc_id(u32 btf_id);
+#else
+static inline bool bpf_dev_bound_kfunc_id(u32 btf_id) { return false; }
+#endif
 
 #if defined(CONFIG_NET) && defined(CONFIG_BPF_SYSCALL)
 int bpf_dev_bound_kfunc_check(struct bpf_verifier_log *log,
@@ -4095,10 +4341,6 @@ static inline bool bpf_map_is_offloaded(struct bpf_map *map)
 struct bpf_map *bpf_map_offload_map_alloc(union bpf_attr *attr);
 void bpf_map_offload_map_free(struct bpf_map *map);
 u64 bpf_map_offload_map_mem_usage(const struct bpf_map *map);
-int bpf_prog_test_run_syscall(struct bpf_prog *prog,
-			      const union bpf_attr *kattr,
-			      union bpf_attr __user *uattr);
-
 int sock_map_get_from_fd(const union bpf_attr *attr, struct bpf_prog *prog);
 int sock_map_prog_detach(const union bpf_attr *attr, enum bpf_prog_type ptype);
 int sock_map_update_elem_sys(struct bpf_map *map, void *key, void *value, u64 flags);
@@ -4174,13 +4416,6 @@ static inline void bpf_map_offload_map_free(struct bpf_map *map)
 static inline u64 bpf_map_offload_map_mem_usage(const struct bpf_map *map)
 {
 	return 0;
-}
-
-static inline int bpf_prog_test_run_syscall(struct bpf_prog *prog,
-					    const union bpf_attr *kattr,
-					    union bpf_attr __user *uattr)
-{
-	return -ENOTSUPP;
 }
 
 #ifdef CONFIG_BPF_SYSCALL

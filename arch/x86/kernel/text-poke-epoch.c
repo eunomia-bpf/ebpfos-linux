@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Cold publication with code and data hidden until every CPU resumes. */
+#include <linux/cpu.h>
+#include <linux/export.h>
+#include <linux/memory.h>
+#include <linux/mutex.h>
+#include <linux/stop_machine.h>
+#include <linux/uaccess.h>
+#include <asm/text-patching.h>
+#include <asm/sync_core.h>
+
+struct text_poke_quiescent_transaction {
+	const struct text_poke_pair *pairs;
+	unsigned int count, leader;
+	int (*update)(void *);
+	void (*undo)(void *);
+	void *data;
+	int error, finished;
+};
+
+static int text_poke_quiescent_update(void *opaque)
+{
+	struct text_poke_quiescent_transaction *transaction = opaque;
+	unsigned int i;
+
+	/* stop_machine calls every online CPU only after all have disabled IRQs.
+	 * The non-leaders remain stopped until both data and text are complete.
+	 */
+	if (smp_processor_id() == transaction->leader) {
+		transaction->error = transaction->update(transaction->data);
+		if (transaction->error) {
+			transaction->undo(transaction->data);
+		} else {
+			for (i = 0; i < transaction->count; ++i)
+				text_poke(transaction->pairs[i].addr,
+					  transaction->pairs[i].after,
+					  transaction->pairs[i].length ?: 5);
+		}
+		smp_store_release(&transaction->finished, 1);
+	} else {
+		while (!smp_load_acquire(&transaction->finished))
+			cpu_relax();
+	}
+	/* No IPI is sent while CPUs are stopped. Each CPU serializes its own
+	 * instruction stream before stop_machine permits normal execution.
+	 */
+	sync_core();
+	return transaction->error;
+}
+
+static int text_poke_quiescent_transaction_locked(const struct text_poke_pair *pairs,
+	unsigned int count, int (*update)(void *), void (*undo)(void *), void *data)
+{
+	struct text_poke_quiescent_transaction transaction = {
+		.pairs = pairs, .count = count, .update = update, .undo = undo,
+		.data = data, .leader = cpumask_first(cpu_online_mask),
+	};
+	return stop_machine_cpuslocked(text_poke_quiescent_update, &transaction,
+				      cpu_online_mask);
+}
+
+int smp_text_poke_quiescent_transaction(const struct text_poke_pair *pairs,
+	unsigned int count, int (*update)(void *), void (*undo)(void *), void *data)
+{
+	int error;
+
+	cpus_read_lock();
+	mutex_lock(&text_mutex);
+	error = text_poke_quiescent_transaction_locked(pairs, count, update, undo, data);
+	mutex_unlock(&text_mutex);
+	cpus_read_unlock();
+	return error;
+}
+EXPORT_SYMBOL_GPL(smp_text_poke_quiescent_transaction);

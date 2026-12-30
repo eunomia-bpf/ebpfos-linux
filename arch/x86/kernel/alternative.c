@@ -9,6 +9,7 @@
 #include <linux/cleanup.h>
 #include <linux/kgdb.h>
 #include <linux/mmap_lock.h>
+#include <linux/ebpfos_ptview.h>
 
 #include <asm/text-patching.h>
 #include <asm/insn.h>
@@ -2414,7 +2415,7 @@ static void poke_vmalloc_pages(struct page **pages, void *addr,
 	}
 }
 
-static void *__text_poke(text_poke_f func, void *addr, const void *src, size_t len)
+static void *__text_poke(text_poke_f func, void *addr, const void *src, size_t len, bool stopped)
 {
 	bool cross_page_boundary = offset_in_page(addr) + len > PAGE_SIZE;
 	struct page *pages[2] = {NULL};
@@ -2478,6 +2479,15 @@ static void *__text_poke(text_poke_f func, void *addr, const void *src, size_t l
 
 	kasan_disable_current();
 	func((u8 *)text_poke_mm_addr + offset_in_page(addr), src, len);
+	/* Mirror the Native backing into the selected text views. */
+	{
+		size_t first = min_t(size_t, len, PAGE_SIZE - offset_in_page(addr));
+		void *native = page_address(pages[0]) + offset_in_page(addr);
+		ebpfos_ptview_text_poke((unsigned long)addr, native, first, text_poke_memcpy, stopped);
+		if (len > first)
+			ebpfos_ptview_text_poke((unsigned long)addr + first, page_address(pages[1]),
+					 len - first, text_poke_memcpy, stopped);
+	}
 	kasan_enable_current();
 
 	/*
@@ -2538,7 +2548,7 @@ void *text_poke(void *addr, const void *opcode, size_t len)
 {
 	lockdep_assert_held(&text_mutex);
 
-	return __text_poke(text_poke_memcpy, addr, opcode, len);
+	return __text_poke(text_poke_memcpy, addr, opcode, len, false);
 }
 
 /**
@@ -2557,7 +2567,7 @@ void *text_poke(void *addr, const void *opcode, size_t len)
  */
 void *text_poke_kgdb(void *addr, const void *opcode, size_t len)
 {
-	return __text_poke(text_poke_memcpy, addr, opcode, len);
+	return __text_poke(text_poke_memcpy, addr, opcode, len, true);
 }
 
 void *text_poke_copy_locked(void *addr, const void *opcode, size_t len,
@@ -2575,7 +2585,7 @@ void *text_poke_copy_locked(void *addr, const void *opcode, size_t len,
 
 		s = min_t(size_t, PAGE_SIZE * 2 - offset_in_page(ptr), len - patched);
 
-		__text_poke(text_poke_memcpy, (void *)ptr, opcode + patched, s);
+		__text_poke(text_poke_memcpy, (void *)ptr, opcode + patched, s, false);
 		patched += s;
 	}
 	return addr;
@@ -2625,7 +2635,7 @@ void *text_poke_set(void *addr, int c, size_t len)
 
 		s = min_t(size_t, PAGE_SIZE * 2 - offset_in_page(ptr), len - patched);
 
-		__text_poke(text_poke_memset, (void *)ptr, (void *)&c, s);
+		__text_poke(text_poke_memset, (void *)ptr, (void *)&c, s, false);
 		patched += s;
 	}
 	mutex_unlock(&text_mutex);
@@ -2656,14 +2666,18 @@ struct smp_text_poke_loc {
 	const u8 text[TEXT_POKE_MAX_OPCODE_SIZE];
 	/* see smp_text_poke_batch_finish() */
 	u8 old;
+	s32 previous_disp;
+	u8 previous_opcode;
 };
 
 #define TEXT_POKE_ARRAY_MAX (PAGE_SIZE / sizeof(struct smp_text_poke_loc))
 
+static struct smp_text_poke_loc text_poke_default_vec[TEXT_POKE_ARRAY_MAX];
 static struct smp_text_poke_array {
-	struct smp_text_poke_loc vec[TEXT_POKE_ARRAY_MAX];
+	struct smp_text_poke_loc *vec;
 	int nr_entries;
-} text_poke_array;
+	bool previous;
+} text_poke_array = { .vec = text_poke_default_vec };
 
 static DEFINE_PER_CPU(atomic_t, text_poke_array_refs);
 
@@ -2708,6 +2722,8 @@ noinstr int smp_text_poke_int3_handler(struct pt_regs *regs)
 {
 	struct smp_text_poke_loc *tpl;
 	int ret = 0;
+	u8 opcode;
+	s32 displacement;
 	void *ip;
 
 	if (user_mode(regs))
@@ -2747,8 +2763,18 @@ noinstr int smp_text_poke_int3_handler(struct pt_regs *regs)
 	}
 
 	ip += tpl->len;
+	/* A transaction first traps every site while emulating the old set.
+	 * One publication changes all trapped entries to the new set.
+	 */
+	if (smp_load_acquire(&text_poke_array.previous)) {
+		opcode = tpl->previous_opcode;
+		displacement = tpl->previous_disp;
+	} else {
+		opcode = tpl->opcode;
+		displacement = tpl->disp;
+	}
 
-	switch (tpl->opcode) {
+	switch (opcode) {
 	case INT3_INSN_OPCODE:
 		/*
 		 * Someone poked an explicit INT3, they'll want to handle it,
@@ -2761,16 +2787,16 @@ noinstr int smp_text_poke_int3_handler(struct pt_regs *regs)
 		break;
 
 	case CALL_INSN_OPCODE:
-		int3_emulate_call(regs, (long)ip, (long)ip + tpl->disp);
+		int3_emulate_call(regs, (long)ip, (long)ip + displacement);
 		break;
 
 	case JMP32_INSN_OPCODE:
 	case JMP8_INSN_OPCODE:
-		int3_emulate_jmp(regs, (long)ip + tpl->disp);
+		int3_emulate_jmp(regs, (long)ip + displacement);
 		break;
 
 	case 0x70 ... 0x7f: /* Jcc */
-		int3_emulate_jcc(regs, tpl->opcode & 0xf, (long)ip, tpl->disp);
+		int3_emulate_jcc(regs, opcode & 0xf, (long)ip, displacement);
 		break;
 
 	default:
@@ -2904,6 +2930,9 @@ void smp_text_poke_batch_finish(void)
 		 */
 		perf_event_text_poke(text_poke_addr(&text_poke_array.vec[i]), old, len, new, len);
 	}
+	/* Publish the new set to the INT3 handler before any byte becomes executable. */
+	smp_store_release(&text_poke_array.previous, false);
+
 
 	if (do_sync) {
 		/*
@@ -3141,4 +3170,49 @@ void __ref smp_text_poke_single(void *addr, const void *opcode, size_t len, cons
 {
 	smp_text_poke_batch_add(addr, opcode, len, emulate);
 	smp_text_poke_batch_finish();
+}
+
+/* Decode the restricted, frame-independent instruction set also used by
+ * direct ftrace and static branches. Compare actual bytes separately: a NOP
+ * may have a nonzero, architecturally ignored displacement.
+ */
+static void text_poke_branch(const u8 *bytes, u8 *opcode, s32 *disp)
+{
+	if (bytes[0] == JMP32_INSN_OPCODE || bytes[0] == CALL_INSN_OPCODE) {
+		*opcode = bytes[0];
+		memcpy(disp, bytes + 1, sizeof(*disp));
+		return;
+	}
+	*opcode = JMP32_INSN_OPCODE;
+	*disp = 0;
+}
+
+int smp_text_poke_transaction(const struct text_poke_pair *pairs, unsigned int count)
+{
+	struct smp_text_poke_loc *vector;
+	unsigned int i;
+	if (!count)
+		return 0;
+	vector = kvmalloc_array(count, sizeof(*vector), GFP_KERNEL);
+	if (!vector)
+		return -ENOMEM;
+	/* No fallible operation remains once the first instruction is changed. */
+	for (i = 0; i < count; ++i) {
+		struct smp_text_poke_loc *slot = &vector[i];
+		unsigned long address = (unsigned long)pairs[i].addr;
+		long offset = address - (unsigned long)_stext;
+
+		text_poke_branch(pairs[i].before, &slot->previous_opcode, &slot->previous_disp);
+		text_poke_branch(pairs[i].after, &slot->opcode, &slot->disp);
+		slot->rel_addr = offset;
+		slot->len = 5;
+		memcpy((void *)slot->text, pairs[i].after, 5);
+	}
+	text_poke_array.vec = vector;
+	text_poke_array.nr_entries = count;
+	text_poke_array.previous = true;
+	smp_text_poke_batch_finish();
+	text_poke_array.vec = text_poke_default_vec;
+	kvfree(vector);
+	return 0;
 }

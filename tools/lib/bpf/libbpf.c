@@ -28,6 +28,7 @@
 #include <asm/unistd.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
+#include <linux/kallsyms.h>
 #include <linux/bpf.h>
 #include <linux/btf.h>
 #include <linux/filter.h>
@@ -50,6 +51,7 @@
 #include "libbpf.h"
 #include "bpf.h"
 #include "btf.h"
+#include "native_types.h"
 #include "libbpf_internal.h"
 #include "hashmap.h"
 #include "bpf_gen_internal.h"
@@ -139,6 +141,9 @@ static const char * const attach_type_name[] = {
 	[BPF_TRACE_FENTRY_MULTI]	= "trace_fentry_multi",
 	[BPF_TRACE_FEXIT_MULTI]		= "trace_fexit_multi",
 	[BPF_TRACE_FSESSION_MULTI]	= "trace_fsession_multi",
+	[BPF_TRACE_ENTRY] = "trace_entry",
+	[BPF_CGROUP_ENTRY] = "cgroup_entry",
+	[BPF_KERNEL_RULE] = "kernel_rule",
 };
 
 static const char * const link_type_name[] = {
@@ -158,6 +163,8 @@ static const char * const link_type_name[] = {
 	[BPF_LINK_TYPE_NETKIT]			= "netkit",
 	[BPF_LINK_TYPE_SOCKMAP]			= "sockmap",
 	[BPF_LINK_TYPE_TRACING_MULTI]		= "tracing_multi",
+	[BPF_LINK_TYPE_ENTRY] = "entry",
+	[BPF_LINK_TYPE_KERNEL_RULE] = "kernel_rule",
 };
 
 static const char * const map_type_name[] = {
@@ -197,6 +204,7 @@ static const char * const map_type_name[] = {
 	[BPF_MAP_TYPE_ARENA]			= "arena",
 	[BPF_MAP_TYPE_INSN_ARRAY]		= "insn_array",
 	[BPF_MAP_TYPE_RHASH]			= "rhash",
+	[BPF_MAP_TYPE_OPERATIONS]		= "operations",
 };
 
 static const char * const prog_type_name[] = {
@@ -233,6 +241,8 @@ static const char * const prog_type_name[] = {
 	[BPF_PROG_TYPE_SK_LOOKUP]		= "sk_lookup",
 	[BPF_PROG_TYPE_SYSCALL]			= "syscall",
 	[BPF_PROG_TYPE_NETFILTER]		= "netfilter",
+	[BPF_PROG_TYPE_NATIVE]			= "native",
+	[BPF_PROG_TYPE_KERNEL_RULE] = "kernel_rule",
 };
 
 static int __base_pr(enum libbpf_print_level level, const char *format,
@@ -382,6 +392,7 @@ enum reloc_type {
 struct reloc_desc {
 	enum reloc_type type;
 	int insn_idx;
+	int sym_sec_idx; /* executable section for calls and function addresses */
 	union {
 		const struct bpf_core_relo *core_relo; /* used when type == RELO_CORE */
 		struct {
@@ -477,6 +488,13 @@ struct bpf_program {
 	 * one needs to subtract sec_insn_off; and vice versa.
 	 */
 	struct bpf_insn *insns;
+	/* Pristine link inputs for a callable that is also a program entry.
+	 * Relocating that entry must not change another root's callee input.
+	 * Freed with the other relocation scratch after object preparation.
+	 */
+	struct bpf_insn *subprog_insns;
+	struct reloc_desc *subprog_relocs;
+	int subprog_nr_relocs;
 	/* actual number of instruction in this BPF program's image; for
 	 * entry-point BPF programs this includes the size of main program
 	 * itself plus all the used sub-programs, appended at the end
@@ -517,6 +535,10 @@ struct bpf_program {
 	__u32 line_info_rec_size;
 	__u32 line_info_cnt;
 	__u32 prog_flags;
+	libbpf_prog_prepare_load_fn_t prepare_load_fn;
+	long prepare_load_cookie;
+	const struct bpf_ebpfos_field_access *ebpfos_field_accesses;
+	__u32 ebpfos_field_access_cnt;
 	__u8  hash[SHA256_DIGEST_LENGTH];
 
 	struct bpf_light_subprog *subprogs;
@@ -646,6 +668,7 @@ struct extern_desc {
 	int btf_id;
 	int sec_btf_id;
 	char *name;
+	char *essent_name;
 	bool is_set;
 	bool is_weak;
 	union {
@@ -658,6 +681,7 @@ struct extern_desc {
 		} kcfg;
 		struct {
 			unsigned long long addr;
+			bool source_btf;
 
 			/* target btf_id of the corresponding kernel var. */
 			int kernel_btf_obj_fd;
@@ -731,6 +755,8 @@ enum bpf_object_state {
 };
 
 struct bpf_object {
+	void *native_seqs;
+	size_t native_seqs_size;
 	char name[BPF_OBJ_NAME_LEN];
 	char license[64];
 	__u32 kern_version;
@@ -878,6 +904,8 @@ static void bpf_program__exit(struct bpf_program *prog)
 	zfree(&prog->name);
 	zfree(&prog->sec_name);
 	zfree(&prog->insns);
+	zfree(&prog->subprog_insns);
+	zfree(&prog->subprog_relocs);
 	zfree(&prog->reloc_desc);
 
 	prog->nr_reloc = 0;
@@ -2258,20 +2286,6 @@ static struct extern_desc *find_extern_by_name(const struct bpf_object *obj,
 
 	for (i = 0; i < obj->nr_extern; i++) {
 		if (strcmp(obj->externs[i].name, name) == 0)
-			return &obj->externs[i];
-	}
-	return NULL;
-}
-
-static struct extern_desc *find_extern_by_name_with_len(const struct bpf_object *obj,
-							const void *name, int len)
-{
-	const char *ext_name;
-	int i;
-
-	for (i = 0; i < obj->nr_extern; i++) {
-		ext_name = obj->externs[i].name;
-		if (strlen(ext_name) == len && strncmp(ext_name, name, len) == 0)
 			return &obj->externs[i];
 	}
 	return NULL;
@@ -4157,7 +4171,13 @@ static int bpf_object__elf_collect(struct bpf_object *obj)
 			 (int)sh->sh_link, (unsigned long)sh->sh_flags,
 			 (int)sh->sh_type);
 
-		if (strcmp(name, "license") == 0) {
+		if (strcmp(name, ".bpf.native") == 0) {
+			obj->native_seqs = malloc(data->d_size);
+			if (!obj->native_seqs)
+				return -ENOMEM;
+			memcpy(obj->native_seqs, data->d_buf, data->d_size);
+			obj->native_seqs_size = data->d_size;
+		} else if (strcmp(name, "license") == 0) {
 			err = bpf_object__init_license(obj, data->d_buf, data->d_size);
 			if (err)
 				return err;
@@ -4481,6 +4501,16 @@ static int add_dummy_ksym_var(struct btf *btf)
 	if (sec_btf_id < 0)
 		return 0;
 
+	/* DATASEC bookkeeping needs an int even when the source uses only
+	 * wider values or address-only externs. Add it before borrowing any
+	 * BTF pointers; original extern types are still collected below.
+	 */
+	int_btf_id = find_int_btf_id(btf);
+	if (!int_btf_id)
+		int_btf_id = btf__add_int(btf, "int", sizeof(int), BTF_INT_SIGNED);
+	if (int_btf_id < 0)
+		return int_btf_id;
+
 	sec = btf__type_by_id(btf, sec_btf_id);
 	vs = btf_var_secinfos(sec);
 	for (i = 0; i < btf_vlen(sec); i++, vs++) {
@@ -4495,7 +4525,6 @@ static int add_dummy_ksym_var(struct btf *btf)
 	if (i == btf_vlen(sec))
 		return 0;
 
-	int_btf_id = find_int_btf_id(btf);
 	dummy_var_btf_id = btf__add_var(btf,
 					"dummy_ksym",
 					BTF_VAR_GLOBAL_ALLOCATED,
@@ -4563,6 +4592,15 @@ static int bpf_object__collect_externs(struct bpf_object *obj)
 			return -ENOMEM;
 		ext->sym_idx = i;
 		ext->is_weak = ELF64_ST_BIND(sym->st_info) == STB_WEAK;
+		{
+			size_t ext_essent_len = bpf_core_essential_name_len(ext->name);
+			ext->essent_name = NULL;
+			if (ext_essent_len != strlen(ext->name)) {
+				ext->essent_name = strndup(ext->name, ext_essent_len);
+				if (!ext->essent_name)
+					return -ENOMEM;
+			}
+		}
 
 		ext->sec_btf_id = find_extern_sec_btf_id(obj->btf, ext->btf_id);
 		if (ext->sec_btf_id <= 0) {
@@ -4602,6 +4640,36 @@ static int bpf_object__collect_externs(struct bpf_object *obj)
 		} else if (strcmp(sec_name, KSYMS_SEC) == 0) {
 			ksym_sec = sec;
 			ext->type = EXT_KSYM;
+			/* Generated aliases carry their exact native relocation target.
+			 * This is name relocation only; normal prototype checks remain.
+			 */
+			if (btf_is_func(t) || btf_is_var(t)) {
+				const char *target = NULL;
+				int tag_id;
+
+				for (tag_id = 1; tag_id < btf__type_cnt(obj->btf); tag_id++) {
+					const struct btf_type *tag = btf__type_by_id(obj->btf, tag_id);
+					const char *name;
+
+					if (!btf_is_decl_tag(tag) || tag->type != ext->btf_id ||
+					    btf_decl_tag(tag)->component_idx != -1)
+						continue;
+					name = btf__name_by_offset(obj->btf, tag->name_off);
+					if (strncmp(name, "ksym:name:", 10))
+						continue;
+					target = name + 10;
+				}
+				if (!target && btf_is_var(t)) {
+					free(ext->essent_name);
+					ext->essent_name = NULL;
+				}
+				if (target) {
+					free(ext->essent_name);
+					ext->essent_name = strdup(target);
+					if (!ext->essent_name)
+						return -ENOMEM;
+				}
+			}
 			skip_mods_and_typedefs(obj->btf, t->type,
 					       &ext->ksym.type_id);
 		} else {
@@ -4715,6 +4783,25 @@ static int bpf_object__collect_externs(struct bpf_object *obj)
 			vs->offset = ext->kcfg.data_off;
 		}
 	}
+	/* DATASEC compatibility rewrites VAR types to int. Preserve the original
+	 * address-only role separately, without claiming an int-sized memory view.
+	 * Append after all borrowed BTF pointers above have gone out of use.
+	 */
+	for (i = 0; i < obj->nr_extern; i++) {
+		int id;
+
+		ext = &obj->externs[i];
+		if (ext->type != EXT_KSYM || ext->ksym.type_id)
+			continue;
+		id = btf__add_decl_tag(obj->btf, "ksym:scalar", ext->btf_id, -1);
+		if (id < 0)
+			return id;
+		if (ext->is_weak) {
+			id = btf__add_decl_tag(obj->btf, "ksym:weak", ext->btf_id, -1);
+			if (id < 0)
+				return id;
+		}
+	}
 	return 0;
 }
 
@@ -4777,6 +4864,9 @@ bpf_object__section_to_libbpf_map_type(const struct bpf_object *obj, int shndx)
 		return LIBBPF_MAP_UNSPEC;
 	}
 }
+
+static struct bpf_program *find_prog_by_sec_insn(const struct bpf_object *obj,
+						 size_t sec_idx, size_t insn_idx);
 
 static int bpf_prog_compute_hash(struct bpf_program *prog)
 {
@@ -4867,8 +4957,8 @@ static int bpf_program__record_reloc(struct bpf_program *prog,
 			pr_warn("prog '%s': incorrect bpf_call opcode\n", prog->name);
 			return -LIBBPF_ERRNO__RELOC;
 		}
-		/* text_shndx can be 0, if no default "main" program exists */
-		if (!shdr_idx || shdr_idx != obj->efile.text_shndx) {
+		if (!shdr_idx || !find_prog_by_sec_insn(obj, shdr_idx,
+						      sym->st_value / BPF_INSN_SZ)) {
 			sym_sec_name = elf_sec_name(obj, elf_sec_by_idx(obj, shdr_idx));
 			pr_warn("prog '%s': bad call relo against '%s' in section '%s'\n",
 				prog->name, sym_name, sym_sec_name);
@@ -4880,6 +4970,7 @@ static int bpf_program__record_reloc(struct bpf_program *prog,
 			return -LIBBPF_ERRNO__RELOC;
 		}
 		reloc_desc->type = RELO_CALL;
+		reloc_desc->sym_sec_idx = shdr_idx;
 		reloc_desc->insn_idx = insn_idx;
 		reloc_desc->sym_off = sym->st_value;
 		return 0;
@@ -4892,7 +4983,9 @@ static int bpf_program__record_reloc(struct bpf_program *prog,
 	}
 
 	/* loading subprog addresses */
-	if (sym_is_subprog(sym, obj->efile.text_shndx)) {
+	if (sym_is_subprog(sym, obj->efile.text_shndx) ||
+	    (ELF64_ST_TYPE(sym->st_info) == STT_FUNC &&
+	     find_prog_by_sec_insn(obj, shdr_idx, sym->st_value / BPF_INSN_SZ))) {
 		/* global_func: sym->st_value = offset in the section, insn->imm = 0.
 		 * local_func: sym->st_value = 0, insn->imm = offset in the section.
 		 */
@@ -4903,6 +4996,7 @@ static int bpf_program__record_reloc(struct bpf_program *prog,
 		}
 
 		reloc_desc->type = RELO_SUBPROG_ADDR;
+		reloc_desc->sym_sec_idx = shdr_idx;
 		reloc_desc->insn_idx = insn_idx;
 		reloc_desc->sym_off = sym->st_value;
 		return 0;
@@ -6984,8 +7078,17 @@ bpf_object__relocate_data(struct bpf_object *obj, struct bpf_program *prog)
 					insn[0].imm = ext->ksym.kernel_btf_id;
 					insn[1].imm = ext->ksym.kernel_btf_obj_fd;
 				} else { /* typeless ksyms or unresolved typed ksyms */
-					insn[0].imm = (__u32)ext->ksym.addr;
-					insn[1].imm = ext->ksym.addr >> 32;
+					if (ext->ksym.source_btf ||
+					    (!ext->ksym.type_id && (ext->is_set || ext->is_weak) &&
+					     kernel_supports(obj, ext->is_set ? FEAT_SOURCE_SCALAR_SYMBOL :
+							 FEAT_SOURCE_WEAK_SYMBOL))) {
+						insn[0].src_reg = BPF_PSEUDO_BTF_ID;
+						insn[0].imm = ext->btf_id;
+						insn[1].imm = BPF_BTF_SOURCE;
+					} else {
+						insn[0].imm = (__u32)ext->ksym.addr;
+						insn[1].imm = ext->ksym.addr >> 32;
+					}
 				}
 			}
 			break;
@@ -7346,8 +7449,8 @@ bpf_object__reloc_code(struct bpf_object *obj, struct bpf_program *main_prog,
 			sub_insn_idx = prog->sec_insn_off + insn_idx + insn->imm + 1;
 		}
 
-		/* we enforce that sub-programs should be in .text section */
-		subprog = find_prog_by_sec_insn(obj, obj->efile.text_shndx, sub_insn_idx);
+		subprog = find_prog_by_sec_insn(obj,
+			relo ? relo->sym_sec_idx : prog->sec_idx, sub_insn_idx);
 		if (!subprog) {
 			pr_warn("prog '%s': no .text section found yet sub-program call exists\n",
 				prog->name);
@@ -7364,11 +7467,20 @@ bpf_object__reloc_code(struct bpf_object *obj, struct bpf_program *main_prog,
 		 *   there are no more unprocesses subprograms left to append
 		 *   and relocate.
 		 */
-		if (subprog->sub_insn_off == 0) {
-			err = bpf_object__append_subprog_code(obj, main_prog, subprog);
+		if (subprog->sub_insn_off == 0 && subprog != main_prog) {
+			struct bpf_program source = *subprog;
+
+			if (source.subprog_insns) {
+				source.insns = source.subprog_insns;
+				source.insns_cnt = source.sec_insn_cnt;
+				source.reloc_desc = source.subprog_relocs;
+				source.nr_reloc = source.subprog_nr_relocs;
+			}
+			err = bpf_object__append_subprog_code(obj, main_prog, &source);
 			if (err)
 				return err;
-			err = bpf_object__reloc_code(obj, main_prog, subprog);
+			subprog->sub_insn_off = source.sub_insn_off;
+			err = bpf_object__reloc_code(obj, main_prog, &source);
 			if (err)
 				return err;
 		}
@@ -7553,9 +7665,6 @@ bpf_object__relocate_calls(struct bpf_object *obj, struct bpf_program *prog)
 	 */
 	for (i = 0; i < obj->nr_programs; i++) {
 		subprog = &obj->programs[i];
-		if (!prog_is_subprog(obj, subprog))
-			continue;
-
 		subprog->sub_insn_off = 0;
 	}
 
@@ -7584,6 +7693,9 @@ bpf_object__free_relocs(struct bpf_object *obj)
 		if (prog->load_strategy == BPF_PROG_LOAD_STRATEGY_MANUAL)
 			continue;
 		zfree(&prog->reloc_desc);
+		zfree(&prog->subprog_insns);
+		zfree(&prog->subprog_relocs);
+		prog->subprog_nr_relocs = 0;
 		prog->nr_reloc = 0;
 	}
 }
@@ -8067,6 +8179,27 @@ static int bpf_object__relocate(struct bpf_object *obj, const char *targ_btf_pat
 			if (relo->type == RELO_SUBPROG_ADDR)
 				insn[0].src_reg = BPF_PSEUDO_FUNC;
 		}
+	}
+
+	/* Entry functions may also be direct or address-taken callees. Keep
+	 * their original link inputs before any root appends and relocates code.
+	 */
+	for (i = 0; i < obj->nr_programs; i++) {
+		prog = &obj->programs[i];
+		if (prog_is_subprog(obj, prog))
+			continue;
+		prog->subprog_insns = malloc(prog->sec_insn_cnt * BPF_INSN_SZ);
+		if (!prog->subprog_insns)
+			return -ENOMEM;
+		memcpy(prog->subprog_insns, prog->insns, prog->sec_insn_cnt * BPF_INSN_SZ);
+		if (prog->nr_reloc) {
+			prog->subprog_relocs = malloc(prog->nr_reloc * sizeof(*prog->reloc_desc));
+			if (!prog->subprog_relocs)
+				return -ENOMEM;
+			memcpy(prog->subprog_relocs, prog->reloc_desc,
+			       prog->nr_reloc * sizeof(*prog->reloc_desc));
+		}
+		prog->subprog_nr_relocs = prog->nr_reloc;
 	}
 
 	/* relocate subprogram calls and append used subprograms to main
@@ -8687,6 +8820,29 @@ static int libbpf_prepare_prog_load(struct bpf_program *prog,
 
 static void fixup_verifier_log(struct bpf_program *prog, char *buf, size_t buf_sz);
 
+/* The section belongs to the object, but only programs with a native
+ * marker need it. Include appended subprograms and retain the complete
+ * section for each consumer because marker offsets are object-relative.
+ */
+static void set_prog_native_seqs(const struct bpf_program *prog,
+				 struct bpf_prog_load_opts *attr)
+{
+	const struct bpf_object *obj = prog->obj;
+	size_t i;
+
+	if (!obj->native_seqs_size || attr->native_seqs || attr->native_seqs_size)
+		return;
+	for (i = 0; i < prog->insns_cnt; i++) {
+		const struct bpf_insn *insn = &prog->insns[i];
+
+		if (is_call_insn(insn) && insn->src_reg == BPF_PSEUDO_NATIVE_SEQ) {
+			attr->native_seqs = obj->native_seqs;
+			attr->native_seqs_size = obj->native_seqs_size;
+			return;
+		}
+	}
+}
+
 /*
  * Bind the arena of the object to the program about to be loaded. A program
  * has an arena only when an insn refers to the map, but the kernel can hand
@@ -8768,6 +8924,22 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	__u32 log_level = prog->log_level;
 	int ret, err;
 
+	/* A native program is a descriptor of resident source-built text. Its
+	 * ELF instructions and object-local BTF are not submitted as bytecode.
+	 * The kernel resolves the qualified attach target and retains its code.
+	 */
+	if (prog->type == BPF_PROG_TYPE_NATIVE) {
+		LIBBPF_OPTS(bpf_prog_load_opts, native,
+			.expected_attach_type = prog->expected_attach_type,
+			.attach_btf_obj_fd = prog->attach_btf_obj_fd,
+			.attach_btf_id = prog->attach_btf_id);
+		ret = bpf_prog_load(prog->type, prog->name, NULL, NULL, 0, &native);
+		if (ret < 0)
+			return ret;
+		*prog_fd = ret;
+		return 0;
+	}
+
 	/* Be more helpful by rejecting programs that can't be validated early
 	 * with more meaningful and actionable error message.
 	 */
@@ -8818,6 +8990,8 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	load_attr.entries = prog->entries;
 	load_attr.entry_cnt = prog->entry_cnt;
 	load_attr.entry_rec_size = prog->entry_cnt ? sizeof(*prog->entries) : 0;
+	load_attr.ebpfos_field_accesses = prog->ebpfos_field_accesses;
+	load_attr.ebpfos_field_access_cnt = prog->ebpfos_field_access_cnt;
 	load_attr.fd_array = obj->fd_array;
 	err = bpf_object__bind_arena(obj, prog, &load_attr);
 	if (err)
@@ -8839,6 +9013,14 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		insns_cnt = prog->insns_cnt;
 	}
 
+	if (prog->prepare_load_fn) {
+		err = prog->prepare_load_fn(prog, &load_attr, prog->prepare_load_cookie);
+		if (err)
+			return err;
+		insns = prog->insns;
+		insns_cnt = prog->insns_cnt;
+	}
+
 	if (obj->gen_loader) {
 		/* bpf_object__bind_arena() has set the count, the loader has its own fds */
 		bpf_gen__prog_load(obj->gen_loader, prog->type, prog->name,
@@ -8848,6 +9030,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		return 0;
 	}
 
+	set_prog_native_seqs(prog, &load_attr);
 retry_load:
 	/* if log_level is zero, we don't request logs initially even if
 	 * custom log_buf is specified; if the program load fails, then we'll
@@ -9768,8 +9951,10 @@ typedef int (*kallsyms_cb_t)(unsigned long long sym_addr, char sym_type,
 
 static int libbpf_kallsyms_parse(kallsyms_cb_t cb, void *ctx)
 {
-	char sym_type, sym_name[500];
+	char sym_type, sym_name[500], *line = NULL, *cursor, *end;
 	unsigned long long sym_addr;
+	size_t capacity = 0, length;
+	ssize_t bytes, consumed;
 	int ret, err = 0;
 	FILE *f;
 
@@ -9779,63 +9964,152 @@ static int libbpf_kallsyms_parse(kallsyms_cb_t cb, void *ctx)
 		pr_warn("failed to open /proc/kallsyms: %s\n", errstr(err));
 		return err;
 	}
-
-	while (true) {
-		ret = fscanf(f, "%llx %c %499s%*[^\n]\n",
-			     &sym_addr, &sym_type, sym_name);
-		if (ret == EOF && feof(f))
-			break;
-		if (ret != 3) {
-			pr_warn("failed to read kallsyms entry: %d\n", ret);
-			err = -EINVAL;
-			break;
+	/* Keep each scan fresh for module/JIT lifetimes and later conflicts.
+	 * Buffer physical lines, retaining scanf's numeric conversion and
+	 * whitespace across line boundaries for the remaining fields.
+	 */
+	while ((bytes = getline(&line, &capacity, f)) >= 0) {
+		cursor = line;
+		end = line + bytes;
+		while (cursor < end && isspace((unsigned char)*cursor))
+			cursor++;
+		if (cursor == end)
+			continue;
+		consumed = 0;
+		ret = sscanf(cursor, "%llx%zn", &sym_addr, &consumed);
+		if (ret != 1) {
+			ret = 0;
+			goto invalid;
 		}
-
+		cursor += consumed;
+read_type:
+		while (cursor < end && isspace((unsigned char)*cursor))
+			cursor++;
+		if (cursor == end) {
+			bytes = getline(&line, &capacity, f);
+			if (bytes < 0) {
+				ret = 1;
+				goto invalid;
+			}
+			cursor = line;
+			end = line + bytes;
+			goto read_type;
+		}
+		sym_type = *cursor++;
+read_name:
+		while (cursor < end && isspace((unsigned char)*cursor))
+			cursor++;
+		if (cursor == end) {
+			bytes = getline(&line, &capacity, f);
+			if (bytes < 0) {
+				ret = 2;
+				goto invalid;
+			}
+			cursor = line;
+			end = line + bytes;
+			goto read_name;
+		}
+		length = 0;
+		while (cursor < end && !isspace((unsigned char)*cursor) &&
+		       length < sizeof(sym_name) - 1)
+			sym_name[length++] = *cursor++;
+		sym_name[length] = '\0';
 		err = cb(sym_addr, sym_type, sym_name, ctx);
 		if (err)
 			break;
 	}
-
+	if (bytes < 0 && !feof(f)) {
+		ret = EOF;
+		goto invalid;
+	}
+	goto done;
+invalid:
+	pr_warn("failed to read kallsyms entry: %d\n", ret);
+	err = -EINVAL;
+done:
+	free(line);
 	fclose(f);
 	return err;
+}
+
+struct ksym_extern {
+	const char *name;
+	struct extern_desc *ext;
+};
+
+struct ksym_externs {
+	struct ksym_extern *entries;
+	int count;
+};
+
+static int cmp_ksym_externs(const void *a, const void *b)
+{
+	const struct ksym_extern *left = a, *right = b;
+
+	return strcmp(left->name, right->name);
 }
 
 static int kallsyms_cb(unsigned long long sym_addr, char sym_type,
 		       const char *sym_name, void *ctx)
 {
-	struct bpf_object *obj = ctx;
-	const struct btf_type *t;
-	struct extern_desc *ext;
-	const char *res;
+	struct ksym_externs *index = ctx;
+	int left = 0, right = index->count, i;
 
-	res = strstr(sym_name, ".llvm.");
-	if (sym_type == 'd' && res)
-		ext = find_extern_by_name_with_len(obj, sym_name, res - sym_name);
-	else
-		ext = find_extern_by_name(obj, sym_name);
-	if (!ext || ext->type != EXT_KSYM)
-		return 0;
+	while (left < right) {
+		int middle = left + (right - left) / 2;
 
-	t = btf__type_by_id(obj->btf, ext->btf_id);
-	if (!btf_is_var(t))
-		return 0;
-
-	if (ext->is_set && ext->ksym.addr != sym_addr) {
-		pr_warn("extern (ksym) '%s': resolution is ambiguous: 0x%llx or 0x%llx\n",
-			sym_name, ext->ksym.addr, sym_addr);
-		return -EINVAL;
+		if (strcmp(index->entries[middle].name, sym_name) < 0)
+			left = middle + 1;
+		else
+			right = middle;
 	}
-	if (!ext->is_set) {
-		ext->is_set = true;
-		ext->ksym.addr = sym_addr;
-		pr_debug("extern (ksym) '%s': set to 0x%llx\n", sym_name, sym_addr);
+
+	/* Multiple compiler operands may name the same native address. An alias
+	 * tag gives its exact target; ordinary VARs retain their full spelling.
+	 */
+	for (i = left; i < index->count; i++) {
+		struct extern_desc *ext = index->entries[i].ext;
+
+		if (strcmp(index->entries[i].name, sym_name))
+			break;
+		if (ext->is_set && ext->ksym.addr != sym_addr) {
+			pr_warn("extern (ksym) '%s': resolution is ambiguous: 0x%llx or 0x%llx\n",
+				sym_name, ext->ksym.addr, sym_addr);
+			return -EINVAL;
+		}
+		if (!ext->is_set) {
+			ext->is_set = true;
+			ext->ksym.addr = sym_addr;
+			pr_debug("extern (ksym) '%s': set to 0x%llx\n", sym_name, sym_addr);
+		}
 	}
+
 	return 0;
 }
 
 static int bpf_object__read_kallsyms_file(struct bpf_object *obj)
 {
-	return libbpf_kallsyms_parse(kallsyms_cb, obj);
+	struct ksym_externs index = {};
+	int i, err;
+
+	index.entries = libbpf_reallocarray(NULL, obj->nr_extern, sizeof(*index.entries));
+	if (!index.entries && obj->nr_extern)
+		return -ENOMEM;
+	for (i = 0; i < obj->nr_extern; i++) {
+		struct extern_desc *ext = &obj->externs[i];
+
+		if (ext->type != EXT_KSYM || ext->ksym.source_btf ||
+		    !btf_is_var(btf__type_by_id(obj->btf, ext->btf_id)))
+			continue;
+		index.entries[index.count++] = (struct ksym_extern) {
+			.name = ext->essent_name ?: ext->name,
+			.ext = ext,
+		};
+	}
+	qsort(index.entries, index.count, sizeof(*index.entries), cmp_ksym_externs);
+	err = libbpf_kallsyms_parse(kallsyms_cb, &index);
+	free(index.entries);
+	return err;
 }
 
 static int find_ksym_btf_id(struct bpf_object *obj, const char *ksym_name,
@@ -9872,6 +10146,8 @@ static int find_ksym_btf_id(struct bpf_object *obj, const char *ksym_name,
 	return id;
 }
 
+static bool source_component_calls(struct bpf_object *obj);
+
 static int bpf_object__resolve_ksym_var_btf_id(struct bpf_object *obj,
 					       struct extern_desc *ext)
 {
@@ -9882,8 +10158,17 @@ static int bpf_object__resolve_ksym_var_btf_id(struct bpf_object *obj,
 	struct btf *btf = NULL;
 	int id, err;
 
-	id = find_ksym_btf_id(obj, ext->name, BTF_KIND_VAR, &btf, &mod_btf);
+	id = find_ksym_btf_id(obj, ext->essent_name ?: ext->name, BTF_KIND_VAR, &btf, &mod_btf);
 	if (id < 0) {
+		if (id == -ESRCH && source_component_calls(obj)) {
+			/* Preserve a symbolic operand. The kernel decides whether
+			 * this source namespace is allowed for this program tier.
+			 */
+			ext->is_set = true;
+			ext->ksym.kernel_btf_id = ext->btf_id;
+			ext->ksym.kernel_btf_obj_fd = BPF_BTF_SOURCE;
+			return 0;
+		}
 		if (id == -ESRCH && ext->is_weak)
 			return 0;
 		pr_warn("extern (var ksym) '%s': not found in kernel BTF\n",
@@ -9901,6 +10186,13 @@ static int bpf_object__resolve_ksym_var_btf_id(struct bpf_object *obj,
 
 	err = bpf_core_types_are_compat(obj->btf, local_type_id,
 					btf, targ_type_id);
+	/* The exact matcher also handles a named forward declaration behind a
+	 * pointer. The coarse kind comparison rejects that valid C interface.
+	 */
+	if (!err)
+		err = bpf_core_types_match(obj->btf, local_type_id, btf, targ_type_id);
+	if (!err && btf_native_array_storage_match(obj->btf, local_type_id, btf, targ_type_id))
+		err = 1;
 	if (err <= 0) {
 		const struct btf_type *local_type;
 		const char *targ_name, *local_name;
@@ -9980,6 +10272,45 @@ static int find_kfunc_btf_id(struct bpf_object *obj, const struct extern_desc *e
 	if (!kfunc_id)
 		return -EINVAL;
 	return kfunc_id;
+}
+
+/* Source components call the original C ABI, including public kfuncs whose
+ * BPF API omits implicit arguments. Resolve that ABI before either proof or
+ * trusted preparation. This comparison grants no pointer safety: normal
+ * program loads still pass through the kernel verifier. Aggregate native
+ * ABIs remain with the ordinary matcher.
+ */
+static bool __maybe_unused trusted_native_proto(struct bpf_object *obj,
+			 int local_id, struct btf *kern, int kern_id)
+{
+	struct bpf_program *prog;
+	bool trusted = false;
+
+	bpf_object__for_each_program(prog, obj) {
+		if (!(prog->prog_flags & (BPF_F_TRUSTED_KERNEL | BPF_F_EBPFOS_COMPONENT)))
+			return false;
+		trusted = true;
+	}
+	return trusted && btf_native_scalar_proto_match(obj->btf, local_id, kern, kern_id);
+}
+
+/* Source components retain the compiler's physical call ABI. Kernel BTF
+ * can retain source formals erased by whole-program optimization. Resolve
+ * the actual target and let the kernel check the normal call's arguments;
+ * an earlier libbpf prototype comparison must not suppress that decision.
+ * Trusted loads retain their existing exemption from the safety proof.
+ */
+static bool source_component_calls(struct bpf_object *obj)
+{
+	struct bpf_program *prog;
+	bool found = false;
+
+	bpf_object__for_each_program(prog, obj) {
+		if (!(prog->prog_flags & (BPF_F_TRUSTED_KERNEL | BPF_F_EBPFOS_COMPONENT)))
+			return false;
+		found = true;
+	}
+	return found;
 }
 
 static int bpf_object__resolve_ksym_func_btf_id(struct bpf_object *obj,
@@ -10098,13 +10429,22 @@ static int bpf_object__resolve_externs(struct bpf_object *obj,
 		ext = &obj->externs[i];
 
 		if (ext->type == EXT_KSYM) {
-			if (obj->gen_loader)
+			if (obj->gen_loader) {
 				/* the loader prog resolves it */
 				ext->is_set = true;
-			else if (ext->ksym.type_id)
+			} else if (ext->ksym.type_id) {
 				need_vmlinux_btf = true;
-			else
-				need_kallsyms = true;
+			} else {
+				/* The source operand retains its name and weak role for
+				 * the verifier's kernel symbol lookup. A preliminary
+				 * flat kallsyms scan must not reject core/module aliases.
+				 * Older kernels still need the immediate-address path.
+				 */
+				ext->ksym.source_btf = kernel_supports(obj, ext->is_weak ?
+						FEAT_SOURCE_WEAK_SYMBOL : FEAT_SOURCE_SCALAR_SYMBOL);
+				if (!ext->ksym.source_btf)
+					need_kallsyms = true;
+			}
 			continue;
 		} else if (ext->type == EXT_KCFG) {
 			void *ext_ptr = kcfg_data + ext->kcfg.data_off;
@@ -10180,6 +10520,8 @@ static int bpf_object__resolve_externs(struct bpf_object *obj,
 	for (i = 0; i < obj->nr_extern; i++) {
 		ext = &obj->externs[i];
 
+		if (ext->type == EXT_KSYM && ext->ksym.source_btf)
+			continue;
 		if (!ext->is_set && !ext->is_weak) {
 			pr_warn("extern '%s' (strong): not resolved\n", ext->name);
 			return -ESRCH;
@@ -10932,6 +11274,7 @@ void bpf_object__close(struct bpf_object *obj)
 
 	if (IS_ERR_OR_NULL(obj))
 		return;
+	free(obj->native_seqs);
 
 	/*
 	 * if user called bpf_object__prepare() without ever getting to
@@ -10958,6 +11301,7 @@ void bpf_object__close(struct bpf_object *obj)
 
 	for (i = 0; i < obj->nr_extern; i++)
 		zfree(&obj->externs[i].name);
+		zfree(&obj->externs[i].essent_name);
 
 	zfree(&obj->externs);
 	obj->nr_extern = 0;
@@ -11269,6 +11613,36 @@ int bpf_program__clear_flags(struct bpf_program *prog, __u32 flags)
 	return bpf_program__set_flags(prog, prog->prog_flags & ~flags);
 }
 
+int bpf_program__set_prepare_load_fn(struct bpf_program *prog,
+				    libbpf_prog_prepare_load_fn_t fn, long cookie)
+{
+	prog->prepare_load_fn = fn;
+	prog->prepare_load_cookie = cookie;
+	return 0;
+}
+
+int bpf_program__set_ebpfos_field_accesses(struct bpf_program *prog,
+			const struct bpf_ebpfos_field_access *fields,
+			__u32 count)
+{
+	prog->ebpfos_field_accesses = fields;
+	prog->ebpfos_field_access_cnt = count;
+	return 0;
+}
+
+int bpf_program__set_safety_policy(struct bpf_program *prog, __u32 policy)
+{
+	if (prog->obj->state >= OBJ_LOADED)
+		return libbpf_err(-EBUSY);
+	if (policy == BPF_POLICY_SAFE)
+		prog->prog_flags |= BPF_F_SAFETY_POLICY;
+	else if (policy == BPF_POLICY_LIVEPATCH)
+		prog->prog_flags &= ~BPF_F_SAFETY_POLICY;
+	else
+		return libbpf_err(-EINVAL);
+	return 0;
+}
+
 __u32 bpf_program__log_level(const struct bpf_program *prog)
 {
 	return prog->log_level;
@@ -11349,6 +11723,10 @@ int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts
 		return libbpf_err(-EINVAL);
 
 	obj = prog->obj;
+	if (OPTS_GET(opts, native_seqs, NULL) || OPTS_GET(opts, native_seqs_size, 0)) {
+		attr.native_seqs = OPTS_GET(opts, native_seqs, NULL) ?: obj->native_seqs;
+		attr.native_seqs_size = OPTS_GET(opts, native_seqs_size, 0) ?: obj->native_seqs_size;
+	}
 	if (obj->state < OBJ_PREPARED)
 		return libbpf_err(-EINVAL);
 
@@ -11426,6 +11804,12 @@ int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts
 			return libbpf_err(err);
 	}
 
+	if (prog->prepare_load_fn) {
+		err = prog->prepare_load_fn(prog, &attr, prog->prepare_load_cookie);
+		if (err)
+			return libbpf_err(err);
+	}
+
 	/* Re-apply caller overrides for output fields */
 	if (OPTS_GET(opts, expected_attach_type, 0))
 		attr.expected_attach_type = OPTS_GET(opts, expected_attach_type, 0);
@@ -11439,6 +11823,7 @@ int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts
 	 * for RODATA maps here to avoid mutating the object's state. Callers can bind the
 	 * required maps themselves using bpf_prog_bind_map().
 	 */
+	set_prog_native_seqs(prog, &attr);
 	fd = bpf_prog_load(prog->type, prog->name, obj->license, prog->insns, prog->insns_cnt,
 			   &attr);
 
@@ -11534,6 +11919,12 @@ static const struct bpf_sec_def section_defs[] = {
 	SEC_DEF("iter+",		TRACING, BPF_TRACE_ITER, SEC_ATTACH_BTF, attach_iter),
 	SEC_DEF("iter.s+",		TRACING, BPF_TRACE_ITER, SEC_ATTACH_BTF | SEC_SLEEPABLE, attach_iter),
 	SEC_DEF("syscall",		SYSCALL, 0, SEC_SLEEPABLE),
+	/* Native function programs use their own BTF entry prototype. Preserve
+	 * the recorded sleepable context through the standard load preparation.
+	 */
+	SEC_DEF("component/",		TRACING, BPF_TRACE_REPLACE, 0),
+	SEC_DEF("component.s/",		TRACING, BPF_TRACE_REPLACE, SEC_SLEEPABLE),
+	SEC_DEF("kernel_rule", KERNEL_RULE, BPF_KERNEL_RULE, SEC_NONE),
 	SEC_DEF("xdp.frags/devmap",	XDP, BPF_XDP_DEVMAP, SEC_XDP_FRAGS),
 	SEC_DEF("xdp/devmap",		XDP, BPF_XDP_DEVMAP, SEC_ATTACHABLE),
 	SEC_DEF("xdp.frags/cpumap",	XDP, BPF_XDP_CPUMAP, SEC_XDP_FRAGS),
@@ -16208,7 +16599,17 @@ int bpf_program__set_attach_target(struct bpf_program *prog,
 		err = find_kernel_btf_id(prog->obj, attach_func_name,
 					 prog->expected_attach_type,
 					 &btf_obj_fd, &btf_id);
-		if (err)
+		/* A compiled source member need not have a resident native entry
+		 * (init code and generated members are ordinary examples). Keep its
+		 * native program context and let BPF_PROG_LOAD decide the tier.
+		 * A live attachment still requires its actual target.
+		 */
+		if (err == -ESRCH && prog->type == BPF_PROG_TYPE_TRACING &&
+		    prog->expected_attach_type == BPF_TRACE_REPLACE &&
+		    (prog->prog_flags & BPF_F_EBPFOS_COMPONENT)) {
+			btf_obj_fd = 0;
+			btf_id = 0;
+		} else if (err)
 			return libbpf_err(err);
 	}
 

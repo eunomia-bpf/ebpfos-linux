@@ -464,6 +464,7 @@ LIBBPF_1.8.0 {
 		bpf_program__attach_tracing_multi;
 		bpf_program__clear_flags;
 		bpf_program__clone;
+<<<<<<< ours-7.5
 		btf__add_loc_param;
 		btf__add_loc_param_value;
 		btf__add_loc_proto;
@@ -471,6 +472,11 @@ LIBBPF_1.8.0 {
 		btf__add_locsec;
 		btf__add_locsec_loc;
 		btf__find_by_name_kind_own;
+=======
+		bpf_program__set_prepare_load_fn;
+		bpf_program__set_ebpfos_field_accesses;
+		bpf_program__set_safety_policy;
+>>>>>>> theirs-ebpfos
 		btf__new_empty_opts;
 } LIBBPF_1.7.0;
 

@@ -83,7 +83,16 @@ gen_btf_data()
 			${objtree}/arch/${SRCARCH}/net/built-in.a > ${fmodret_deny}
 	fi
 
-	${RESOLVE_BTFIDS} ${RESOLVE_BTFIDS_FLAGS}	\
+	percpu_layout=""
+	native_set=""
+	if [ -z "${BTF_BASE}" ] && is_enabled CONFIG_EBPFOS; then
+		native_set="--native-set"
+	fi
+	if [ "${VMLINUX_PERCPU_LAYOUT:-1}" = 1 ] && [ -z "${BTF_BASE}" ] && is_enabled CONFIG_EBPFOS_BUILD &&
+	   is_enabled CONFIG_X86_64; then
+		percpu_layout="--percpu-layout __percpu_area"
+	fi
+	${RESOLVE_BTFIDS} ${RESOLVE_BTFIDS_FLAGS} ${percpu_layout} ${native_set}	\
 		${BTF_BASE:+--btf_base ${BTF_BASE}}	\
 		${fmodret_deny:+--fmodret_deny ${fmodret_deny}}	\
 		${inline}				\
@@ -98,7 +107,7 @@ gen_btf_o()
 	# SHF_ALLOC because .BTF will be part of the vmlinux image. --strip-all
 	# deletes all symbols including __start_BTF and __stop_BTF, which will
 	# be redefined in the linker script.
-	echo "" | ${CC} ${CLANG_FLAGS} ${KBUILD_CPPFLAGS} ${KBUILD_CFLAGS} -fno-lto -c -x c -o ${btf_data} -
+	${CC} ${CLANG_FLAGS} ${KBUILD_CPPFLAGS} ${KBUILD_CFLAGS} -fno-lto -c -x c -o ${btf_data} /dev/null
 	${OBJCOPY} --add-section .BTF=${ELF_FILE}.BTF \
 		--set-section-flags .BTF=alloc,readonly ${btf_data}
 	ONLY_SEC="--only-section=.BTF"

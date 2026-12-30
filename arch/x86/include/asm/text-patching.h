@@ -45,6 +45,28 @@ bool smp_text_poke_batch_try_add(void *addr, const void *opcode, size_t len, con
 extern void smp_text_poke_batch_add(void *addr, const void *opcode, size_t len, const void *emulate);
 extern void smp_text_poke_batch_finish(void);
 
+/* An all-or-nothing change of five-byte direct branches/NOPs. Callers hold
+ * text_mutex and retain both destinations for calls already in progress.
+ */
+struct text_poke_pair {
+	void *addr;
+	u8 before[5], after[5];
+	/* Zero retains the five-byte branch/NOP interface. Stopped caller
+	 * updates publish only the decoded one- or four-byte displacement. */
+	u8 length;
+};
+extern int smp_text_poke_transaction(const struct text_poke_pair *pairs, unsigned int count);
+
+/* Cold code/data transaction. Acquires cpus_read_lock before text_mutex;
+ * the caller holds neither, excludes NMI/MCE users, and retains every object.
+ * update runs with all CPUs stopped and IRQs disabled; it must establish
+ * quiescence before changing data. On error, undo restores any data it wrote.
+ * Neither callback may sleep, allocate, or depend on another stopped CPU.
+ * This primitive does not discover users or establish migration correctness.
+ */
+extern int smp_text_poke_quiescent_transaction(const struct text_poke_pair *pairs,
+	unsigned int count, int (*update)(void *), void (*undo)(void *), void *data);
+
 #define INT3_INSN_SIZE		1
 #define INT3_INSN_OPCODE	0xCC
 

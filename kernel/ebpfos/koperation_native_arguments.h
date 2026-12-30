@@ -1,0 +1,52 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include "koperation_native_arguments.generated.h"
+
+#define EBPFOS_NATIVE_ARGUMENT_ROWS(X) \
+ X(native_argument6, NATIVE_ARGUMENT6, 0)
+
+/* Snapshot the sixth x86 C argument as an unknown scalar, without a pointer
+ * capability. The compiler captures it before any source call. The x86 JIT
+ * must retain the native argument register: private stacks use R9 instead.
+ */
+__bpf_kfunc_start_defs();
+#define EBPFOS_NATIVE_ARGUMENT_DECL(name, upper, value) \
+__bpf_kfunc u64 bpf_ebpfos_x86_##name(void) { return (u64)(value); } \
+__bpf_kfunc __attribute__((btf_decl_tag("bpf_kop_payload_id:0"))) u64 bpf_ebpfos_kop_##name(void) { return 0; }
+EBPFOS_NATIVE_ARGUMENT_ROWS(EBPFOS_NATIVE_ARGUMENT_DECL)
+#undef EBPFOS_NATIVE_ARGUMENT_DECL
+__bpf_kfunc_end_defs();
+
+#define EBPFOS_NATIVE_ARGUMENT_DEFINE(name, upper, value) \
+BTF_KFUNCS_START(ebpfos_kprog_##name##_ids) \
+BTF_ID_FLAGS(func, bpf_ebpfos_kop_##name) \
+BTF_KFUNCS_END(ebpfos_kprog_##name##_ids) \
+BTF_KFUNCS_START(ebpfos_kprog_##name##_service_ids) \
+BTF_ID_FLAGS(func, bpf_ebpfos_x86_##name) \
+BTF_KFUNCS_END(ebpfos_kprog_##name##_service_ids) \
+static bool ebpfos_kop_##name##_payload(u64 payload) \
+{ return ebpfos_kprog_##name##_ids.cnt == 1 && \
+ ebpfos_kprog_##name##_service_ids.cnt == 1 && \
+ payload == ebpfos_kprog_##name##_ids.pairs[0].id; } \
+static int ebpfos_kop_##name##_instantiate(u64 payload, struct bpf_insn *insns) \
+{ \
+ insns[0] = (struct bpf_insn) { .code = BPF_JMP | BPF_CALL, \
+  .src_reg = BPF_PSEUDO_KFUNC_CALL, .imm = ebpfos_kprog_##name##_service_ids.pairs[0].id }; \
+ return 1; \
+} \
+static struct bpf_kop ebpfos_kop_##name; \
+static int ebpfos_kop_##name##_emit_x86(u8 *image, u32 *offset, bool emit, \
+ u64 payload, const struct bpf_prog *prog, const u8 *final_ip) \
+{ \
+ static const u8 native[] = EBPFOS_KOP_##upper##_NATIVE_BYTES; \
+ if (emit) memcpy(image + *offset, native, sizeof(native)); \
+ *offset += sizeof(native); return sizeof(native); \
+} \
+static struct bpf_kop ebpfos_kop_##name = { .max_insn_cnt = 1, .max_emit_bytes = 8, \
+ .instantiate_insn = ebpfos_kop_##name##_instantiate, .emit_x86 = ebpfos_kop_##name##_emit_x86, }; \
+static const struct bpf_kop * const ebpfos_kprog_##name##_descs[] = { &ebpfos_kop_##name }; \
+static const struct btf_kfunc_id_set ebpfos_kprog_##name##_set = { \
+ .set = &ebpfos_kprog_##name##_ids, .kop_descs = ebpfos_kprog_##name##_descs }; \
+static const struct btf_kfunc_id_set ebpfos_kprog_##name##_service_set = { \
+ .set = &ebpfos_kprog_##name##_service_ids };
+EBPFOS_NATIVE_ARGUMENT_ROWS(EBPFOS_NATIVE_ARGUMENT_DEFINE)
+#undef EBPFOS_NATIVE_ARGUMENT_DEFINE

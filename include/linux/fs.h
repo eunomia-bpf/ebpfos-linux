@@ -3,6 +3,7 @@
 #define _LINUX_FS_H
 
 #include <linux/fs/super.h>
+#include <linux/ebpfos_file_view.h>
 #include <linux/vfsdebug.h>
 #include <linux/linkage.h>
 #include <linux/wait_bit.h>
@@ -875,6 +876,9 @@ struct inode {
 #endif
 
 	void			*i_private; /* fs or device private pointer */
+#if defined(CONFIG_EBPFOS) && defined(CONFIG_X86_64)
+	struct ebpfos_operations_owner *ebpfos_operations;
+#endif
 } __randomize_layout;
 
 /*
@@ -1299,6 +1303,10 @@ struct file {
 	};
 	file_ref_t			f_ref;
 	/* --- 176 bytes, 16 bytes left before cacheline 3 (192 bytes) --- */
+#ifdef CONFIG_EBPFOS_ENTRY_LINK
+	struct ebpfos_operations *ebpfos_operations;
+#endif
+	/* --- cacheline 3 boundary (192 bytes) --- */
 } __randomize_layout
   __attribute__((aligned(4)));	/* lest something weird decides that 2 is OK */
 
@@ -2411,6 +2419,7 @@ struct super_block *sget_dev(struct fs_context *fc, dev_t dev);
 		struct file *__file = (f); \
 		fops_put(__file->f_op); \
 		BUG_ON(!(__file->f_op = (fops))); \
+		ebpfos_file_view_open(__file); \
 	} while(0)
 
 extern int register_filesystem(struct file_system_type *);

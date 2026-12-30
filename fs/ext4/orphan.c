@@ -10,8 +10,6 @@
 #include "ext4.h"
 #include "ext4_jbd2.h"
 
-#define EXT4_MAX_ORPHAN_FILE_BLOCKS 512
-
 static int ext4_orphan_file_add(handle_t *handle, struct inode *inode)
 {
 	int i, j, start;
@@ -515,14 +513,17 @@ EXPORT_SYMBOL_FOR_EXT4_TEST(ext4_orphan_cleanup);
 
 void ext4_release_orphan_info(struct super_block *sb)
 {
-	int i;
 	struct ext4_orphan_info *oi = &EXT4_SB(sb)->s_orphan_info;
+	int blocks = oi->of_blocks;
+	int i;
 
-	if (!oi->of_blocks)
+	if (!blocks)
 		return;
-	for (i = 0; i < oi->of_blocks; i++)
+	oi->of_blocks = 0;
+	for (i = 0; i < blocks; i++)
 		brelse(oi->of_binfo[i].ob_bh);
 	kvfree(oi->of_binfo);
+	oi->of_binfo = NULL;
 }
 EXPORT_SYMBOL_FOR_EXT4_TEST(ext4_release_orphan_info);
 
@@ -578,7 +579,7 @@ int ext4_init_orphan_info(struct super_block *sb)
 {
 	struct ext4_orphan_info *oi = &EXT4_SB(sb)->s_orphan_info;
 	struct inode *inode;
-	int i, j;
+	int i, j, blocks;
 	int ret;
 	int free;
 	int loaded = 0;
@@ -612,14 +613,14 @@ int ext4_init_orphan_info(struct super_block *sb)
 		ret = -EFSCORRUPTED;
 		goto out_put;
 	}
-	oi->of_blocks = inode->i_size >> sb->s_blocksize_bits;
+	blocks = inode->i_size >> sb->s_blocksize_bits;
 	oi->of_csum_seed = EXT4_I(inode)->i_csum_seed;
-	oi->of_binfo = kvmalloc_objs(struct ext4_orphan_block, oi->of_blocks);
+	oi->of_binfo = kvmalloc_objs(struct ext4_orphan_block, blocks);
 	if (!oi->of_binfo) {
 		ret = -ENOMEM;
 		goto out_put;
 	}
-	for (i = 0; i < oi->of_blocks; i++) {
+	for (i = 0; i < blocks; i++) {
 		oi->of_binfo[i].ob_bh = ext4_bread(NULL, inode, i, 0);
 		if (IS_ERR(oi->of_binfo[i].ob_bh)) {
 			ret = PTR_ERR(oi->of_binfo[i].ob_bh);
@@ -649,6 +650,8 @@ int ext4_init_orphan_info(struct super_block *sb)
 				free++;
 		atomic_set(&oi->of_binfo[i].ob_free_entries, free);
 	}
+	/* A positive count denotes a fully initialized array. */
+	oi->of_blocks = blocks;
 	iput(inode);
 	return 0;
 out_free:
@@ -657,6 +660,7 @@ out_free:
 		brelse(oi->of_binfo[loaded].ob_bh);
 	}
 	kvfree(oi->of_binfo);
+	oi->of_binfo = NULL;
 out_put:
 	iput(inode);
 	return ret;

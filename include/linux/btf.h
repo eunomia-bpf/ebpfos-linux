@@ -83,6 +83,7 @@
 #define KF_SPINLOCK_SAFE (1 << 17) /* kfunc is allowed inside bpf_spin_lock-ed region */
 #define KF_PERFMON      (1 << 18) /* kfunc requires CAP_PERFMON */
 #define KF_ITER_RET_INDEPENDENT (1 << 19) /* next result outlives the current element */
+#define KF_NORETURN     (1 << 17) /* kfunc terminates the current program path */
 
 /*
  * Tag marking a kernel function as a kfunc. This is meant to minimize the
@@ -118,6 +119,7 @@ struct btf_type;
 union bpf_attr;
 struct btf_show;
 struct btf_id_set;
+struct bpf_kop;
 struct bpf_prog;
 
 #define BTF_LINK_SHA256_LEN	32
@@ -139,6 +141,7 @@ struct btf_kfunc_id_set {
 	struct module *owner;
 	struct btf_id_set8 *set;
 	btf_kfunc_filter_t filter;
+	const struct bpf_kop * const *kop_descs;
 };
 
 struct btf_id_dtor_kfunc {
@@ -193,6 +196,16 @@ int btf_get_info_by_fd(const struct btf *btf,
 const struct btf_type *btf_type_id_size(const struct btf *btf,
 					u32 *type_id,
 					u32 *ret_size);
+bool btf_type_is_scalar_region(const struct btf *btf, u32 type_id,
+			      u32 off, u32 size);
+bool btf_writable_scalar_region(const struct btf *btf, u32 type_id,
+				u32 off, u32 size, bool *has_bool);
+bool btf_writable_scalar_field(const struct btf *btf, u32 type_id,
+			       u32 off, u32 size);
+bool btf_writable_pointer_slot(const struct btf *btf, u32 type_id, u32 off);
+bool btf_int_word_field(const struct btf *btf, u32 type_id, u32 off, u32 size);
+bool btf_same_scalar_layout(const struct btf *left, u32 left_id,
+			    const struct btf *right, u32 right_id);
 
 /*
  * Options to control show behaviour.
@@ -617,6 +630,7 @@ int btf_field_iter_init(struct btf_field_iter *it, struct btf_type *t,
 __u32 *btf_field_iter_next(struct btf_field_iter *it);
 
 const char *btf_name_by_offset(const struct btf *btf, u32 offset);
+size_t bpf_core_essential_name_len(const char *name);
 const char *btf_str_by_offset(const struct btf *btf, u32 offset);
 struct btf *btf_parse_vmlinux(void);
 struct btf *bpf_prog_get_target_btf(const struct bpf_prog *prog);
@@ -624,6 +638,10 @@ u32 *btf_kfunc_flags(const struct btf *btf, u32 kfunc_btf_id, const struct bpf_p
 int btf_kfunc_check_flag(const struct btf *btf, u32 kfunc_btf_id, u32 flag);
 bool btf_kfunc_is_allowed(const struct btf *btf, u32 kfunc_btf_id, const struct bpf_prog *prog);
 s32 btf_find_release_kfunc(const struct btf *btf, u32 btf_id, const struct bpf_prog *prog);
+int btf_native_func_proto_id(const struct btf *btf, u32 func_id,
+			     const struct bpf_prog *prog);
+bool btf_kfunc_is_allowed(const struct btf *btf, u32 kfunc_btf_id, const struct bpf_prog *prog);
+bool btf_kfunc_is_registered(const struct btf *btf, u32 kfunc_btf_id);
 u32 *btf_kfunc_is_modify_return(const struct btf *btf, u32 kfunc_btf_id,
 				const struct bpf_prog *prog);
 int register_btf_kfunc_id_set(enum bpf_prog_type prog_type,

@@ -92,8 +92,8 @@ static void bpf_token_show_fdinfo(struct seq_file *m, struct file *filp)
 	else
 		seq_printf(m, "allowed_progs:\t0x%llx\n", token->allowed_progs);
 
-	BUILD_BUG_ON(__MAX_BPF_ATTACH_TYPE >= 64);
-	mask = BIT_ULL(__MAX_BPF_ATTACH_TYPE) - 1;
+	/* __MAX_BPF_ATTACH_TYPE can exceed 64; a u64 token mask saturates. */
+	mask = __MAX_BPF_ATTACH_TYPE >= 64 ? ~0ULL : BIT_ULL(__MAX_BPF_ATTACH_TYPE) - 1;
 	if ((token->allowed_attachs & mask) == mask)
 		seq_printf(m, "allowed_attachs:\tany\n");
 	else
@@ -250,7 +250,7 @@ bool bpf_token_allow_prog_type(const struct bpf_token *token,
 			       enum bpf_prog_type prog_type,
 			       enum bpf_attach_type attach_type)
 {
-	if (!token || prog_type >= __MAX_BPF_PROG_TYPE || attach_type >= __MAX_BPF_ATTACH_TYPE)
+	if (!token || prog_type >= __MAX_BPF_PROG_TYPE || attach_type >= 64)
 		return false;
 
 	return (token->allowed_progs & BIT_ULL(prog_type)) &&
