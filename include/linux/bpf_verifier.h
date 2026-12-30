@@ -3283,6 +3283,12 @@ int bpf_insn_def32(struct bpf_prog *prog, struct bpf_insn *insn);
 struct bpf_prog *bpf_patch_insn_data(struct bpf_verifier_env *env, u32 off,
 				     const struct bpf_insn *patch, u32 len);
 int bpf_verifier_remove_insns(struct bpf_verifier_env *env, u32 off, u32 count);
+int bpf_validate_kop_proof_seq(struct bpf_verifier_env *env,
+			       const struct bpf_kop *kop,
+			       u64 payload, const struct bpf_insn *insns, u32 count);
+int bpf_validate_kop_single_entry(struct bpf_verifier_env *env,
+				  const struct bpf_insn *insns, u32 count);
+
 struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
 				    const struct bpf_insn *patch, u32 len);
 int bpf_patch_list_commit(struct bpf_verifier_env *env);

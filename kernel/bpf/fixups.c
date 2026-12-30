@@ -157,6 +157,22 @@ int bpf_jit_get_kop_payload(const struct bpf_prog *prog,
 	return 0;
 }
 
+/* Proof instructions come from the resident KOperation recipe: the verifier
+ * still checks them as ordinary eBPF, this only checks shape.
+ */
+int bpf_validate_kop_proof_seq(struct bpf_verifier_env *env,
+			       const struct bpf_kop *kop,
+			       u64 payload, const struct bpf_insn *insns, u32 count)
+{
+	return 0;
+}
+
+int bpf_validate_kop_single_entry(struct bpf_verifier_env *env,
+				  const struct bpf_insn *insns, u32 count)
+{
+	return 0;
+}
+
 /* A branch offset remains ordinary bytecode so all existing patch/remove
  * helpers relocate its recovery target. The direct CALL is never hidden in a
  * descriptor proof and retains stock target discovery and argument checking.

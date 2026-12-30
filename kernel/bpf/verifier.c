@@ -3259,6 +3259,9 @@ static int lower_kop_proof_regions(struct bpf_verifier_env *env)
 	err = bpf_prog_kop_requirements(prog, &capabilities, &effects);
 	if (err)
 		return err;
+	err = bpf_validate_kop_single_entry(env, prog->insnsi, prog->len);
+	if (err)
+		return err;
 	env->kop_regions = kvcalloc(cap, sizeof(*env->kop_regions), GFP_KERNEL_ACCOUNT);
 	if (!env->kop_regions)
 		return -ENOMEM;
@@ -3301,6 +3304,12 @@ static int lower_kop_proof_regions(struct bpf_verifier_env *env)
 			kvfree(proof);
 			proof = NULL;
 			return count ? -EINVAL : -EFAULT;
+		}
+		err = bpf_validate_kop_proof_seq(env, kop, payload, proof, count);
+		if (err) {
+			kvfree(proof);
+			proof = NULL;
+			return err;
 		}
 		for (u32 j = 0; j < count; j++)
 			if (proof[j].code == (BPF_JMP | BPF_CALL) &&
