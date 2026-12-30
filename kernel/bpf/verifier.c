@@ -24808,6 +24808,9 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 		s->ptr = (void *)lock;
 		s->lock_off = lock_off;
 		s->lock_frameno = env->cur_state->curframe;
+		env->cur_state->active_locks++;
+		env->cur_state->active_lock_id = lock_id;
+		env->cur_state->active_lock_ptr = (void *)lock;
 		return 0;
 	}
 	if (unlock) {
@@ -24820,7 +24823,13 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 				name);
 			return -EINVAL;
 		}
+		if (env->cur_state->refs[held - env->cur_state->refs].lock_frameno !=
+		    env->cur_state->curframe) {
+			verbose(env, "safe policy: %s releases an inherited native lock\n", name);
+			return -EINVAL;
+		}
 		release_reference_state(env->cur_state, held - env->cur_state->refs);
+		env->cur_state->active_locks--;
 		return 0;
 	}
 
