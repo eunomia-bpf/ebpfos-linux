@@ -1386,6 +1386,7 @@ struct bpf_insn_aux_data {
 	u32 jump_target:1;
 	/* validated KOp CALL exception branch / terminal proof insn */
 	u32 kop_call_fault_branch:1;
+	u32 returns_two_regs:1;
 	u32 is_noreturn:1;
 	u16 kop_helper_preserve_mask;
 	s8 kop_preempt_delta;

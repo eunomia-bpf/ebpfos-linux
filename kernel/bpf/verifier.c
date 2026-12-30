@@ -476,6 +476,9 @@ static u32 ret_regs_cnt(u32 size)
 
 /* Registers holding a function return value, in order. See ret_regs_cnt(). */
 static const int ret_regs[] = { BPF_REG_0, BPF_REG_2 };
+static int native_prototype_record_result(struct bpf_verifier_env *env,
+					 struct btf *btf, const struct btf_type *proto,
+					 bool buffer);
 
 static int bpf_compute_subprog_ret_regs(struct bpf_verifier_env *env)
 {
@@ -17285,7 +17288,14 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 				btf_name_by_offset(desc_btf, t->name_off), member_note);
 			return -EINVAL;
 		}
-		ret_nregs = mark_kfunc_ret_regs(env, regs, t->size);
+		if (env->subprog_info[cur_func(env)->subprogno].native_frame) {
+			err = native_prototype_record_result(env, desc_btf,
+							   meta.func_proto, false);
+			if (err)
+				return err;
+		} else {
+			ret_nregs = mark_kfunc_ret_regs(env, regs, t->size);
+		}
 	} else if (btf_type_is_ptr(t)) {
 		ptr_type = btf_type_skip_modifiers(desc_btf, t->type, &ptr_type_id);
 		err = check_special_kfunc(env, &meta, regs, ptr_type, desc_btf);
@@ -24495,6 +24505,67 @@ static int check_arena_stack(struct bpf_verifier_env *env)
 		return -EINVAL;
 	}
 	return bpf_arena_stack_init(env->prog->aux->arena);
+}
+
+/* Native struct returns in registers: R0 is the first result word and R3 the
+ * second one (RDX). A hidden buffer result keeps its caller-provided pointer.
+ */
+static int native_prototype_record_result(struct bpf_verifier_env *env,
+					 struct btf *btf, const struct btf_type *proto,
+					 bool buffer)
+{
+	struct bpf_native_abi abi;
+	const struct btf_type *type = btf_type_skip_modifiers(btf, proto->type, NULL);
+	u32 physical = 0;
+	int err;
+
+	err = bpf_native_abi_plan(btf, proto, &abi, env->prog->aux->trusted_kernel);
+	if (err)
+		return err;
+	if (buffer) {
+		u32 off;
+
+		for (off = 0; off < type->size; off += BPF_REG_SIZE) {
+			u32 pointer = 0;
+
+			if (!(off % 8) &&
+			    !btf_native_pointer_word(btf, proto->type, off, &pointer) &&
+			    pointer)
+				/* The pointer word is returned in the hidden
+				 * buffer: the caller must prove its own read.
+				 */
+				;
+			cur_regs(env)[BPF_REG_1].var_off.mask = 0;
+		}
+		return 0;
+	}
+	for (u32 offset = 0; offset < type->size;) {
+		u32 pointer = 0, regno;
+
+		if (!(offset % 8)) {
+			err = btf_native_pointer_word(btf, proto->type, offset, &pointer);
+			if (err)
+				return err;
+		}
+		if (!(abi.result_word_mask & BIT(offset / 8))) {
+			offset += 8;
+			continue;
+		}
+		regno = physical++ ? BPF_REG_3 : BPF_REG_0;
+		mark_reg_unknown(env, cur_regs(env), regno);
+		if (pointer) {
+			/* The pointer word has no lifetime; the caller must
+			 * check it before a dereference.
+			 */
+			cur_regs(env)[regno].type = PTR_TO_BTF_ID | PTR_UNTRUSTED | PTR_MAYBE_NULL;
+			cur_regs(env)[regno].btf = btf;
+			cur_regs(env)[regno].btf_id = pointer;
+		}
+		offset += 8;
+	}
+	if (abi.result_words == 2)
+		cur_aux(env)->returns_two_regs = true;
+	return 0;
 }
 
 /* A policy path names one owner. A request cannot choose between
