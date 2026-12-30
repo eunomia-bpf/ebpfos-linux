@@ -126,6 +126,8 @@ bpf_jit_find_kfunc_model(const struct bpf_prog *prog,
 		return NULL;
 
 	res = &tab->descs[(u16)insn->off];
+	if (res->kop)
+		return NULL;
 	if (bpf_jit_supports_far_kfunc_call()) {
 		if (res->func_id != insn->imm)
 			return NULL;
@@ -134,6 +136,83 @@ bpf_jit_find_kfunc_model(const struct bpf_prog *prog,
 	}
 
 	return &res->func_model;
+}
+
+int bpf_jit_get_kop_payload(const struct bpf_prog *prog,
+			    const struct bpf_insn *insn,
+			    const struct bpf_kop **kop, u64 *payload)
+{
+	const struct bpf_kfunc_desc *desc;
+	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
+
+	if (!tab || (u16)insn->off >= tab->nr_descs)
+		return -ENOENT;
+	desc = &tab->descs[(u16)insn->off];
+	if (desc->func_id != insn->imm || !desc->kop)
+		return -ENOENT;
+	if (kop)
+		*kop = desc->kop;
+	if (payload)
+		*payload = bpf_kop_sidecar_payload(insn - 1);
+	return 0;
+}
+
+/* A branch offset remains ordinary bytecode so all existing patch/remove
+ * helpers relocate its recovery target. The direct CALL is never hidden in a
+ * descriptor proof and retains stock target discovery and argument checking.
+ */
+int bpf_jit_get_call_exception(const struct bpf_prog *prog,
+			      const struct bpf_insn *call,
+			      u32 *recovery, u32 *data)
+{
+	ptrdiff_t index = call - prog->insnsi;
+	const struct bpf_insn *branch;
+	s64 target;
+	bool store;
+
+	if (index < 0 || index >= prog->len)
+		return -ENOENT;
+	if (bpf_pseudo_kop_call(call)) {
+		const struct bpf_kop *kop;
+		struct bpf_kop_exception entry;
+		u64 payload;
+		int error;
+
+		if (index + 1 >= prog->len)
+			return -ENOENT;
+		branch = call + 1;
+		if (branch->code != (BPF_JMP | BPF_JCOND) ||
+		    branch->src_reg != BPF_MAY_GOTO || branch->dst_reg != 1)
+			return -ENOENT;
+		error = bpf_jit_get_kop_payload(prog, call, &kop, &payload);
+		if (error)
+			return error;
+		if (!kop->exception_entry || !kop->num_exentries)
+			return -ENOENT;
+		error = kop->exception_entry(payload, 0, &entry);
+		if (error)
+			return error;
+		target = index + 2 + branch->off;
+	} else {
+		if (!index)
+			return -ENOENT;
+		store = (BPF_CLASS(call->code) == BPF_ST ||
+			 BPF_CLASS(call->code) == BPF_STX) &&
+			BPF_MODE(call->code) == BPF_MEM;
+		if (!bpf_pseudo_call(call) && !store)
+			return -ENOENT;
+		branch = call - 1;
+		if (branch->code != (BPF_JMP | BPF_JCOND) ||
+		    branch->src_reg != BPF_MAY_GOTO || branch->dst_reg ||
+		    (branch->imm != 3 && (!store || branch->imm != 1)))
+			return -ENOENT;
+		target = index + branch->off;
+	}
+	if (recovery)
+		*recovery = target;
+	if (data)
+		*data = branch->imm;
+	return 0;
 }
 
 static int add_kfunc_in_insns(struct bpf_verifier_env *env,
