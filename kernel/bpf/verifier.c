@@ -12067,8 +12067,10 @@ static int setup_func_entry(struct bpf_verifier_env *env, int subprog, int calls
 			state->curframe + 1 /* frameno within this callchain */,
 			subprog /* subprog number within this prog */);
 	callee->entry_refs = state->acquired_refs;
-	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
 		callee->inherited_rcu_locks = state->active_rcu_locks;
+		callee->inherited_preempt_locks = state->active_preempt_locks;
+	}
 	callee->entry_rcu_locks = state->active_rcu_locks;
 	callee->entry_preempt_locks = state->active_preempt_locks;
 	callee->call_rcu_locks = state->active_rcu_locks;
@@ -13497,6 +13499,11 @@ static int prepare_func_exit(struct bpf_verifier_env *env, int *insn_idx)
 	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
 	    state->active_rcu_locks != callee->inherited_rcu_locks) {
 		verbose(env, "safe policy: unbalanced RCU read lock on subprogram return\n");
+		return -EINVAL;
+	}
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    state->active_preempt_locks != callee->inherited_preempt_locks) {
+		verbose(env, "safe policy: unbalanced preempt disable on subprogram return\n");
 		return -EINVAL;
 	}
 	/* A hidden result buffer is written through the caller's pointer; exporting

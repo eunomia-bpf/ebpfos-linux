@@ -788,6 +788,7 @@ struct bpf_func_state {
 	 */
 	u32 entry_refs;
 	u32 inherited_rcu_locks; /* safe policy: RCU read locks at frame entry */
+	u32 inherited_preempt_locks; /* safe policy: preempt_disables at frame entry */
 	u32 entry_rcu_locks;
 	u32 entry_preempt_locks;
 	/* the sections of the state when the frame was called. A landing pad restores them. */
