@@ -28,6 +28,8 @@
 #include <linux/string.h>
 #include <linux/overflow.h>
 #include <linux/bitops.h>
+#include "btf_record_return.h"
+#include "native_abi.h"
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <crypto/sha2.h>
@@ -2253,6 +2255,116 @@ const struct btf_type *btf_type_id_size(const struct btf *btf,
 		*ret_size = size;
 
 	return size_type;
+}
+
+void btf_pointer_flags(const struct btf *btf, u32 id,
+		       enum bpf_type_flag *flags, bool *nullable)
+{
+	const struct btf_type *t = btf_type_by_id(btf, id);
+	const char *tag;
+
+	if (nullable)
+		*nullable = true;
+	for (; t && btf_type_is_modifier(t); t = btf_type_by_id(btf, t->type)) {
+		if (!btf_type_is_type_tag(t) || btf_type_kflag(t))
+			continue;
+		tag = __btf_name_by_offset(btf, t->name_off);
+		if (!strcmp(tag, "user"))
+			*flags |= MEM_USER;
+		if (!strcmp(tag, "percpu"))
+			*flags |= MEM_PERCPU;
+		if (!strcmp(tag, "rcu"))
+			*flags |= MEM_RCU;
+		if (nullable && !strcmp(tag, "nonnull"))
+			*nullable = false;
+	}
+}
+
+/* Integer aggregates fitting the native integer return registers need no hidden
+ * result pointer. Never classify pointer fields or an SSE/x87/MEMORY return
+ * as integer bits. Offsets are relative to the complete returned object.
+ */
+static u32 btf_integer_return_mask(struct btf *btf, u32 id, u32 offset, u32 depth)
+{
+	const struct btf_type *type;
+	u32 i, mask = 0;
+
+	if (depth > MAX_RESOLVE_DEPTH)
+		return 0;
+	type = btf_type_skip_modifiers(btf, id, NULL);
+	if (!type)
+		return 0;
+	if (btf_type_is_int(type) || btf_is_any_enum(type)) {
+		if (!type->size || type->size > 8 || !is_power_of_2(type->size) ||
+		    offset % type->size || offset > 16 - type->size)
+			return 0;
+		return GENMASK((offset + type->size - 1) / 8, offset / 8);
+	}
+	if (btf_type_is_array(type)) {
+		const struct btf_array *array = btf_type_array(type);
+		const struct btf_type *element = btf_type_by_id(btf, array->type);
+		u32 size;
+
+		element = btf_resolve_size(btf, element, &size);
+		if (IS_ERR(element) || !size || size > 16 || array->nelems > 16 / size)
+			return 0;
+		for (i = 0; i < array->nelems; i++) {
+			u32 part = btf_integer_return_mask(btf, array->type, offset + i * size, depth + 1);
+
+			if (!part)
+				return 0;
+			mask |= part;
+		}
+		return mask;
+	}
+	if (!btf_type_is_struct(type) || !type->size || type->size > 16)
+		return 0;
+	for (i = 0; i < btf_type_vlen(type); i++) {
+		const struct btf_member *member = &btf_type_member(type)[i];
+		u32 bits = __btf_member_bit_offset(type, member);
+		u32 width = __btf_member_bitfield_size(type, member), part;
+
+		if (width) {
+			const struct btf_type *field = btf_type_skip_modifiers(btf, member->type, NULL);
+
+			if (!field || (!btf_type_is_int(field) && !btf_is_any_enum(field)) ||
+			    offset * 8 + bits >= 128 || width > 128 - offset * 8 - bits)
+				return 0;
+			part = GENMASK((offset * 8 + bits + width - 1) / 64,
+				       (offset * 8 + bits) / 64);
+		} else {
+			if (bits % 8)
+				return 0;
+			part = btf_integer_return_mask(btf, member->type, offset + bits / 8, depth + 1);
+		}
+		if (!part)
+			return 0;
+		mask |= part;
+	}
+	return mask;
+}
+
+static bool btf_integer_return(struct btf *btf, u32 id, u32 offset, u32 depth)
+{
+	return btf_integer_return_mask(btf, id, offset, depth) != 0;
+}
+
+/* Native INTEGER records carry bits, not field capabilities. Keep every
+ * return word unknown, including boolean fields and padding.
+ */
+unsigned int btf_record_return_words(struct btf *btf, u32 id)
+{
+	const struct btf_type *type = btf_type_skip_modifiers(btf, id, NULL);
+
+	if (!IS_ENABLED(CONFIG_X86_64) || !type || !btf_type_is_struct(type) ||
+	    !type->size || type->size > 16 || !btf_integer_return(btf, id, 0, 0))
+		return 0;
+	return hweight32(btf_integer_return_mask(btf, id, 0, 0));
+}
+
+bool btf_scalar_record_return(struct btf *btf, u32 id)
+{
+	return btf_record_return_words(btf, id) != 0;
 }
 
 enum btf_region_access {
@@ -7597,6 +7709,8 @@ struct bpf_raw_tp_null_args {
 	u64 mask;
 };
 
+#include "btf_scalar_context.h"
+
 static const struct bpf_raw_tp_null_args raw_tp_null_args[] = {
 	/* sched */
 	{ "sched_pi_setprio", 0x10 },
@@ -7923,6 +8037,16 @@ bool btf_ctx_access(int off, int size, enum bpf_access_type type,
 		bpf_log(log, "func '%s' size %d must be 8\n",
 			tname, size);
 		return false;
+	}
+
+	if (arg < nr_args && !btf_param_match_suffix(btf, &args[arg], "__nullable")) {
+		u32 bytes = btf_scalar_context_size(prog, btf, args[arg].type, off);
+
+		if (bytes) {
+			info->reg_type = PTR_TO_MEM;
+			info->mem_size = bytes;
+			return true;
+		}
 	}
 
 	/*
@@ -8704,6 +8828,65 @@ static u8 __get_arg_fmodel_flags(const struct btf *btf,
 		flags |= BTF_FMODEL_NULLABLE_ARG;
 
 	return flags;
+}
+
+/* Decode one logical result word. Tags describe bounds, never provenance;
+ * the verifier checks each actual returned pointer against permanent storage.
+ */
+int btf_native_record_ro_size(struct btf *btf, const struct btf_type *fn,
+			      u32 word, u32 *bytes, struct bpf_verifier_log *log)
+{
+	const struct btf_type *proto = btf_type_by_id(btf, fn->type);
+	const char *tag;
+	char prefix[32];
+	u32 pointer;
+	int err;
+
+	*bytes = 0;
+	err = btf_native_pointer_word(btf, proto->type, word * 8, &pointer);
+	if (err)
+		return err;
+	snprintf(prefix, sizeof(prefix), "ret:record-ro:%u:", word);
+	tag = btf_find_decl_tag_value(btf, fn, -1, prefix);
+	if (!pointer)
+		return 0;
+	if (!IS_ERR(tag))
+		kstrtou32(tag, 10, bytes);
+	return 0;
+}
+
+static int btf_get_ptr_to_btf_id(struct bpf_verifier_log *log, int arg_idx,
+				 const struct btf *btf, const struct btf_type *t);
+
+int btf_native_pointer_arg(struct btf *btf, u32 id, struct bpf_subprog_arg_info *arg,
+			   struct bpf_verifier_log *log)
+{
+	const struct btf_type *p = btf_type_skip_modifiers(btf, id, NULL), *t;
+	enum bpf_type_flag flags = 0;
+	u32 size = 0;
+	int kernel_id;
+
+	memset(arg, 0, sizeof(*arg));
+	btf_pointer_flags(btf, p->type, &flags, NULL);
+	/* The C pointee's const qualifier restricts the callee's authority. */
+	for (const struct btf_type *q = btf_type_by_id(btf, p->type);
+	     q && (btf_type_is_modifier(q) || btf_type_is_type_tag(q));
+	     q = btf_type_by_id(btf, q->type))
+		if (BTF_INFO_KIND(q->info) == BTF_KIND_CONST)
+			flags |= MEM_RDONLY;
+	t = btf_type_skip_modifiers(btf, p->type, NULL);
+	if (btf_type_is_struct(t)) {
+		kernel_id = btf_get_ptr_to_btf_id(log, -1, btf, p);
+		if (kernel_id < 0)
+			return kernel_id;
+		arg->arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED | flags;
+		arg->btf_id = kernel_id;
+	} else {
+		btf_resolve_size(btf, t, &size);
+		arg->arg_type = ARG_PTR_TO_MEM | flags;
+		arg->mem_size = size;
+	}
+	return 0;
 }
 
 int btf_distill_func_proto(struct bpf_verifier_log *log,
