@@ -10,6 +10,7 @@
 #include <linux/if_vlan.h>
 #include <linux/bitfield.h>
 #include <linux/bpf.h>
+#include <linux/bpf_native_seq.h>
 #include <linux/bpf_unwind.h>
 #include <linux/bpf_verifier.h>
 #include <linux/kdebug.h>
@@ -26,6 +27,8 @@
 #include <asm/trapnr.h>
 #include <asm/unwind.h>
 #include <asm/cfi.h>
+
+#include "bpf_jit_aot.h"
 
 #if IS_ENABLED(CONFIG_BPF_JIT_KASAN)
 void __asan_load1(void *p);
@@ -326,6 +329,7 @@ struct jit_context {
 	 */
 	struct jit_landing *landings;
 	int max_landings;
+	struct bpf_aot_context *aot;
 };
 
 /* Maximum number of bytes emitted while JITing one eBPF insn */
@@ -641,6 +645,77 @@ static int emit_rsb_call(u8 **pprog, void *func, void *ip)
 static int emit_jump(u8 **pprog, void *func, void *ip)
 {
 	return emit_patch(pprog, func, ip, 0xE9);
+}
+
+static int emit_kop_desc_call(u8 **pprog,
+			     const struct bpf_prog *bpf_prog,
+			     const struct bpf_insn *insn, bool emit,
+			     const u8 *final_ip, u8 *image, u8 *rw_image,
+			     int *excnt, struct jit_context *ctx,
+		     const u8 *recovery_ip)
+{
+	const struct bpf_kop *kop;
+	u8 scratch[BPF_MAX_INSN_SIZE];
+	u8 *prog = *pprog;
+	u32 off = 0;
+	u64 payload;
+	int ret;
+
+	ret = bpf_jit_get_kop_payload(bpf_prog, insn, &kop, &payload);
+	if (ret)
+		return ret;
+
+	ret = kop->emit_x86(scratch, &off, emit, payload, bpf_prog,
+			    final_ip);
+	if (ret < 0)
+		return ret;
+	if (image && bpf_prog->aux->extable) {
+		unsigned int index;
+
+		for (index = 0; index < kop->num_exentries; index++) {
+			struct bpf_kop_exception entry;
+			struct exception_table_entry *ex, *rw_ex;
+			s64 insn_delta, fixup_delta;
+
+			ret = kop->exception_entry(payload, index, &entry);
+			if (ret)
+				return ret;
+			ex = &bpf_prog->aux->extable[(*excnt)++];
+			insn_delta = final_ip + entry.insn_offset - (u8 *)&ex->insn;
+			fixup_delta = (recovery_ip ?: final_ip + entry.fixup_offset) -
+				      (u8 *)&ex->fixup;
+			rw_ex = (void *)rw_image + ((void *)ex - (void *)image);
+			rw_ex->insn = insn_delta;
+			rw_ex->fixup = fixup_delta;
+			rw_ex->data = entry.data;
+		}
+	}
+	if (emit)
+		memcpy(prog, scratch, off);
+	if (ctx->aot && ctx->aot->final) {
+		for (unsigned int i = 0; i < kop->num_x86_relocs; i++) {
+			struct bpf_kop_reloc reloc;
+			u32 type;
+
+			ret = kop->x86_reloc(payload, i, &reloc);
+			if (ret)
+				return ret;
+			if (reloc.size == 8)
+				type = R_X86_64_64;
+			else if (reloc.size == 4)
+				type = reloc.is_signed ? R_X86_64_32S : R_X86_64_32;
+			else
+				return -EOPNOTSUPP;
+			ret = aot_record(ctx->aot, final_ip - ctx->aot->image + reloc.offset,
+					 type, reloc.symbol, reloc.addend, false);
+			if (ret)
+				return ret;
+			memset(*pprog + reloc.offset, 0, reloc.size);
+		}
+	}
+
+	*pprog = prog + off;
+	return 0;
 }
 
 /* Compiler patch sites may contain one or several NOP instructions. Decode
@@ -2205,6 +2280,8 @@ static void emit_priv_frame_ptr(u8 **pprog, void __percpu *priv_frame_ptr)
 	*pprog = prog;
 }
 
+#include "bpf_jit_native.h"
+
 #define INSN_SZ_DIFF (((addrs[i] - addrs[i - 1]) - (prog - temp)))
 
 /*
@@ -2958,15 +3035,15 @@ static int emit_fused(u8 **pprog, const struct bpf_insn *insn, int i, const stru
 /* R11 as a temporary. The JIT fails if insn_preserves_r11() is true for the insn. */
 #define AUX_REG ({ r11_used = true; X86_REG_R11; })
 
-static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *addrs, u8 *image,
-		  u8 *rw_image, int oldproglen, struct jit_context *ctx, bool jmp_padding)
+static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *addrs, u8 *image,
+		  u8 *rw_image, int oldproglen, struct jit_context *ctx, bool jmp_padding,
+		  u8 *temp, u32 temp_size)
 {
 	bool tail_call_reachable = bpf_prog->aux->tail_call_reachable;
 	struct bpf_insn *insn = bpf_prog->insnsi;
 	bool callee_regs_used[4] = {};
 	int insn_cnt = bpf_prog->len;
 	bool seen_exit = false;
-	u8 temp[BPF_MAX_INSN_SIZE + BPF_INSN_SAFETY];
 	void __percpu *priv_frame_ptr = NULL;
 	u16 out_stack_arg_cnt, outgoing_rsp;
 	bool sets_arena_base = bpf_prog_sets_arena_base(bpf_prog);
@@ -3981,6 +4058,28 @@ populate_extable:
 			bool arena_sp_args = false, fixed;
 			u64 addr;
 
+			if (src_reg == BPF_PSEUDO_KOP_CALL) {
+				const u8 *recovery_ip = NULL;
+				u32 recovery = 0;
+
+				err = bpf_jit_get_call_exception(bpf_prog, insn,
+								&recovery, NULL);
+				if (err != -ENOENT) {
+					if (err)
+						return err;
+					if (image)
+						recovery_ip = image + addrs[recovery];
+				}
+				err = emit_kop_desc_call(&prog, bpf_prog, insn,
+							 !!rw_image,
+							 image ? ip : NULL,
+							 image, rw_image, &excnt, ctx,
+							 recovery_ip);
+				if (err)
+					return err;
+				break;
+			}
+
 			/* subprogs have addresses in the last pass */
 			err = bpf_jit_get_func_addr(bpf_prog, insn, bpf_prog->aux->func, &addr,
 						    &fixed);
@@ -3988,6 +4087,13 @@ populate_extable:
 				return err;
 			func = (u8 *)addr;
 			/* A mispredicted unwind_exit must not find the pad of our caller */
+			if (src_reg == BPF_PSEUDO_NATIVE_SEQ) {
+				err = native_emit(bpf_prog, i - 1,
+						  addrs[i - 1] + prog - temp, &prog);
+				if (err)
+					return err;
+				break;
+			}
 			if (src_reg == BPF_PSEUDO_CALL && sibling_calls &&
 			    !env->subprog_info[imm32].can_unwind && leads_to_exit(bpf_prog, i) &&
 			    !call_needs_may_goto_fill(bpf_prog, insn)) {
@@ -4572,11 +4678,41 @@ emitted:
 		prog = temp;
 	}
 
+	if (image) {
+		err = native_finish(bpf_prog, addrs, image, rw_image, ctx->aot);
+		if (err)
+			return err;
+	}
+	err = native_layout(bpf_prog->aux->native_image, proglen);
+	if (err < 0)
+		return err;
+	proglen = err;
 	if (image && excnt != bpf_prog->aux->num_exentries) {
 		pr_err("extable is not populated\n");
 		return -EFAULT;
 	}
 	return proglen;
+}
+
+static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *addrs, u8 *image,
+		  u8 *rw_image, int oldproglen, struct jit_context *ctx, bool jmp_padding)
+{
+	u32 size = BPF_MAX_INSN_SIZE;
+	u8 *temp;
+	int err;
+
+	err = native_image_prepare(bpf_prog);
+	if (err)
+		return err;
+	if (bpf_prog->aux->native_image)
+		size = max(size, bpf_prog->aux->native_image->max_emit);
+	temp = kvmalloc(size + BPF_INSN_SAFETY, GFP_KERNEL);
+	if (!temp)
+		return -ENOMEM;
+	err = __do_jit(env, bpf_prog, addrs, image, rw_image, oldproglen, ctx,
+		       jmp_padding, temp, size + BPF_INSN_SAFETY);
+	kvfree(temp);
+	return err;
 }
 
 static void clean_stack_garbage(const struct btf_func_model *m,
