@@ -3,6 +3,11 @@
  */
 #include <crypto/sha2.h>
 #include <linux/bpf.h>
+#include <linux/bpf_native_abi.h>
+#include <linux/bpf_kernel_rule.h>
+#include <linux/bpf_entry.h>
+#include <linux/bpf_aot.h>
+#include <linux/bpf_operations.h>
 #include <linux/bpf-cgroup.h>
 #include <linux/bpf_trace.h>
 #include <linux/bpf_lirc.h>
@@ -42,6 +47,8 @@
 #include <linux/overflow.h>
 #include <linux/cookie.h>
 #include <linux/btf_ids.h>
+#include <linux/verification.h>
+#include <linux/ebpfos.h>
 
 #include <net/netfilter/nf_bpf_link.h>
 #include <net/netkit.h>
@@ -124,7 +131,7 @@ static void bpf_map_write_active_inc(struct bpf_map *map)
 	atomic64_inc(&map->writecnt);
 }
 
-static void bpf_map_write_active_dec(struct bpf_map *map)
+void bpf_map_write_active_dec(struct bpf_map *map)
 {
 	atomic64_dec(&map->writecnt);
 }
@@ -255,6 +262,8 @@ static int bpf_map_update_value(struct bpf_map *map, struct file *map_file,
 	/* Need to create a kthread, thus must support schedule */
 	if (bpf_map_is_offloaded(map)) {
 		return bpf_map_offload_update_elem(map, key, value, flags);
+	} else if (map->map_type == BPF_MAP_TYPE_OPERATIONS) {
+		return bpf_operations_update(map, key, value, flags);
 	} else if (map->map_type == BPF_MAP_TYPE_CPUMAP ||
 		   map->map_type == BPF_MAP_TYPE_ARENA ||
 		   map->map_type == BPF_MAP_TYPE_STRUCT_OPS) {
@@ -1020,12 +1029,12 @@ static void bpf_map_show_fdinfo(struct seq_file *m, struct file *filp)
 	struct bpf_map *map = filp->private_data;
 	u32 type = 0, jited = 0;
 
-	spin_lock(&map->owner_lock);
+	spin_lock_bh(&map->owner_lock);
 	if (map->owner) {
 		type  = map->owner->type;
 		jited = map->owner->jited;
 	}
-	spin_unlock(&map->owner_lock);
+	spin_unlock_bh(&map->owner_lock);
 
 	seq_printf(m,
 		   "map_type:\t%u\n"
@@ -1424,7 +1433,8 @@ static int map_create_alloc(union bpf_attr *attr, bpfptr_t uattr, struct bpf_ver
 	attr->map_flags &= ~BPF_F_TOKEN_FD;
 
 	if (attr->btf_vmlinux_value_type_id) {
-		if (attr->map_type != BPF_MAP_TYPE_STRUCT_OPS) {
+		if (attr->map_type != BPF_MAP_TYPE_STRUCT_OPS &&
+		    attr->map_type != BPF_MAP_TYPE_OPERATIONS) {
 			bpf_log(log, "btf_vmlinux_value_type_id can only be used with struct_ops maps.\n");
 			return -EINVAL;
 		}
@@ -1439,7 +1449,8 @@ static int map_create_alloc(union bpf_attr *attr, bpfptr_t uattr, struct bpf_ver
 
 	if (attr->map_type != BPF_MAP_TYPE_BLOOM_FILTER &&
 	    attr->map_type != BPF_MAP_TYPE_ARENA &&
-	    attr->map_type != BPF_MAP_TYPE_RHASH &&
+	    (attr->map_type != BPF_MAP_TYPE_RHASH &&
+	     attr->map_type != BPF_MAP_TYPE_OPERATIONS) &&
 	    attr->map_extra != 0) {
 		bpf_log(log, "Invalid map_extra.\n");
 		return -EINVAL;
@@ -1536,6 +1547,7 @@ static int map_create_alloc(union bpf_attr *attr, bpfptr_t uattr, struct bpf_ver
 	case BPF_MAP_TYPE_CPUMAP:
 	case BPF_MAP_TYPE_ARENA:
 	case BPF_MAP_TYPE_INSN_ARRAY:
+	case BPF_MAP_TYPE_OPERATIONS:
 		if (!bpf_token_capable(token, CAP_BPF))
 			goto put_token;
 		break;
@@ -1583,7 +1595,7 @@ static int map_create_alloc(union bpf_attr *attr, bpfptr_t uattr, struct bpf_ver
 	     * counter part.  Thus, attr->btf_fd has
 	     * to be valid also.
 	     */
-	    attr->btf_vmlinux_value_type_id) {
+	    (attr->btf_vmlinux_value_type_id && attr->map_type != BPF_MAP_TYPE_OPERATIONS)) {
 		struct btf *btf;
 
 		btf = btf_get_by_fd(attr->btf_fd);
@@ -2961,7 +2973,47 @@ int __init __used bpf_multi_func(void) { return 0; }
 BTF_ID_LIST_GLOBAL_SINGLE(bpf_multi_func_btf_id, func, bpf_multi_func)
 
 /* last field in 'union bpf_attr' used by this command */
-#define BPF_PROG_LOAD_LAST_FIELD entry_rec_size
+#define BPF_PROG_LOAD_LAST_FIELD native_seqs_size
+
+/* Resident native versions use the ordinary program registry, descriptors,
+ * pinning and LSM hooks. No verifier or JIT is claimed for this staged type.
+ * Text comes from source-built kernel/modules; aux->mod and attach_btf own it.
+ */
+static int bpf_native_prog_load(union bpf_attr *attr)
+{
+ struct bpf_prog *prog;
+ int err;
+ 
+ prog = bpf_prog_alloc(bpf_prog_size(0), GFP_USER);
+ if (!prog) return -ENOMEM;
+ prog->aux->user = get_current_user();
+ atomic64_set(&prog->aux->refcnt, 1);
+ prog->expected_attach_type = BPF_TRACE_ENTRY;
+ prog->gpl_compatible = 1;
+ err = find_prog_type(BPF_PROG_TYPE_NATIVE, prog);
+ if (err) goto free_prog;
+ err = bpf_obj_name_cpy(prog->aux->name, attr->prog_name, sizeof(attr->prog_name));
+ if (err < 0) goto free_prog;
+ err = bpf_native_prog_init(prog, attr);
+ if (err) goto free_prog;
+ prog->aux->load_time = ktime_get_boottime_ns();
+ err = security_bpf_prog_load(prog, attr, NULL, false);
+ if (err) goto put_prog;
+ err = bpf_prog_alloc_id(prog);
+ if (err) goto put_prog;
+ perf_event_bpf_event(prog, PERF_BPF_EVENT_PROG_LOAD, 0);
+ bpf_audit_prog(prog, BPF_AUDIT_LOAD);
+ err = bpf_prog_new_fd(prog);
+ if (err < 0) bpf_prog_put(prog);
+ return err;
+put_prog:
+ __bpf_prog_put_noref(prog, false);
+ return err;
+free_prog:
+ free_uid(prog->aux->user);
+ bpf_prog_free(prog);
+ return err;
+}
 
 static struct bpf_prog *bpf_prog_alloc_attr(union bpf_attr *attr, bpfptr_t uattr)
 {
@@ -2983,9 +3035,23 @@ static struct bpf_prog *bpf_prog_alloc_attr(union bpf_attr *attr, bpfptr_t uattr
 				 BPF_F_XDP_HAS_FRAGS |
 				 BPF_F_XDP_DEV_BOUND_ONLY |
 				 BPF_F_TEST_REG_INVARIANTS |
+				 BPF_F_EBPFOS_COMPONENT |
+				 BPF_F_TRUSTED_KERNEL |
+				 BPF_F_SAFETY_POLICY |
 				 BPF_F_TOKEN_FD))
 		return ERR_PTR(-EINVAL);
-
+	/* The safe policy admits only the verifier's proof; a trusted-tier loan
+	 * and the unmodeled native-sequence bodies contradict that admission.
+	 */
+	if ((attr->prog_flags & BPF_F_SAFETY_POLICY) &&
+	    (attr->prog_flags & BPF_F_TRUSTED_KERNEL))
+		return ERR_PTR(-EINVAL);
+	if ((attr->prog_flags & BPF_F_SAFETY_POLICY) && attr->native_seqs_size)
+		return ERR_PTR(-EINVAL);
+	/* Component metadata does not replace the program's original type,
+	 * attach or sleepability contract. Stock load and verifier checks below
+	 * validate those fields, including sleepable-helper eligibility.
+	 */
 	bpf_prog_load_fixup_attach_type(attr);
 	attach_type = attr->expected_attach_type;
 
@@ -3110,6 +3176,12 @@ static struct bpf_prog *bpf_prog_alloc_attr(union bpf_attr *attr, bpfptr_t uattr
 
 	prog->expected_attach_type = attach_type;
 	prog->sleepable = !!(attr->prog_flags & BPF_F_SLEEPABLE);
+	prog->aux->ebpfos_component =
+		!!(attr->prog_flags & BPF_F_EBPFOS_COMPONENT);
+	prog->aux->trusted_kernel = !!(attr->prog_flags & BPF_F_TRUSTED_KERNEL);
+	prog->aux->safety_policy = (attr->prog_flags & BPF_F_SAFETY_POLICY) ?
+		BPF_POLICY_SAFE : BPF_POLICY_LIVEPATCH;
+	prog->aux->ebpfos_load_insn_cnt = attr->insn_cnt;
 	prog->aux->attach_btf = attach_btf;
 	prog->aux->attach_btf_id = multi_func ? bpf_multi_func_btf_id[0] : attach_btf_id;
 	prog->aux->dst_prog = dst_prog;
@@ -3137,6 +3209,34 @@ static struct bpf_prog *bpf_prog_alloc_attr(union bpf_attr *attr, bpfptr_t uattr
 			     make_bpfptr(attr->insns, uattr.is_kernel),
 			     bpf_prog_insn_size(prog)) != 0)
 		goto free_prog;
+	if (attr->native_seqs_size) {
+		prog->aux->native_seqs = kvmemdup_bpfptr(
+			make_bpfptr(attr->native_seqs, uattr.is_kernel), attr->native_seqs_size);
+		if (IS_ERR(prog->aux->native_seqs)) {
+			err = PTR_ERR(prog->aux->native_seqs);
+			prog->aux->native_seqs = NULL;
+			goto free_prog;
+		}
+		prog->aux->native_seqs_size = attr->native_seqs_size;
+	}
+	/* B3 safe-policy allowlist rows; the verifier checks them against the
+	 * actual BTF at each write site. Copies are bounded by the count.
+	 */
+	if (attr->ebpfos_field_access_cnt) {
+		size_t bytes = array_size(sizeof(struct bpf_ebpfos_field_access),
+					  attr->ebpfos_field_access_cnt);
+
+		if (!bytes)
+			goto free_prog;
+		prog->aux->ebpfos_field_accesses = kvmemdup_bpfptr(
+			make_bpfptr(attr->ebpfos_field_accesses, uattr.is_kernel), bytes);
+		if (IS_ERR(prog->aux->ebpfos_field_accesses)) {
+			err = PTR_ERR(prog->aux->ebpfos_field_accesses);
+			prog->aux->ebpfos_field_accesses = NULL;
+			goto free_prog;
+		}
+		prog->aux->ebpfos_field_access_cnt = attr->ebpfos_field_access_cnt;
+	}
 	/* copy eBPF program license from user space */
 	if (strncpy_from_bpfptr(license,
 				make_bpfptr(attr->license, uattr.is_kernel),
@@ -3359,6 +3459,12 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_at
 	if (CHECK_ATTR(BPF_PROG_LOAD))
 		return -EINVAL;
 
+	if (attr->prog_type == BPF_PROG_TYPE_NATIVE) {
+		if (attr->prog_flags & BPF_F_SAFETY_POLICY)
+			return -EINVAL;
+		return bpf_native_prog_load(attr);
+	}
+
 	prog = bpf_prog_alloc_attr(attr, uattr);
 	if (IS_ERR(prog))
 		return PTR_ERR(prog);
@@ -3565,7 +3671,11 @@ static void bpf_link_free(struct bpf_link *link)
 
 	bpf_link_free_id(link->id);
 	/* detach BPF program, clean up used resources */
-	if (link->prog)
+	/* An entry link owns an array of programs instead of one link->prog.
+	 * Its final close must still restore every replaced entry. Unsettled prime
+	 * cleanup owns no published binding and must not release it twice.
+	 */
+	if (link->prog || (link->type == BPF_LINK_TYPE_ENTRY && link->id))
 		ops->release(link);
 	if (ops->dealloc_deferred) {
 		/*
@@ -3864,11 +3974,34 @@ static int bpf_tracing_link_fill_link_info(const struct bpf_link *link,
 	return 0;
 }
 
+static int bpf_tracing_link_detach(struct bpf_link *link)
+{
+	struct bpf_tracing_link *tr_link =
+		container_of(link, struct bpf_tracing_link, link.link);
+
+	return bpf_trampoline_detach_link(&tr_link->link, tr_link->trampoline,
+					tr_link->tgt_prog);
+}
+
+static int bpf_tracing_link_update(struct bpf_link *link,
+				   struct bpf_prog *new_prog,
+				   struct bpf_prog *expected)
+{
+	struct bpf_tracing_link *tr_link =
+		container_of(link, struct bpf_tracing_link, link.link);
+
+
+	return bpf_trampoline_update_link(&tr_link->link,
+					 tr_link->trampoline, new_prog, expected);
+}
+
 static const struct bpf_link_ops bpf_tracing_link_lops = {
 	.release = bpf_tracing_link_release,
 	.dealloc = bpf_tracing_link_dealloc,
 	.show_fdinfo = bpf_tracing_link_show_fdinfo,
 	.fill_link_info = bpf_tracing_link_fill_link_info,
+	.update_prog = bpf_tracing_link_update,
+	.detach = bpf_tracing_link_detach,
 };
 
 static int bpf_tracing_prog_attach(struct bpf_prog *prog,
@@ -3885,12 +4018,18 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 	u64 key = 0;
 	int err;
 
+	/* A field prototype describes an unbound load context, never a text
+	 * address. Operations publication resolves and checks its actual callback.
+	 */
+	
+
 	switch (prog->type) {
 	case BPF_PROG_TYPE_TRACING:
 		if (prog->expected_attach_type != BPF_TRACE_FENTRY &&
 		    prog->expected_attach_type != BPF_TRACE_FEXIT &&
 		    prog->expected_attach_type != BPF_TRACE_FSESSION &&
-		    prog->expected_attach_type != BPF_MODIFY_RETURN) {
+		    prog->expected_attach_type != BPF_MODIFY_RETURN &&
+		    prog->expected_attach_type != BPF_TRACE_REPLACE) {
 			err = -EINVAL;
 			goto out_put_prog;
 		}
@@ -5110,10 +5249,12 @@ static int bpf_prog_test_run(const union bpf_attr *attr,
 	prog = bpf_prog_get(attr->test.prog_fd);
 	if (IS_ERR(prog))
 		return PTR_ERR(prog);
+	
 
 	if (prog->aux->ops->test_run)
 		ret = prog->aux->ops->test_run(prog, attr, uattr);
 
+out_put:
 	bpf_prog_put(prog);
 	return ret;
 }
@@ -5478,7 +5619,35 @@ static int bpf_prog_get_info_by_fd(struct file *file,
 	if (copy_from_user(&info, uinfo, info_len))
 		return -EFAULT;
 
+	if (info.aot_request) {
+		struct bpf_aot_request request;
+		void *object = NULL;
+		u32 size = 0;
+
+		err = copy_from_user(&request, u64_to_user_ptr(info.aot_request),
+				     sizeof(request));
+#if defined(CONFIG_X86_64) && defined(CONFIG_BPF_JIT)
+		err = bpf_jit_aot(prog, &request, &object, &size);
+#else
+		err = -EOPNOTSUPP;
+#endif
+		if (err)
+			return err;
+		ulen = info.aot_size;
+		info.aot_size = size;
+		if (info.aot_elf && ulen < size)
+			err = -ENOSPC;
+		else if (info.aot_elf && copy_to_user(u64_to_user_ptr(info.aot_elf), object, size))
+			err = -EFAULT;
+		kvfree(object);
+		if (err)
+			return err;
+	}
+
 	info.type = prog->type;
+	info.tier = prog->type == BPF_PROG_TYPE_NATIVE ? BPF_PROG_TIER_NATIVE :
+		prog->aux->trusted_kernel ? BPF_PROG_TIER_TRUSTED : BPF_PROG_TIER_VERIFIED;
+	info.safety_policy = prog->aux->safety_policy;
 	info.id = prog->aux->id;
 	info.load_time = prog->aux->load_time;
 	info.created_by_uid = from_kuid_munged(current_user_ns(),
@@ -5787,6 +5956,10 @@ static int bpf_map_get_info_by_fd(struct file *file,
 	info.btf_vmlinux_value_type_id = map->btf_vmlinux_value_type_id;
 	if (map->map_type == BPF_MAP_TYPE_STRUCT_OPS)
 		bpf_map_struct_ops_info_fill(&info, map);
+#ifdef CONFIG_EBPFOS_ENTRY_LINK
+	if (map->map_type == BPF_MAP_TYPE_OPERATIONS)
+		bpf_operations_info(map, &info);
+#endif
 
 	if (bpf_map_is_offloaded(map)) {
 		err = bpf_map_offload_info_fill(&info, map);
@@ -6150,6 +6323,13 @@ static int link_create(union bpf_attr *attr, bpfptr_t uattr, struct bpf_common_a
 	if (CHECK_ATTR(BPF_LINK_CREATE))
 		return -EINVAL;
 
+	if (attr->link_create.attach_type == BPF_KERNEL_RULE)
+		return bpf_kernel_rule_link_create(attr);
+
+
+	if (attr->link_create.attach_type == BPF_TRACE_ENTRY)
+		return bpf_entry_link_create(attr, uattr.is_kernel);
+
 	if (attr->link_create.attach_type == BPF_STRUCT_OPS)
 		return bpf_struct_ops_link_create(attr);
 
@@ -6301,9 +6481,9 @@ out_put:
 	return ret;
 }
 
-#define BPF_LINK_UPDATE_LAST_FIELD link_update.old_prog_fd
+#define BPF_LINK_UPDATE_LAST_FIELD link_update.entry.reverse_prog_fd
 
-static int link_update(union bpf_attr *attr)
+static int link_update(union bpf_attr *attr, bool from_kernel)
 {
 	struct bpf_prog *old_prog = NULL, *new_prog;
 	struct bpf_link *link;
@@ -6320,6 +6500,17 @@ static int link_update(union bpf_attr *attr)
 	link = bpf_link_get_from_fd(attr->link_update.link_fd);
 	if (IS_ERR(link))
 		return PTR_ERR(link);
+	/* The syscall-program helper is inside Tasks Trace RCU. Its synchronous
+	 * update is restricted to the non-sleepable tracing operation above.
+	 * Keep this check on the retained link, not on a reusable descriptor.
+	 */
+	
+
+	if (link->type == BPF_LINK_TYPE_ENTRY) {
+		ret = bpf_entry_link_update(link, attr);
+		goto out_put_link;
+	}
+	
 
 	if (link->ops->update_map) {
 		ret = link_update_map(link, attr);
@@ -6361,7 +6552,7 @@ out_put_link:
 
 #define BPF_LINK_DETACH_LAST_FIELD link_detach.link_fd
 
-static int link_detach(union bpf_attr *attr)
+static int link_detach(union bpf_attr *attr, bool from_kernel)
 {
 	struct bpf_link *link;
 	int ret;
@@ -6575,6 +6766,7 @@ static int bpf_prog_bind_map(union bpf_attr *attr)
 		ret = -ENOMEM;
 		goto out_unlock;
 	}
+	
 
 	/* The bpf program will not access the bpf map, but for the sake of
 	 * simplicity, increase sleepable_refcnt for sleepable program as well.
@@ -6839,7 +7031,7 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size,
 		err = link_create(&attr, uattr, &attr_common, uattr_common, size_common);
 		break;
 	case BPF_LINK_UPDATE:
-		err = link_update(&attr);
+		err = link_update(&attr, bpfptr_is_kernel(uattr));
 		break;
 	case BPF_LINK_GET_FD_BY_ID:
 		err = bpf_link_get_fd_by_id(&attr);
@@ -6855,7 +7047,7 @@ static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size,
 		err = bpf_iter_create(&attr);
 		break;
 	case BPF_LINK_DETACH:
-		err = link_detach(&attr);
+		err = link_detach(&attr, bpfptr_is_kernel(uattr));
 		break;
 	case BPF_PROG_BIND_MAP:
 		err = bpf_prog_bind_map(&attr);
@@ -6949,6 +7141,8 @@ BPF_CALL_3(bpf_sys_bpf, int, cmd, union bpf_attr *, attr, u32, attr_size)
 	case BPF_BTF_LOAD:
 	case BPF_LINK_CREATE:
 	case BPF_RAW_TRACEPOINT_OPEN:
+	case BPF_LINK_UPDATE:
+	case BPF_LINK_DETACH:
 		break;
 	default:
 		return -EINVAL;
@@ -6979,6 +7173,7 @@ int kern_sys_bpf(int cmd, union bpf_attr *attr, unsigned int size)
 		prog = bpf_prog_get_type(attr->test.prog_fd, BPF_PROG_TYPE_SYSCALL);
 		if (IS_ERR(prog))
 			return PTR_ERR(prog);
+		
 
 		if (attr->test.ctx_size_in < prog->aux->max_ctx_offset ||
 		    (prog->aux->tail_call_reachable && attr->test.ctx_size_in < U16_MAX) ||
@@ -7091,6 +7286,41 @@ const struct bpf_verifier_ops bpf_syscall_verifier_ops = {
 	.get_func_proto  = syscall_prog_func_proto,
 	.is_valid_access = syscall_prog_is_valid_access,
 };
+
+int bpf_prog_test_run_syscall(struct bpf_prog *prog,
+			      const union bpf_attr *kattr,
+			      union bpf_attr __user *uattr)
+{
+	void __user *ctx_in = u64_to_user_ptr(kattr->test.ctx_in);
+	__u32 ctx_size_in = kattr->test.ctx_size_in;
+	void *ctx = NULL;
+	u32 retval;
+	int err = 0;
+
+	/* doesn't support data_in/out, ctx_out, duration, or repeat or flags */
+
+
+	if (ctx_size_in) {
+		ctx = memdup_user(ctx_in, ctx_size_in);
+		if (IS_ERR(ctx))
+			return PTR_ERR(ctx);
+	}
+
+	rcu_read_lock_trace();
+	retval = bpf_prog_run_pin_on_cpu(prog, ctx);
+	rcu_read_unlock_trace();
+
+	if (copy_to_user(&uattr->test.retval, &retval, sizeof(u32))) {
+		err = -EFAULT;
+		goto out;
+	}
+	if (ctx_size_in)
+		if (copy_to_user(ctx_in, ctx, ctx_size_in))
+			err = -EFAULT;
+out:
+	kfree(ctx);
+	return err;
+}
 
 const struct bpf_prog_ops bpf_syscall_prog_ops = {
 	.test_run = bpf_prog_test_run_syscall,

@@ -6,6 +6,34 @@
 #ifndef _LINUX_COMPILER_CONTEXT_ANALYSIS_H
 #define _LINUX_COMPILER_CONTEXT_ANALYSIS_H
 
+/* Keep context effects in BTF for consumers of the compiled kernel image.
+ * The ordinary context checker still decides whether to diagnose source.
+ */
+#if defined(__clang__) && !defined(__CHECKER__) && !defined(__GENKSYMS__)
+# if __has_attribute(btf_decl_tag)
+# define __ctx_btf_acquires(...) __attribute__((btf_decl_tag("context_acquire:" #__VA_ARGS__)))
+# define __ctx_btf_acquires_shared(...) __attribute__((btf_decl_tag("context_acquire_shared:" #__VA_ARGS__)))
+# define __ctx_btf_releases(...) __attribute__((btf_decl_tag("context_release:" #__VA_ARGS__)))
+# define __ctx_btf_releases_shared(...) __attribute__((btf_decl_tag("context_release_shared:" #__VA_ARGS__)))
+# define __ctx_btf_try_acquires(ret, var) __attribute__((btf_decl_tag("context_try_acquire:" #ret ":" #var)))
+# define __ctx_btf_try_acquires_shared(ret, var) __attribute__((btf_decl_tag("context_try_acquire_shared:" #ret ":" #var)))
+# define __ctx_btf_requires(...) __attribute__((btf_decl_tag("context_require:" #__VA_ARGS__)))
+# define __ctx_btf_requires_shared(...) __attribute__((btf_decl_tag("context_require_shared:" #__VA_ARGS__)))
+# define __ctx_btf_excludes(...) __attribute__((btf_decl_tag("context_exclude:" #__VA_ARGS__)))
+# endif
+#endif
+#ifndef __ctx_btf_acquires
+# define __ctx_btf_acquires(...)
+# define __ctx_btf_acquires_shared(...)
+# define __ctx_btf_releases(...)
+# define __ctx_btf_releases_shared(...)
+# define __ctx_btf_try_acquires(ret, var)
+# define __ctx_btf_try_acquires_shared(ret, var)
+# define __ctx_btf_requires(...)
+# define __ctx_btf_requires_shared(...)
+# define __ctx_btf_excludes(...)
+#endif
+
 #if defined(WARN_CONTEXT_ANALYSIS) && !defined(__CHECKER__) && !defined(__GENKSYMS__)
 
 /*
@@ -14,29 +42,30 @@
  */
 # define __ctx_lock_type(name)			__attribute__((capability(#name)))
 # define __reentrant_ctx_lock			__attribute__((reentrant_capability))
-# define __acquires_ctx_lock(...)		__attribute__((acquire_capability(__VA_ARGS__)))
-# define __acquires_shared_ctx_lock(...)	__attribute__((acquire_shared_capability(__VA_ARGS__)))
-# define __try_acquires_ctx_lock(ret, var)	__attribute__((try_acquire_capability(ret, var)))
-# define __try_acquires_shared_ctx_lock(ret, var) __attribute__((try_acquire_shared_capability(ret, var)))
-# define __releases_ctx_lock(...)		__attribute__((release_capability(__VA_ARGS__)))
-# define __releases_shared_ctx_lock(...)	__attribute__((release_shared_capability(__VA_ARGS__)))
+# define __acquires_ctx_lock(...)		__attribute__((acquire_capability(__VA_ARGS__))) __ctx_btf_acquires(__VA_ARGS__)
+# define __acquires_shared_ctx_lock(...)	__attribute__((acquire_shared_capability(__VA_ARGS__))) __ctx_btf_acquires_shared(__VA_ARGS__)
+# define __try_acquires_ctx_lock(ret, var)	__attribute__((try_acquire_capability(ret, var))) __ctx_btf_try_acquires(ret, var)
+# define __try_acquires_shared_ctx_lock(ret, var) __attribute__((try_acquire_shared_capability(ret, var))) __ctx_btf_try_acquires_shared(ret, var)
+# define __releases_ctx_lock(...)		__attribute__((release_capability(__VA_ARGS__))) __ctx_btf_releases(__VA_ARGS__)
+# define __releases_shared_ctx_lock(...)	__attribute__((release_shared_capability(__VA_ARGS__))) __ctx_btf_releases_shared(__VA_ARGS__)
 # define __returns_ctx_lock(var)		__attribute__((lock_returned(var)))
 
 /*
  * The below are used to annotate code being checked. Internal only.
  */
-# define __excludes_ctx_lock(...)		__attribute__((locks_excluded(__VA_ARGS__)))
-# define __requires_ctx_lock(...)		__attribute__((requires_capability(__VA_ARGS__)))
-# define __requires_shared_ctx_lock(...)	__attribute__((requires_shared_capability(__VA_ARGS__)))
+# define __excludes_ctx_lock(...)		__attribute__((locks_excluded(__VA_ARGS__))) __ctx_btf_excludes(__VA_ARGS__)
+# define __requires_ctx_lock(...)		__attribute__((requires_capability(__VA_ARGS__))) __ctx_btf_requires(__VA_ARGS__)
+# define __requires_shared_ctx_lock(...)	__attribute__((requires_shared_capability(__VA_ARGS__))) __ctx_btf_requires_shared(__VA_ARGS__)
 
 /*
  * The "assert_capability" attribute is a bit confusingly named. It does not
  * generate a check. Instead, it tells the analysis to *assume* the capability
  * is held. This is used for augmenting runtime assertions, that can then help
- * with patterns beyond the compiler's static reasoning abilities.
+ * with patterns beyond the compiler's static reasoning abilities. BTF retains
+ * this as a caller precondition, not an acquisition or a state transfer.
  */
-# define __assumes_ctx_lock(...)		__attribute__((assert_capability(__VA_ARGS__)))
-# define __assumes_shared_ctx_lock(...)	__attribute__((assert_shared_capability(__VA_ARGS__)))
+# define __assumes_ctx_lock(...)		__attribute__((assert_capability(__VA_ARGS__))) __ctx_btf_requires(__VA_ARGS__)
+# define __assumes_shared_ctx_lock(...)	__attribute__((assert_shared_capability(__VA_ARGS__))) __ctx_btf_requires_shared(__VA_ARGS__)
 
 /**
  * __guarded_by() - struct member and globals attribute, declares variable
@@ -163,20 +192,20 @@
 
 # define __ctx_lock_type(name)
 # define __reentrant_ctx_lock
-# define __acquires_ctx_lock(...)
-# define __acquires_shared_ctx_lock(...)
-# define __try_acquires_ctx_lock(ret, var)
-# define __try_acquires_shared_ctx_lock(ret, var)
-# define __releases_ctx_lock(...)
-# define __releases_shared_ctx_lock(...)
-# define __assumes_ctx_lock(...)
-# define __assumes_shared_ctx_lock(...)
+# define __acquires_ctx_lock(...) __ctx_btf_acquires(__VA_ARGS__)
+# define __acquires_shared_ctx_lock(...) __ctx_btf_acquires_shared(__VA_ARGS__)
+# define __try_acquires_ctx_lock(ret, var) __ctx_btf_try_acquires(ret, var)
+# define __try_acquires_shared_ctx_lock(ret, var) __ctx_btf_try_acquires_shared(ret, var)
+# define __releases_ctx_lock(...) __ctx_btf_releases(__VA_ARGS__)
+# define __releases_shared_ctx_lock(...) __ctx_btf_releases_shared(__VA_ARGS__)
+# define __assumes_ctx_lock(...) __ctx_btf_requires(__VA_ARGS__)
+# define __assumes_shared_ctx_lock(...) __ctx_btf_requires_shared(__VA_ARGS__)
 # define __returns_ctx_lock(var)
 # define __guarded_by(...)
 # define __pt_guarded_by(...)
-# define __excludes_ctx_lock(...)
-# define __requires_ctx_lock(...)
-# define __requires_shared_ctx_lock(...)
+# define __excludes_ctx_lock(...) __ctx_btf_excludes(__VA_ARGS__)
+# define __requires_ctx_lock(...) __ctx_btf_requires(__VA_ARGS__)
+# define __requires_shared_ctx_lock(...) __ctx_btf_requires_shared(__VA_ARGS__)
 # define __acquire_ctx_lock(var)			do { } while (0)
 # define __acquire_shared_ctx_lock(var)		do { } while (0)
 # define __try_acquire_ctx_lock(var, ret)		(ret)

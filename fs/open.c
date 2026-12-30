@@ -6,6 +6,7 @@
  */
 
 #include <linux/string.h>
+#include <linux/ebpfos_file_view.h>
 #include <linux/mm.h>
 #include <linux/file.h>
 #include <linux/fdtable.h>
@@ -1004,6 +1005,9 @@ static int do_dentry_open(struct file *f,
 
 	/* normally all 3 are set; ->open() can clear them if needed */
 	f->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
+	error = ebpfos_file_view_open(f);
+	if (error)
+		goto cleanup_all;
 	if (!open)
 		open = f->f_op->open;
 	if (open) {
@@ -1031,7 +1035,7 @@ static int do_dentry_open(struct file *f,
 	if ((f->f_flags & O_DIRECT) && !(f->f_mode & FMODE_CAN_ODIRECT))
 		return -EINVAL;
 
-	return 0;
+	return ebpfos_file_view_open(f);
 
 cleanup_all:
 	if (WARN_ON_ONCE(error > 0))

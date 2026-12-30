@@ -210,6 +210,7 @@ struct btf_links {
 #define KF_ARENA_RET	(1 << 13)
 #define KF_ARENA_ARG1	(1 << 14)
 #define KF_ARENA_ARG2	(1 << 15)
+
 #define KF_IMPLICIT_ARGS (1 << 16)
 #define KF_IMPL_SUFFIX "_impl"
 #define TYPE_ATTR_ARENA "__attribute__((address_space(1)))"
@@ -230,6 +231,9 @@ struct btf2btf_context {
 	u32 max_decl_tags;
 	struct rb_root kfuncs;
 };
+
+#include "native_set.h"
+#include "percpu_layout.h"
 
 static int verbose;
 static int warnings;
@@ -340,6 +344,7 @@ static bool is_btf_id(const char *name)
 {
 	return name && !strncmp(name, BTF_ID_PREFIX, sizeof(BTF_ID_PREFIX) - 1);
 }
+
 
 static struct btf_id *btf_id__find(struct rb_root *root, const char *name)
 {
@@ -1000,6 +1005,20 @@ static int sets_patch(struct object *obj)
 			 * struct, otherwise the below qsort would not work.
 			 */
 			BUILD_BUG_ON((u32 *)set8->pairs != &set8->pairs[0].id);
+			if (set8->flags & BTF_SET8_OPTIONAL) {
+				u32 source, retained = 0;
+
+				/* A missing optional function has no callable body.
+				 * Keep all resolved IDs and their flags, compacting
+				 * only this explicitly optional catalogue at link time.
+				 */
+				for (source = 0; source < set8->cnt; source++)
+					if (set8->pairs[source].id)
+						set8->pairs[retained++] = set8->pairs[source];
+				memset(&set8->pairs[retained], 0,
+				       (set8->cnt - retained) * sizeof(set8->pairs[0]));
+				set8->cnt = retained;
+			}
 			qsort(set8->pairs, set8->cnt, sizeof(set8->pairs[0]), cmp_id);
 			break;
 		default:
@@ -2014,6 +2033,17 @@ static int finalize_btf(struct object *obj)
 		obj->btf = btf;
 	}
 
+	/* Native contracts and generated storage views are added after DWARF
+	 * deduplication. Canonicalize their exact duplicate recursive graphs
+	 * before sorting or resolving IDs; nominal argument lookup requires one
+	 * record identity. libbpf retains conflicting layouts and qualifiers.
+	 */
+	err = btf__dedup(obj->btf, NULL);
+	if (err) {
+		pr_err("FAILED to deduplicate BTF: %s\n", strerror(-err));
+		return err;
+	}
+
 	err = sort_btf_by_name(obj->btf);
 	if (err) {
 		pr_err("FAILED to sort BTF: %s\n", strerror(errno));
@@ -2174,7 +2204,10 @@ int main(int argc, const char **argv)
 	};
 	const char *btfids_path = NULL;
 	struct btf_links btf_links = {};
+	const char *percpu_alias = NULL;
 	bool fatal_warnings = false;
+	bool native_set = false;
+	bool preserve_ids = false;
 	bool resolve_btfids = true;
 	bool fmodret_scan = false;
 	const char *fmodret_deny = NULL;
@@ -2201,6 +2234,12 @@ int main(int argc, const char **argv)
 			     "patch a BTF link with --patch_btfids", parse_btf_link),
 		OPT_STRING(0, "patch_btfids", &btfids_path, "file",
 			   "path to .BTF_ids section data blob to patch into ELF file"),
+		OPT_STRING(0, "percpu-layout", &percpu_alias, "symbol",
+			   "describe the existing per-CPU section through this base alias"),
+		OPT_BOOLEAN(0, "native-set", &native_set,
+			    "preserve original prototypes and contracts for the declared native set"),
+		OPT_BOOLEAN(0, "preserve-ids", &preserve_ids,
+			    "resolve IDs using finalized input BTF without transforming or sorting its types"),
 		OPT_END()
 	};
 	int err = -1;
@@ -2214,6 +2253,11 @@ int main(int argc, const char **argv)
 		goto out;
 	}
 
+	/* Finalized BTF can already be referenced by compiled objects. Sorting
+	 * it again renumbers those references even when no function changed.
+	 * This mode performs symbol resolution/patching only; kernel validation
+	 * and all program-load checks remain the same.
+	 */
 	obj.path = argv[0];
 
 	if (btfids_path) {
@@ -2254,14 +2298,26 @@ int main(int argc, const char **argv)
 
 	if (load_btf(&obj))
 		goto out;
-
-	if (btf2btf(&obj))
+	if (native_set && native_set_btf(&obj))
 		goto out;
+
+	if (!preserve_ids && btf2btf(&obj))
+		goto out;
+	if (percpu_alias) {
+		struct btf *view;
+
+		view = btf_percpu_layout(obj.btf, percpu_alias);
+
+		if (!view)
+			goto out;
+		btf__free(obj.btf);
+		obj.btf = view;
+	}
 
 	if (fmodret_scan && fmodret_tag(obj.efile.elf, obj.btf, fmodret_deny, verbose))
 		goto out;
 
-	if (finalize_btf(&obj))
+	if (!preserve_ids && finalize_btf(&obj))
 		goto out;
 
 	if (!resolve_btfids)

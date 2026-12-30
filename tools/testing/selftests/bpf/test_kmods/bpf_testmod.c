@@ -342,6 +342,10 @@ __bpf_kfunc u64 bpf_kfunc_arena_stack_arg_test(u64 a, u64 b, u64 c, u64 d, u64 e
 __bpf_kfunc u64 bpf_kfunc_arena_mixed_test(u64 *a__arena, u64 *b__arena__nullable)
 {
 	return *a__arena + (b__arena__nullable ? *b__arena__nullable : 0);
+__bpf_kfunc __noreturn void bpf_kfunc_noreturn_test(void)
+{
+	for (;;)
+		cpu_relax();
 }
 
 __bpf_kfunc void bpf_kfunc_dynptr_test(struct bpf_dynptr *ptr,
@@ -1074,6 +1078,7 @@ BTF_ID_FLAGS(func, bpf_kfunc_arena_cap_nullable_test)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_args5_test)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_stack_arg_test)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_mixed_test)
+BTF_ID_FLAGS(func, bpf_kfunc_noreturn_test, KF_NORETURN)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test_mem_len_pass1)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test_const_mem)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test_const_struct)

@@ -334,7 +334,7 @@ int bpf_prog_load(enum bpf_prog_type prog_type,
 		  const struct bpf_insn *insns, size_t insn_cnt,
 		  struct bpf_prog_load_opts *opts)
 {
-	const size_t attr_sz = offsetofend(union bpf_attr, entry_rec_size);
+	const size_t attr_sz = offsetofend(union bpf_attr, native_seqs_size);
 	void *finfo = NULL, *linfo = NULL;
 	const char *func_info, *line_info;
 	__u32 log_size, log_level, attach_prog_fd, attach_btf_obj_fd;
@@ -408,6 +408,12 @@ int bpf_prog_load(enum bpf_prog_type prog_type,
 
 	attr.fd_array = ptr_to_u64(OPTS_GET(opts, fd_array, NULL));
 	attr.fd_array_cnt = OPTS_GET(opts, fd_array_cnt, 0);
+	attr.ebpfos_field_accesses = ptr_to_u64(OPTS_GET(opts, ebpfos_field_accesses, NULL));
+	attr.ebpfos_field_access_cnt = OPTS_GET(opts, ebpfos_field_access_cnt, 0);
+	attr.trusted_stack_sizes = ptr_to_u64(OPTS_GET(opts, trusted_stack_sizes, NULL));
+	attr.trusted_stack_size_cnt = OPTS_GET(opts, trusted_stack_size_cnt, 0);
+	attr.native_seqs = ptr_to_u64(OPTS_GET(opts, native_seqs, NULL));
+	attr.native_seqs_size = OPTS_GET(opts, native_seqs_size, 0);
 
 	attr.entries = ptr_to_u64(OPTS_GET(opts, entries, NULL));
 	attr.entry_cnt = OPTS_GET(opts, entry_cnt, 0);
@@ -878,6 +884,14 @@ int bpf_link_create(int prog_fd, int target_fd,
 	}
 
 	switch (attach_type) {
+	case BPF_TRACE_ENTRY:
+	case BPF_CGROUP_ENTRY:
+		attr.link_create.entry.count = OPTS_GET(opts, entry.count, 0);
+		attr.link_create.entry.target_btf_ids = ptr_to_u64(OPTS_GET(opts, entry.target_btf_ids, NULL));
+		attr.link_create.entry.prog_fds = ptr_to_u64(OPTS_GET(opts, entry.prog_fds, NULL));
+		attr.link_create.entry.operations_count = OPTS_GET(opts, entry.operations_count, 0);
+		attr.link_create.entry.operations_fds = ptr_to_u64(OPTS_GET(opts, entry.operations_fds, NULL));
+		break;
 	case BPF_TRACE_ITER:
 		attr.link_create.iter_info = ptr_to_u64(iter_info);
 		attr.link_create.iter_info_len = iter_info_len;
@@ -1092,6 +1106,14 @@ int bpf_link_update(int link_fd, int new_prog_fd,
 		attr.link_update.old_prog_fd = OPTS_GET(opts, old_prog_fd, 0);
 	else if (OPTS_GET(opts, old_map_fd, 0))
 		attr.link_update.old_map_fd = OPTS_GET(opts, old_map_fd, 0);
+	attr.link_update.entry.count = OPTS_GET(opts, entry.count, 0);
+	attr.link_update.entry.prog_fds = ptr_to_u64(OPTS_GET(opts, entry.prog_fds, NULL));
+	attr.link_update.entry.old_prog_fds = ptr_to_u64(OPTS_GET(opts, entry.old_prog_fds, NULL));
+	attr.link_update.entry.operations_count = OPTS_GET(opts, entry.operations_count, 0);
+	attr.link_update.entry.operations_fds = ptr_to_u64(OPTS_GET(opts, entry.operations_fds, NULL));
+	attr.link_update.entry.old_operations_fds = ptr_to_u64(OPTS_GET(opts, entry.old_operations_fds, NULL));
+	attr.link_update.entry.migration_prog_fd = OPTS_GET(opts, entry.migration_prog_fd, 0);
+	attr.link_update.entry.reverse_prog_fd = OPTS_GET(opts, entry.reverse_prog_fd, 0);
 
 	ret = sys_bpf(BPF_LINK_UPDATE, &attr, attr_sz);
 	return libbpf_err_errno(ret);

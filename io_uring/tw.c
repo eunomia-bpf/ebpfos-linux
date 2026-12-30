@@ -7,6 +7,9 @@
 #include <linux/sched/signal.h>
 #include <linux/io_uring.h>
 #include <linux/indirect_call_wrapper.h>
+#ifdef CONFIG_EBPFOS_PLT
+#include <linux/ebpfos_task_rule.h>
+#endif
 
 #include "io_uring.h"
 #include "tctx.h"
@@ -15,6 +18,41 @@
 #include "eventfd.h"
 #include "wait.h"
 #include "mpscq.h"
+
+#ifdef CONFIG_EBPFOS_PLT
+/* Native callback dispatch under the retained file/request decision. */
+static inline void io_run_bound_work(struct io_kiocb *req, struct io_tw_state ts)
+{
+ struct ebpfos_task_rule_state binding = ebpfos_task_rule_enter(req->ebpfos_binding);
+ INDIRECT_CALL_2(req->io_task_work.func, io_poll_task_func, io_req_rw_complete,
+  (struct io_tw_req){req}, ts);
+ ebpfos_task_rule_leave(binding);
+}
+#else
+#define io_run_bound_work(req, ts) INDIRECT_CALL_2(req->io_task_work.func, io_poll_task_func, io_req_rw_complete, (struct io_tw_req){req}, ts)
+#endif
+
+void io_fallback_req_func(struct work_struct *work)
+{
+	struct io_ring_ctx *ctx = container_of(work, struct io_ring_ctx,
+						fallback_work.work);
+	struct llist_node *node = llist_del_all(&ctx->fallback_llist);
+	struct io_kiocb *req, *tmp;
+	struct io_tw_state ts = {};
+
+	percpu_ref_get(&ctx->refs);
+	mutex_lock(&ctx->uring_lock);
+	ts.cancel = io_should_terminate_tw(ctx);
+	llist_for_each_entry_safe(req, tmp, node, io_task_work.node)
+#ifdef CONFIG_EBPFOS_PLT
+		io_run_bound_work(req, ts);
+#else
+		req->io_task_work.func((struct io_tw_req){req}, ts);
+#endif
+	io_submit_flush_completions(ctx);
+	mutex_unlock(&ctx->uring_lock);
+	percpu_ref_put(&ctx->refs);
+}
 
 static void ctx_flush_and_put(struct io_ring_ctx *ctx, io_tw_token_t tw)
 {
@@ -93,9 +131,7 @@ void tctx_task_work_run(struct io_uring_task *tctx, unsigned int max_entries,
 			percpu_ref_get(&ctx->refs);
 			ts.cancel = io_should_terminate_tw(ctx);
 		}
-		INDIRECT_CALL_2(req->io_task_work.func,
-				io_poll_task_func, io_req_rw_complete,
-				(struct io_tw_req){req}, ts);
+		io_run_bound_work(req, ts);
 		(*count)++;
 		/*
 		 * Break if most recent pop emptied the queue. This helps
@@ -364,17 +400,14 @@ static int __io_run_local_work_loop(struct io_ring_ctx *ctx,
 {
 	int ret = 0;
 
-	while (ret < events) {
-		struct llist_node *node = mpscq_pop(&ctx->work_list, &ctx->work_head);
-		struct io_kiocb *req;
-
-		if (!node)
+	while (*node) {
+		struct llist_node *next = (*node)->next;
+		struct io_kiocb *req = container_of(*node, struct io_kiocb,
+						    io_task_work.node);
+		io_run_bound_work(req, tw);
+		*node = next;
+		if (++ret >= events)
 			break;
-		req = container_of(node, struct io_kiocb, io_task_work.node);
-		INDIRECT_CALL_2(req->io_task_work.func,
-				io_poll_task_func, io_req_rw_complete,
-				(struct io_tw_req){req}, tw);
-		ret++;
 	}
 
 	return ret;

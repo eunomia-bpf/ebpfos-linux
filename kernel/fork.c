@@ -20,6 +20,7 @@
 #include <linux/sched/numa_balancing.h>
 #include <linux/sched/stat.h>
 #include <linux/sched/task.h>
+#include <linux/ebpfos_task_rule.h>
 #include <linux/sched/task_stack.h>
 #include <linux/sched/cputime.h>
 #include <linux/sched/ext.h>
@@ -558,6 +559,7 @@ void free_task(struct task_struct *tsk)
 	arch_release_task_struct(tsk);
 	if (tsk->flags & PF_KTHREAD)
 		free_kthread_struct(tsk);
+	ebpfos_task_rule_free(tsk);
 	bpf_task_storage_free(tsk);
 	put_task_exec_state(rcu_access_pointer(tsk->exec_state));
 	free_task_struct(tsk);
@@ -1006,6 +1008,7 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	RCU_INIT_POINTER(tsk->bpf_storage, NULL);
 	tsk->bpf_ctx = NULL;
 #endif
+	ebpfos_task_rule_fork(tsk);
 	return tsk;
 
 free_ipi_mask:
@@ -2618,6 +2621,9 @@ __latent_entropy struct task_struct *copy_process(
 	 * hook. cgroup_post_fork() should come before sched_post_fork().
 	 */
 	cgroup_post_fork(p, args);
+#ifdef CONFIG_EBPFOS_PLT
+	ebpfos_task_rule_started(p);
+#endif
 	sched_post_fork(p);
 	perf_event_fork(p);
 

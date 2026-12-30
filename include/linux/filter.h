@@ -53,6 +53,20 @@ struct kallsyms_name_query;
 #define BPF_REG_ARG5	BPF_REG_5
 #define BPF_REG_CTX	BPF_REG_6
 #define BPF_REG_FP	BPF_REG_10
+#define BPF_REG_ARG6	BPF_REG_12
+#define BPF_REG_ARG_SP	BPF_REG_11
+#define BPF_REG_ARG_FP	BPF_REG_14
+
+/* Physical argument order of the native x86 integer calling convention. */
+static inline u32 bpf_arg_regno(u32 index)
+{
+	return index == 5 ? BPF_REG_ARG6 : BPF_REG_1 + index;
+}
+
+static inline bool bpf_is_arg_reg(u32 reg)
+{
+	return (reg >= BPF_REG_1 && reg <= BPF_REG_5) || reg == BPF_REG_ARG6;
+}
 
 /* Additional register mappings for converted user programs. */
 #define BPF_REG_A	BPF_REG_0
@@ -107,13 +121,17 @@ struct kallsyms_name_query;
  */
 #define BPF_SYM_ELF_TYPE	't'
 
-/* BPF program can access up to 512 bytes of stack space. */
+/* The JIT and verifier share the configured native-stack budget. */
+#ifdef CONFIG_BPF_STACK_SHIFT
+#define MAX_BPF_STACK	(1U << CONFIG_BPF_STACK_SHIFT)
+#else
 #define MAX_BPF_STACK	512
 /*
  * Stack budget of a program on a JIT that lays out frames of that size.
  * The interpreter and JITs without such support keep MAX_BPF_STACK.
  */
 #define MAX_BPF_STACK_JIT	2048
+#endif
 
 /* Helper macros for filter block array initializers. */
 
@@ -1547,6 +1565,9 @@ u64 bpf_fault_unwind_target(u64 end);
 bool bpf_jit_supports_stack_args(void);
 bool bpf_jit_supports_arena_args(void);
 bool bpf_jit_supports_far_kfunc_call(void);
+bool bpf_jit_supports_exceptions(void);
+bool bpf_jit_supports_callx(void);
+bool bpf_jit_supports_native_args(void);
 bool bpf_jit_supports_ptr_xchg(void);
 bool bpf_jit_supports_arena(void);
 bool bpf_jit_supports_insn(struct bpf_insn *insn, bool in_arena);

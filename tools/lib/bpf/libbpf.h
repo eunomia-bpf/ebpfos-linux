@@ -1045,6 +1045,18 @@ bpf_program__set_expected_attach_type(struct bpf_program *prog,
 
 LIBBPF_API __u32 bpf_program__flags(const struct bpf_program *prog);
 LIBBPF_API int bpf_program__set_flags(struct bpf_program *prog, __u32 flags);
+LIBBPF_API int bpf_program__set_ebpfos_field_accesses(
+	struct bpf_program *prog, const struct bpf_ebpfos_field_access *fields,
+	__u32 count);
+/* Select the load's admission profile: BPF_POLICY_SAFE sets
+ * BPF_F_SAFETY_POLICY (static sleepable, pairing and field-write checks,
+ * verified tier only); BPF_POLICY_LIVEPATCH clears it (existing behavior).
+ * POLICY is an enum bpf_safety_policy value; the plain integer keeps this
+ * header usable where the kernel's linux/bpf.h is not the one on the
+ * include path. Must be called before the object is loaded.
+ */
+LIBBPF_API int bpf_program__set_safety_policy(struct bpf_program *prog,
+	__u32 policy);
 
 /**
  * @brief **bpf_program__add_flags()** adds one or more flags to the BPF
@@ -2057,6 +2069,18 @@ typedef int (*libbpf_prog_setup_fn_t)(struct bpf_program *prog, long cookie);
  */
 typedef int (*libbpf_prog_prepare_load_fn_t)(struct bpf_program *prog,
 					     struct bpf_prog_load_opts *opts, long cookie);
+
+/**
+ * @brief **bpf_program__set_prepare_load_fn()** adds a per-program load callback.
+ * It runs after the section handler has prepared the program's load options,
+ * preserving its type, attach target and section-specific flags. The callback
+ * receives the final relocated function information. It runs for ordinary
+ * object loads and bpf_program__clone(), before explicit clone overrides.
+ * Pass NULL to remove the callback. The hook may also be changed before
+ * a later clone of a loaded object.
+ */
+LIBBPF_API int bpf_program__set_prepare_load_fn(struct bpf_program *prog,
+					     libbpf_prog_prepare_load_fn_t fn, long cookie);
 
 /* Called during skeleton attach or through bpf_program__attach(). If
  * auto-attach is not supported, callback should return 0 and set link to

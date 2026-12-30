@@ -8,6 +8,10 @@
  *  Copyright (C) 1998-2024  Ingo Molnar, Red Hat
  */
 #define INSTANTIATE_EXPORTED_MIGRATE_DISABLE
+#include <linux/ebpfos_ptview.h>
+#include <linux/ebpfos.h>
+#include <linux/btf.h>
+#include <linux/btf_ids.h>
 #include <linux/sched.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer_api.h>
@@ -5601,7 +5605,17 @@ context_switch(struct rq *rq, struct task_struct *prev,
 	 * kernel ->   user   switch + mmdrop_lazy_tlb() active
 	 *   user ->   user   switch
 	 */
-	if (!next->mm) {				// to kernel
+	if (!next->mm && ebpfos_ptview_mm(prev->active_mm)) {
+		/* Unresolved kernel threads must not borrow a task's private
+		 * kernel half. Resolved work explicitly uses kthread_use_mm(). */
+		switch_mm_irqs_off(prev->active_mm, &init_mm, next);
+		next->active_mm = &init_mm;
+		mmgrab_lazy_tlb(&init_mm);
+		if (!prev->mm) {
+			rq->prev_mm = prev->active_mm;
+			prev->active_mm = NULL;
+		}
+	} else if (!next->mm) {			// to kernel
 		enter_lazy_tlb(prev->active_mm, next);
 
 		next->active_mm = prev->active_mm;
@@ -9012,8 +9026,312 @@ void __init sched_init_smp(void)
 	sched_smp_initialized = true;
 }
 
+#ifdef CONFIG_EBPFOS
+EBPFOS_BORROW_TYPE(rq)
+EBPFOS_BORROW_TYPE(task_struct)
+
+#if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
+BTF_ID_LIST_SINGLE(fair_trace_entry, func, set_next_task_fair)
+BTF_KFUNCS_START_OPTIONAL(idle_wake_trace)
+BTF_ID_FLAGS(func, __do_trace_sched_wake_idle_without_ipi)
+BTF_KFUNCS_END(idle_wake_trace)
+BTF_KFUNCS_START_OPTIONAL(resched_trace)
+BTF_ID_FLAGS(func, __do_trace_sched_set_need_resched_tp, KF_RCU)
+BTF_KFUNCS_END(resched_trace)
+BTF_KFUNCS_START_OPTIONAL(entity_trace)
+BTF_ID_FLAGS(func, __do_trace_pelt_se_tp)
+BTF_KFUNCS_END(entity_trace)
+#ifndef CONFIG_FAIR_GROUP_SCHED
+BTF_KFUNCS_START_OPTIONAL(cfs_trace)
+BTF_ID_FLAGS(func, __do_trace_pelt_cfs_policy_tp)
+BTF_KFUNCS_END(cfs_trace)
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+BTF_KFUNCS_START_OPTIONAL(fair_dequeue_call)
+BTF_ID_FLAGS(func, __dequeue_entity)
+BTF_KFUNCS_END(fair_dequeue_call)
+
+/* Without groups the selected entity belongs to the task CPU's CFS
+ * queue. At class entry se.on_rq means it is still in the locked tree.
+ * Leave cached minimum, rebalance and weighted totals together.
+ */
+static const struct ebpfos_guarded_member fair_dequeue = {
+	.record = &runqueues.cfs,
+	.guard_off = offsetof(struct task_struct, se.on_rq),
+	.grant = "rq.cfs.dequeue",
+};
+#endif
+#endif
+
+#if defined(CONFIG_SCHED_HRTICK) && defined(CONFIG_HIGH_RES_TIMERS) && \
+    defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_JUMP_LABEL)
+BTF_KFUNCS_START_OPTIONAL(fair_tick_call)
+BTF_ID_FLAGS(func, hrtick_start_fair)
+BTF_KFUNCS_END(fair_tick_call)
+
+/* The class callback holds the runqueue lock. Keep the delay calculation,
+ * remote notification and timer ownership inside the scheduler.
+ */
+static int __init sched_register_tick(u32 entry)
+{
+	static struct ebpfos_guarded_call tick __ro_after_init = {
+		.calls = &fair_tick_call,
+		.features = &sysctl_sched_features,
+		.mask = BIT(__SCHED_FEAT_HRTICK),
+		.active = &__cpu_active_mask,
+		.enabled = &hrtimer_highres_enabled_key,
+		.cpu_off = offsetof(struct rq, cpu),
+		.task_cpu_off = offsetof(struct task_struct, thread_info.cpu),
+	};
+
+	tick.entry_id = entry;
+	return ebpfos_register_guarded_call(&tick);
+}
+#else
+static int __init sched_register_tick(u32 entry) { return 0; }
+#endif
+
+static struct ebpfos_trace_contract resched_event __ro_after_init = {
+	.calls = &resched_trace,
+	.event = &__tracepoint_sched_set_need_resched_tp,
+	.flag_mask = BIT(TIF_NEED_RESCHED) | BIT(TIF_NEED_RESCHED_LAZY),
+};
+
+static int __init sched_register_trace_contract(void)
+{
+	static struct ebpfos_trace_contract wake __ro_after_init = {
+		.calls = &idle_wake_trace,
+		.event = &__tracepoint_sched_wake_idle_without_ipi,
+	};
+	static struct ebpfos_trace_contract entity __ro_after_init = {
+		.calls = &entity_trace,
+		.event = &__tracepoint_pelt_se_tp,
+		.owner_id = ebpfos_task_struct,
+		.owner_arg = 1,
+		.member_off = offsetof(struct task_struct, se),
+	};
+#ifndef CONFIG_FAIR_GROUP_SCHED
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	static struct ebpfos_guarded_call dequeue __ro_after_init = {
+		.calls = &fair_dequeue_call,
+		.member = &fair_dequeue,
+	};
+#endif
+	static struct ebpfos_trace_contract queue __ro_after_init = {
+		.calls = &cfs_trace,
+		.event = &__tracepoint_pelt_cfs_tp,
+		.owner_arg = 1,
+		.cpu_member = &runqueues.cfs,
+	};
+#endif
+	int err;
+
+	static_assert(__same_type(__do_trace_sched_wake_idle_without_ipi, void (int)));
+	static_assert(__same_type(__do_trace_sched_set_need_resched_tp,
+				  void (struct task_struct *, int, int)));
+	static_assert(__same_type(__do_trace_pelt_se_tp, void (struct sched_entity *)));
+	if (tracepoint_is_faultable(wake.event) || tracepoint_is_faultable(resched_event.event) ||
+	    tracepoint_is_faultable(entity.event))
+		return -EINVAL;
+	entity.entry_id = wake.entry_id = resched_event.entry_id = fair_trace_entry[0];
+	err = ebpfos_register_trace_contract(&wake);
+	if (!err)
+		err = ebpfos_register_trace_contract(&resched_event);
+	if (!err)
+		err = ebpfos_register_trace_contract(&entity);
+#ifndef CONFIG_FAIR_GROUP_SCHED
+	if (!err && !tracepoint_is_faultable(queue.event)) {
+		queue.entry_id = fair_trace_entry[0];
+		err = ebpfos_register_trace_contract(&queue);
+	}
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	static_assert(sizeof_field(struct task_struct, se.on_rq) == 1);
+	dequeue.entry_id = fair_trace_entry[0];
+	if (!err)
+		err = ebpfos_register_guarded_call(&dequeue);
+#endif
+#endif
+	return err ?: sched_register_tick(fair_trace_entry[0]);
+}
+late_initcall(sched_register_trace_contract);
+#endif
+
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK)
+/* The class receives the selected task under the runqueue lock. Its CPU
+ * is assigned, but need not be the CPU executing the callback.
+ */
+static bool sched_selected_task(unsigned long address, u32 index)
+{
+	const struct sched_class *class;
+
+	if (!address || index != 1)
+		return false;
+	for_each_class(class)
+		if ((unsigned long)class->set_next_task == address)
+			return true;
+	return false;
+}
+#endif
+
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
+/* With one CFS queue per CPU, task_rq(p)->cfs is protected by the
+ * runqueue lock held across the class callback.
+ */
+static bool sched_selected_rq(unsigned long address, u32 index)
+{
+	return address && !index && address == (unsigned long)fair_sched_class.set_next_task;
+}
+
+/* account_entity_enqueue links a queued task into this runqueue under
+ * its lock. Dequeue unlinks it under the same lock. With group scheduling
+ * disabled there is no throttled group between the task and this list.
+ */
+BTF_ID_LIST_SINGLE(sched_link, struct, list_head)
+static const struct ebpfos_list_move fair_move = {
+	.link_type = sched_link,
+	.guard_off = offsetof(struct task_struct, on_rq),
+	.queued = TASK_ON_RQ_QUEUED,
+	.node_off = offsetof(struct task_struct, se.group_node),
+	.move_grant = "rq.cfs_tasks.move",
+	.next_grant = "task_struct.se.group_node.next",
+	.prev_grant = "task_struct.se.group_node.prev",
+	.first_grant = "rq.cfs_tasks.next",
+};
+
+BTF_ID_LIST_SINGLE(timeline_entity, struct, sched_entity)
+static const struct ebpfos_member_read timeline_root = {
+	.slot = &runqueues.cfs.tasks_timeline.rb_root.rb_node,
+	.container = timeline_entity,
+	.member_off = offsetof(struct sched_entity, run_node),
+	.word_off = offsetof(struct sched_entity, min_slice),
+};
+
+/* Only the selected task receives these timestamps in the class entry. */
+#define ENTITY_FIELD(field) { offsetof(struct task_struct, se.field), \
+			      sizeof_field(struct task_struct, se.field), "task_struct.se." #field }
+static const struct ebpfos_record_field selected_times[] = {
+	ENTITY_FIELD(vprot),
+	ENTITY_FIELD(exec_start),
+	ENTITY_FIELD(prev_sum_exec_runtime),
+	{}
+};
+
+static const struct ebpfos_record_field selected_avg[] = {
+	ENTITY_FIELD(avg.last_update_time),
+	ENTITY_FIELD(avg.load_sum),
+	ENTITY_FIELD(avg.runnable_sum),
+	ENTITY_FIELD(avg.util_sum),
+	ENTITY_FIELD(avg.period_contrib),
+	ENTITY_FIELD(avg.load_avg),
+	ENTITY_FIELD(avg.runnable_avg),
+	ENTITY_FIELD(avg.util_avg),
+	ENTITY_FIELD(avg.util_est),
+	{}
+};
+#undef ENTITY_FIELD
+
+/* Only the selected task's entity may become current. The runqueue
+ * keeps it live until put_prev_entity() clears this slot under the lock.
+ */
+static const struct ebpfos_member_slot current_entity = {
+	.slot = &runqueues.cfs.curr,
+	.grant = "__percpu_layout.runqueues.cfs.curr",
+};
+
+static struct ebpfos_percpu_clear next_buddy __ro_after_init = {
+	.slot = &runqueues.cfs.next,
+	.member_off = offsetof(struct task_struct, se),
+	.grant = "__percpu_layout.runqueues.cfs.next",
+};
+
+#if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
+BTF_ID_LIST_SINGLE(cfs_record, struct, cfs_rq)
+#define CFS_FIELD(f, ...) { offsetof(struct cfs_rq, f), sizeof_field(struct cfs_rq, f), \
+			   "__percpu_layout.runqueues.cfs." #f, __VA_ARGS__ }
+static const struct ebpfos_record_field removed_clears[] = {
+	CFS_FIELD(removed.nr),
+	CFS_FIELD(removed.load_avg),
+	CFS_FIELD(removed.util_avg),
+	CFS_FIELD(removed.runnable_avg),
+	{}
+};
+
+/* The class entry holds the runqueue lock across dequeue and PELT.
+ * Only the direct dequeue frame needs the weighted totals. The inner
+ * lock protects the removed counters separately.
+ */
+static const struct ebpfos_record_field accounting_updates[] = {
+	CFS_FIELD(sum_weight, .direct_only = true),
+	CFS_FIELD(sum_w_vruntime, .direct_only = true),
+	CFS_FIELD(avg.last_update_time),
+	CFS_FIELD(avg.period_contrib),
+	CFS_FIELD(avg.load_avg),
+	CFS_FIELD(avg.load_sum),
+	CFS_FIELD(avg.util_avg),
+	CFS_FIELD(avg.util_sum),
+	CFS_FIELD(avg.runnable_avg),
+	CFS_FIELD(avg.runnable_sum),
+	{}
+};
+#undef CFS_FIELD
+
+static const struct ebpfos_record_lock removed_lock = {
+	.clears = removed_clears,
+	.updates = accounting_updates,
+	.record = &runqueues.cfs,
+	.type = cfs_record,
+	.offset = offsetof(struct cfs_rq, removed.lock),
+	.acquire = (unsigned long)_raw_spin_lock,
+	.release = (unsigned long)_raw_spin_unlock,
+};
+#endif
+#endif
+
+/* Without proxy execution curr and donor occupy the same slot. */
+static struct ebpfos_borrow rq_borrows[] __ro_after_init = {
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
+	{ EBPFOS_FIELD(rq, cfs_tasks), .live_arg = sched_selected_rq, .move = &fair_move },
+#endif
+	{ EBPFOS_FIELD(rq, curr), .target_id = ebpfos_task_struct,
+#if defined(CONFIG_SMP) && defined(CONFIG_TRACEPOINTS)
+	  .trace = &resched_event,
+#endif
+	},
+#ifdef CONFIG_SCHED_PROXY_EXEC
+	{ EBPFOS_FIELD(rq, donor), .target_id = ebpfos_task_struct },
+#endif
+#ifdef CONFIG_SMP
+	{ EBPFOS_FIELD(rq, cpu), .cpu_index = true,
+#ifdef CONFIG_TRACEPOINTS
+	  .trace = &resched_event,
+#endif
+	},
+#ifdef CONFIG_THREAD_INFO_IN_TASK
+	{ EBPFOS_FIELD(task_struct, thread_info.cpu), .live_arg = sched_selected_task,
+	  .cpu_index = true,
+#ifndef CONFIG_FAIR_GROUP_SCHED
+	  .clear = &next_buddy,
+	  .member_read = &timeline_root,
+	  .entry_updates = selected_times,
+	  .private_updates = selected_avg,
+	  .selected_slot = &current_entity,
+#if !defined(CONFIG_INLINE_SPIN_LOCK) && defined(CONFIG_UNINLINE_SPIN_UNLOCK)
+	  .record_lock = &removed_lock,
+#endif
+#endif
+	},
+#endif
+#endif
+};
+#endif
+
 static int __init migration_init(void)
 {
+#ifdef CONFIG_EBPFOS
+#if defined(CONFIG_SMP) && defined(CONFIG_THREAD_INFO_IN_TASK) && !defined(CONFIG_FAIR_GROUP_SCHED)
+	next_buddy.entry = (unsigned long)fair_sched_class.set_next_task;
+#endif
+	ebpfos_register_borrows(rq_borrows, ARRAY_SIZE(rq_borrows));
+#endif
 	sched_cpu_starting(smp_processor_id());
 	return 0;
 }

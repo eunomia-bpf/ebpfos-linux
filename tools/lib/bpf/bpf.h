@@ -135,6 +135,13 @@ struct bpf_prog_load_opts {
 	struct bpf_prog_entry *entries;
 	__u32 entry_cnt;
 	__u32 entry_rec_size;
+	/* Exact vmlinux-BTF scalar fields declared by the component runtime. */
+	const struct bpf_ebpfos_field_access *ebpfos_field_accesses;
+	__u32 ebpfos_field_access_cnt;
+	const __u32 *trusted_stack_sizes;
+	__u32 trusted_stack_size_cnt;
+	const void *native_seqs;
+	__u32 native_seqs_size;
 	size_t :0;
 };
 #define bpf_prog_load_opts__last_field entry_rec_size
@@ -493,6 +500,13 @@ struct bpf_link_create_opts {
 			union bpf_iter_link_info *info;
 			__u32 len;
 		} iter;
+		struct {
+			__u32 count;
+			const __u32 *target_btf_ids;
+			const int *prog_fds;
+			__u32 operations_count;
+			const int *operations_fds;
+		} entry;
 	};
 	size_t :0;
 };
@@ -509,8 +523,18 @@ struct bpf_link_update_opts {
 	__u32 flags;	   /* extra flags */
 	__u32 old_prog_fd; /* expected old program FD */
 	__u32 old_map_fd;  /* expected old map FD */
+	struct {
+		__u32 count;
+		const int *prog_fds;
+		const int *old_prog_fds;
+		__u32 operations_count;
+		const int *operations_fds;
+		const int *old_operations_fds;
+		__u32 migration_prog_fd;
+		__u32 reverse_prog_fd;
+	} entry;
 };
-#define bpf_link_update_opts__last_field old_map_fd
+#define bpf_link_update_opts__last_field entry.reverse_prog_fd
 
 LIBBPF_API int bpf_link_update(int link_fd, int new_prog_fd,
 			       const struct bpf_link_update_opts *opts);

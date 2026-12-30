@@ -579,6 +579,60 @@ show_perf_event_event_json(struct bpf_link_info *info, json_writer_t *wtr)
 		free((void *)perf_config);
 }
 
+static int show_entry_members(int fd, struct bpf_link_info *info, bool json)
+{
+ struct bpf_link_info full = {};
+ __u32 len = sizeof(full), i, count = info->entry.count;
+ __u32 *targets = calloc(count ? count : 1, sizeof(*targets));
+ __u32 *programs = calloc(count ? count : 1, sizeof(*programs));
+ __u32 operations_count = info->entry.operations_count;
+ __u32 *operations = calloc(operations_count ? operations_count : 1, sizeof(*operations));
+ int err = -ENOMEM;
+ if (!targets || !programs || !operations) goto out;
+ full.entry.count = count;
+ full.entry.target_btf_ids = count ? ptr_to_u64(targets) : 0;
+ full.entry.prog_ids = count ? ptr_to_u64(programs) : 0;
+ full.entry.operations_count = operations_count;
+ full.entry.operations_ids = operations_count ? ptr_to_u64(operations) : 0;
+ err = bpf_link_get_info_by_fd(fd, &full, &len);
+ if (err) goto out;
+ if (json) {
+  jsonw_uint_field(json_wtr, "count", full.entry.count);
+  jsonw_uint_field(json_wtr, "target_btf_obj_id", full.entry.target_btf_obj_id);
+  jsonw_uint_field(json_wtr, "revision", full.entry.revision);
+  jsonw_uint_field(json_wtr, "cgroup_id", full.entry.cgroup_id);
+  jsonw_bool_field(json_wtr, "detached", full.entry.detached);
+  jsonw_uint_field(json_wtr, "epoch_flags", full.entry.epoch_flags);
+  jsonw_uint_field(json_wtr, "migration_prog_id", full.entry.migration_prog_id);
+  jsonw_uint_field(json_wtr, "reverse_prog_id", full.entry.reverse_prog_id);
+  jsonw_name(json_wtr, "operations_ids");
+  jsonw_start_array(json_wtr);
+  for (i = 0; i < operations_count; ++i) jsonw_uint(json_wtr, operations[i]);
+  jsonw_end_array(json_wtr);
+  jsonw_name(json_wtr, "members");
+  jsonw_start_array(json_wtr);
+  for (i = 0; i < count; ++i) {
+   jsonw_start_object(json_wtr);
+   jsonw_uint_field(json_wtr, "target_btf_id", targets[i]);
+   jsonw_uint_field(json_wtr, "prog_id", programs[i]);
+   jsonw_end_object(json_wtr);
+  }
+  jsonw_end_array(json_wtr);
+ } else {
+  printf("\n\tcount %u target_btf_obj_id %u revision %llu detached %u  ",
+   full.entry.count, full.entry.target_btf_obj_id, full.entry.revision, full.entry.detached);
+  printf("cgroup_id %llu  ", full.entry.cgroup_id);
+  printf("epoch_flags %u migration_prog_id %u reverse_prog_id %u  ",
+   full.entry.epoch_flags, full.entry.migration_prog_id, full.entry.reverse_prog_id);
+  for (i = 0; i < operations_count; ++i) printf("\n\toperations_id %u", operations[i]);
+  for (i = 0; i < count; ++i)
+   printf("\n\ttarget_btf_id %u prog_id %u", targets[i], programs[i]);
+ }
+out:
+ free(targets);free(programs);free(operations);
+ return err;
+}
+
 static int show_link_close_json(int fd, struct bpf_link_info *info)
 {
 	struct bpf_prog_info prog_info;
@@ -590,6 +644,14 @@ static int show_link_close_json(int fd, struct bpf_link_info *info)
 	show_link_header_json(info, json_wtr);
 
 	switch (info->type) {
+	case BPF_LINK_TYPE_KERNEL_RULE:
+		jsonw_uint_field(json_wtr, "epoch", info->kernel_rule.epoch);
+		jsonw_uint_field(json_wtr, "versions", info->kernel_rule.versions);
+		jsonw_bool_field(json_wtr, "detached", info->kernel_rule.detached);
+		break;
+	case BPF_LINK_TYPE_ENTRY:
+		if (show_entry_members(fd, info, true)) return -1;
+		break;
 	case BPF_LINK_TYPE_RAW_TRACEPOINT:
 		jsonw_string_field(json_wtr, "tp_name",
 				   u64_to_ptr(info->raw_tracepoint.tp_name));
@@ -1032,6 +1094,13 @@ static int show_link_close_plain(int fd, struct bpf_link_info *info)
 	show_link_header_plain(info);
 
 	switch (info->type) {
+	case BPF_LINK_TYPE_KERNEL_RULE:
+		printf("epoch %llu versions %u detached %u  ",
+		       info->kernel_rule.epoch, info->kernel_rule.versions, info->kernel_rule.detached);
+		break;
+	case BPF_LINK_TYPE_ENTRY:
+		if (show_entry_members(fd, info, false)) return -1;
+		break;
 	case BPF_LINK_TYPE_RAW_TRACEPOINT:
 		printf("\n\ttp '%s'  ",
 		       (const char *)u64_to_ptr(info->raw_tracepoint.tp_name));

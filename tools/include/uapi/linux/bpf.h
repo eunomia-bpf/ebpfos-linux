@@ -91,6 +91,10 @@ enum {
 	BPF_REG_8,
 	BPF_REG_9,
 	BPF_REG_10,
+	BPF_REG_11, /* Native outgoing argument pointer, read-only. */
+	BPF_REG_12 = 12,
+	/* 13 is reserved for verifier argument typing. */
+	BPF_REG_14 = 14, /* Native incoming argument pointer, read-only. */
 	__MAX_BPF_REG,
 };
 
@@ -1101,6 +1105,7 @@ enum bpf_map_type {
 	BPF_MAP_TYPE_ARENA,
 	BPF_MAP_TYPE_INSN_ARRAY,
 	BPF_MAP_TYPE_RHASH,
+	BPF_MAP_TYPE_OPERATIONS,
 	__MAX_BPF_MAP_TYPE
 };
 
@@ -1146,6 +1151,9 @@ enum bpf_prog_type {
 	BPF_PROG_TYPE_SK_LOOKUP,
 	BPF_PROG_TYPE_SYSCALL, /* a program that can execute syscalls */
 	BPF_PROG_TYPE_NETFILTER,
+	/* Source-built, resident native body. Privileged staged exception. */
+	BPF_PROG_TYPE_NATIVE,
+	BPF_PROG_TYPE_KERNEL_RULE,
 	__MAX_BPF_PROG_TYPE
 };
 
@@ -1212,6 +1220,11 @@ enum bpf_attach_type {
 	BPF_TRACE_FENTRY_MULTI,
 	BPF_TRACE_FEXIT_MULTI,
 	BPF_TRACE_FSESSION_MULTI,
+	/* Exclusive, typed non-sleepable function-body replacement. */
+	BPF_TRACE_REPLACE,
+	BPF_TRACE_ENTRY,
+	BPF_CGROUP_ENTRY,
+	BPF_KERNEL_RULE,
 	__MAX_BPF_ATTACH_TYPE
 };
 
@@ -1237,6 +1250,8 @@ enum bpf_link_type {
 	BPF_LINK_TYPE_NETKIT = 13,
 	BPF_LINK_TYPE_SOCKMAP = 14,
 	BPF_LINK_TYPE_TRACING_MULTI = 15,
+	BPF_LINK_TYPE_ENTRY = 16,
+	BPF_LINK_TYPE_KERNEL_RULE = 17,
 	__MAX_BPF_LINK_TYPE,
 };
 
@@ -1369,6 +1384,41 @@ enum bpf_perf_event_type {
 /* The verifier internal test flag. Behavior is undefined */
 #define BPF_F_TEST_REG_INVARIANTS	(1U << 7)
 
+/* Entry-link owned-layout transactions; only link/update time executes these. */
+#define BPF_F_ENTRY_EPOCH (1U << 0)
+#define BPF_ENTRY_EPOCH_APPLY 0
+#define BPF_ENTRY_EPOCH_UNDO 1
+
+/* Restrict a sleepable syscall program to the typed component-call ABI. */
+#define BPF_F_EBPFOS_COMPONENT	(1U << 10)
+
+/* CAP_SYS_ADMIN: trust kernel-source bytecode, retaining JIT preparation. */
+#define BPF_F_TRUSTED_KERNEL	(1U << 11)
+
+/* Admission and verification policy profile of the load.
+ *
+ * BPF_F_SAFETY_POLICY selects the non-breaking extension policy ("safe"):
+ * per-service specialization and policy extensions that must not crash the
+ * kernel. It rejects the trusted tier (BPF_F_TRUSTED_KERNEL with it is
+ * -EINVAL), refuses unmodeled native-sequence bodies, and enforces the
+ * static sleepable-call, lock/refcount pairing and field-write allowlist
+ * checks. An unset flag is the kernel evolution policy ("livepatch"):
+ * verified + trusted admission with the existing pre-publish checks,
+ * publication and rollback semantics unchanged.
+ */
+#define BPF_F_SAFETY_POLICY	(1U << 12)
+
+enum bpf_prog_tier {
+	BPF_PROG_TIER_VERIFIED,
+	BPF_PROG_TIER_TRUSTED,
+	BPF_PROG_TIER_NATIVE,
+};
+
+enum bpf_safety_policy {
+	BPF_POLICY_LIVEPATCH,
+	BPF_POLICY_SAFE,
+};
+
 /* link_create.kprobe_multi.flags used in LINK_CREATE command for
  * BPF_TRACE_KPROBE_MULTI attach type to create return probe.
  */
@@ -1427,6 +1477,10 @@ enum {
  *                   is struct/union.
  */
 #define BPF_PSEUDO_BTF_ID	3
+/* Program BTF for built-in native externs. Trusted preparation only.
+ * Used in ldimm64 insn[1].imm and a native call's insn.off.
+ */
+#define BPF_BTF_SOURCE		(-1)
 /* insn[0].src_reg:  BPF_PSEUDO_FUNC
  * insn[0].imm:      insn offset to the func
  * insn[1].imm:      0
@@ -1445,6 +1499,16 @@ enum {
  * bpf_call->imm == btf_id of a BTF_KIND_FUNC in the running kernel
  */
 #define BPF_PSEUDO_KFUNC_CALL	2
+/* when bpf_mov->src_reg == BPF_PSEUDO_KOP_SIDECAR,
+ * the instruction carries packed kop metadata for the immediately
+ * following kop call.
+ */
+#define BPF_PSEUDO_KOP_SIDECAR 3
+/* when bpf_call->src_reg == BPF_PSEUDO_KOP_CALL,
+ * bpf_call->imm == btf_id of a BTF_KIND_FUNC kop stub
+ */
+#define BPF_PSEUDO_KOP_CALL	4
+#define BPF_PSEUDO_NATIVE_SEQ	5
 
 enum bpf_addr_space_cast {
 	BPF_ADDR_SPACE_CAST = 1,
@@ -1601,6 +1665,18 @@ enum {
 	BPF_F_STREAM_NONBLOCK = (1U << 0),
 };
 
+/* A field write declaration for BPF_F_EBPFOS_COMPONENT programs.
+ * BTF IDs refer to the kernel attachment BTF (vmlinux without a module).
+ * func_info_idx identifies exactly one function in the load's func_info;
+ * the verifier checks each write against the writing function under safe policy.
+ */
+struct bpf_ebpfos_field_access {
+	__u32 btf_id;
+	__u32 offset;
+	__u32 size;
+	__u32 func_info_idx;
+};
+
 union bpf_attr {
 	struct { /* anonymous struct used by BPF_MAP_CREATE command */
 		__u32	map_type;	/* one of enum bpf_map_type */
@@ -1636,6 +1712,8 @@ union bpf_attr {
 		 * BPF_MAP_TYPE_BLOOM_FILTER - the lowest 4 bits indicate the
 		 * number of hash functions (if 0, the bloom filter will default
 		 * to using 5 hash functions).
+		 *
+		 * BPF_MAP_TYPE_OPERATIONS - BTF VAR ID of the native table.
 		 *
 		 * BPF_MAP_TYPE_ARENA - contains the address where user space
 		 * is going to mmap() the arena. It has to be page aligned.
@@ -1765,6 +1843,19 @@ union bpf_attr {
 		__aligned_u64	entries;
 		__u32		entry_cnt;
 		__u32		entry_rec_size;
+		/* Administrator-declared scalar kernel fields writable by this
+		 * component program. Each row is checked against vmlinux BTF.
+		 */
+		__aligned_u64	ebpfos_field_accesses;
+		__u32		ebpfos_field_access_cnt;
+		/* Trusted compiler frame sizes, in subprogram order (including
+		 * entry), from LLVM's .stack_sizes. These are not verified bounds.
+		 */
+		__aligned_u64	trusted_stack_sizes;
+		__u32		trusted_stack_size_cnt;
+		/* Native-sequence records from the object's .bpf.native section. */
+		__aligned_u64	native_seqs;
+		__u32		native_seqs_size;
 	};
 
 	struct { /* anonymous struct used by BPF_OBJ_* commands */
@@ -1985,6 +2076,20 @@ union bpf_attr {
 				__aligned_u64	cookies;
 				__u32		cnt;
 			} tracing_multi;
+			struct {
+				__u32 count;
+				__u32 reserved;
+				__aligned_u64 target_btf_ids;
+				__aligned_u64 prog_fds;
+				__u32 operations_count;
+				__u32 operations_reserved;
+				__aligned_u64 operations_fds;
+			} entry;
+			struct {
+				__u32 count;
+				__u32 reserved;
+				__aligned_u64 versions;
+			} kernel_rule;
 		};
 	} link_create;
 
@@ -2007,6 +2112,19 @@ union bpf_attr {
 			 */
 			__u32           old_map_fd;
 		};
+		/* Entry links update the complete, ordered member array. */
+		struct {
+			__u32 count;
+			__u32 reserved;
+			__aligned_u64 prog_fds;
+			__aligned_u64 old_prog_fds;
+			__u32 operations_count;
+			__u32 operations_reserved;
+			__aligned_u64 operations_fds;
+			__aligned_u64 old_operations_fds;
+			__u32 migration_prog_fd;
+			__u32 reverse_prog_fd;
+		} entry;
 	} link_update;
 
 	struct {
@@ -6918,6 +7036,12 @@ struct bpf_prog_info {
 	__u32 verified_insns;
 	__u32 attach_btf_obj_id;
 	__u32 attach_btf_id;
+	__u32 tier;
+	/* enum bpf_safety_policy: the admission profile the program loaded under. */
+	__u32 safety_policy;
+	__u32 aot_size;
+	__aligned_u64 aot_elf;
+	__aligned_u64 aot_request;
 	__u32 owner_prog_id; /* the program that has the code, see struct bpf_prog_entry */
 } __attribute__((aligned(8)));
 
@@ -6957,6 +7081,28 @@ struct bpf_link_info {
 	__u32 id;
 	__u32 prog_id;
 	union {
+		struct {
+			__u64 epoch;
+			__u32 versions;
+			__u32 detached;
+		} kernel_rule;
+		struct {
+			__u32 count;
+			__u32 target_btf_obj_id;
+			__u64 revision;
+			__aligned_u64 target_btf_ids;
+			__aligned_u64 prog_ids;
+			__u32 detached;
+			__u32 :32;
+			__u64 cgroup_id;
+			__u32 operations_count;
+			__u32 :32;
+			__aligned_u64 operations_ids;
+			__u32 epoch_flags;
+			__u32 migration_prog_id;
+			__u32 reverse_prog_id;
+			__u32 epoch_reserved;
+		} entry;
 		struct {
 			__aligned_u64 tp_name; /* in/out: tp_name buffer ptr */
 			__u32 tp_name_len;     /* in/out: tp_name buffer len */

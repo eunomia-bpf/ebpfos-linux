@@ -21,9 +21,8 @@
 #define __SYSCALL_NORETURN __SYSCALL
 
 /*
- * The sys_call_table[] is no longer used for system calls, but
- * kernel/trace/trace_syscalls.c still wants to know the system
- * call address.
+ * Task views use sys_call_table[] as their default binding. Otherwise only
+ * kernel/trace/trace_syscalls.c uses it to identify system call addresses.
  */
 #define __SYSCALL(nr, sym) __x64_##sym,
 const sys_call_ptr_t sys_call_table[] = {
@@ -56,9 +55,20 @@ static noinline long x32_sys_call(const struct pt_regs *regs, unsigned int nr)
 
 static __always_inline bool do_syscall_x64(struct pt_regs *regs, unsigned long nr)
 {
-	if (likely(nr < NR_syscalls)) {
-		nr = array_index_nospec(nr, NR_syscalls);
-		regs->ax = x64_sys_call(regs, (unsigned int)nr);
+	/*
+	 * Convert negative numbers to very high and thus out of range
+	 * numbers for comparisons.
+	 */
+	unsigned int unr = nr;
+
+	if (likely(unr < NR_syscalls)) {
+		unr = array_index_nospec(unr, NR_syscalls);
+#if defined(CONFIG_EBPFOS) && !defined(CONFIG_EBPFOS_PLT)
+		/* Resolve components at publication; no selection inside their calls. */
+		regs->ax = current->ebpfos_syscalls[unr](regs);
+#else
+		regs->ax = x64_sys_call(regs, unr);
+#endif
 		return true;
 	}
 	return false;

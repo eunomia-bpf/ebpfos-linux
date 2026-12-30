@@ -1995,6 +1995,8 @@ config KALLSYMS_LINEINFO_MODULES
 
 # end of the "standard kernel features (expert users)" menu
 
+source "kernel/ebpfos/Kconfig"
+
 config ARCH_HAS_MEMBARRIER_CALLBACKS
 	bool
 

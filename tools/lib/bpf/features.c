@@ -73,6 +73,8 @@ static int probe_kern_global_data(int token_fd)
 	insns[0].imm = map;
 
 	ret = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, insn_cnt, &prog_opts);
+	if (ret < 0)
+		ret = bpf_prog_load(BPF_PROG_TYPE_TRACEPOINT, NULL, "GPL", insns, insn_cnt, &prog_opts);
 	close(map);
 	return probe_fd(ret);
 }
@@ -728,6 +730,70 @@ static int probe_kern_percpu_data(int token_fd)
 	return probe_fd(ret);
 }
 
+static int probe_source_symbol(int token_fd, bool weak)
+{
+	enum { weak_name = sizeof("\0int\0_stext\0ksym:scalar\0probe"),
+	       weak_tag = weak_name + sizeof("__libbpf_absent_weak") };
+	static const char strs[] = "\0int\0_stext\0ksym:scalar\0probe\0__libbpf_absent_weak\0ksym:weak";
+	__u32 types[] = {
+		BTF_TYPE_INT_ENC(1, BTF_INT_SIGNED, 0, 32, 4),
+		BTF_TYPE_ENC(5, BTF_INFO_ENC(BTF_KIND_VAR, 0, 0), 1),
+		BTF_VAR_GLOBAL_ALLOCATED,
+		BTF_TYPE_ENC(12, BTF_INFO_ENC(BTF_KIND_DECL_TAG, 0, 0), 2),
+		(__u32)-1,
+		BTF_TYPE_ENC(0, BTF_INFO_ENC(BTF_KIND_FUNC_PROTO, 0, 0), 1),
+		BTF_TYPE_ENC(24, BTF_INFO_ENC(BTF_KIND_FUNC, 0, BTF_FUNC_GLOBAL), 4),
+		BTF_TYPE_ENC(weak_tag, BTF_INFO_ENC(BTF_KIND_DECL_TAG, 0, 0), 2),
+		(__u32)-1,
+	};
+	struct bpf_insn insns[] = {
+		BPF_LD_IMM64_RAW(BPF_REG_1, BPF_PSEUDO_BTF_ID, 2),
+		BPF_MOV64_IMM(BPF_REG_0, 0),
+		BPF_EXIT_INSN(),
+	};
+	struct bpf_func_info function = { .type_id = 5 };
+	char log[4096] = {};
+	LIBBPF_OPTS(bpf_prog_load_opts, opts,
+		.token_fd = token_fd,
+		.prog_flags = token_fd ? BPF_F_TOKEN_FD : 0,
+		.func_info = &function,
+		.func_info_cnt = 1,
+		.func_info_rec_size = sizeof(function),
+		.log_buf = log,
+		.log_size = sizeof(log),
+		.log_level = 1,
+	);
+	int btf_fd, fd;
+
+	types[4] = weak ? weak_name : 5;
+	btf_fd = libbpf__load_raw_btf((char *)types,
+			weak ? sizeof(types) : sizeof(types) - 4 * sizeof(__u32),
+			strs, sizeof(strs), token_fd);
+	if (btf_fd < 0)
+		return 0;
+	opts.prog_btf_fd = btf_fd;
+	insns[1].imm = BPF_BTF_SOURCE;
+	fd = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns,
+			   ARRAY_SIZE(insns), &opts);
+	if (fd < 0)
+		fd = bpf_prog_load(BPF_PROG_TYPE_TRACEPOINT, NULL, "GPL", insns,
+				   ARRAY_SIZE(insns), &opts);
+	if (fd < 0)
+		pr_debug("source scalar symbol probe: %d: %s\n", fd, log);
+	close(btf_fd);
+	return probe_fd(fd);
+}
+
+static int probe_source_scalar_symbol(int token_fd)
+{
+	return probe_source_symbol(token_fd, false);
+}
+
+static int probe_source_weak_symbol(int token_fd)
+{
+	return probe_source_symbol(token_fd, true);
+}
+
 typedef int (*feature_probe_fn)(int /* token_fd */);
 
 static struct kern_feature_cache feature_cache;
@@ -823,6 +889,12 @@ static struct kern_feature_desc {
 	},
 	[FEAT_EXCL_MAP_FD_ARRAY_CNT] = {
 		"exclusive map bound through fd_array_cnt", probe_kern_excl_map_fd_array_cnt,
+	},
+	[FEAT_SOURCE_SCALAR_SYMBOL] = {
+		"source BTF address-only symbols", probe_source_scalar_symbol,
+	},
+	[FEAT_SOURCE_WEAK_SYMBOL] = {
+		"source BTF weak address-only symbols", probe_source_weak_symbol,
 	},
 };
 

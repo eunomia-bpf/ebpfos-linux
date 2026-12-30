@@ -414,6 +414,8 @@ enum kern_feature_id {
 	FEAT_FD_ARRAY_CNT,
 	/* Kernel checks an exclusive map bound through fd_array_cnt against the final digest */
 	FEAT_EXCL_MAP_FD_ARRAY_CNT,
+	FEAT_SOURCE_SCALAR_SYMBOL,
+	FEAT_SOURCE_WEAK_SYMBOL,
 	__FEAT_CNT,
 };
 

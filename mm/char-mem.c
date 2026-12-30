@@ -661,7 +661,13 @@ static const struct file_operations port_fops = {
 };
 #endif
 
+static int open_zero(struct inode *inode, struct file *file)
+{
+	return 0;
+}
+
 static const struct file_operations zero_fops = {
+	.open		= open_zero,
 	.llseek		= zero_lseek,
 	.write		= write_zero,
 	.read_iter	= read_iter_zero,
@@ -718,7 +724,7 @@ bool file_is_dev_zero(const struct file *file)
 
 static int memory_open(struct inode *inode, struct file *filp)
 {
-	int minor;
+	int minor, error;
 	const struct memdev *dev;
 
 	minor = iminor(inode);
@@ -732,8 +738,11 @@ static int memory_open(struct inode *inode, struct file *filp)
 	filp->f_op = dev->fops;
 	filp->f_mode |= dev->fmode;
 
-	if (dev->fops->open)
-		return dev->fops->open(inode, filp);
+	if (dev->fops->open) {
+		error = dev->fops->open(inode, filp);
+		if (error)
+			return error;
+	}
 
 	return 0;
 }

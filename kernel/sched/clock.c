@@ -54,6 +54,8 @@
  *
  */
 
+#include <linux/btf_ids.h>
+#include <linux/ebpfos.h>
 #include <linux/sched/clock.h>
 #include "sched.h"
 
@@ -206,8 +208,42 @@ notrace static void __sched_clock_gtod_offset(void)
 	__gtod_offset = (scd->tick_raw + __sched_clock_offset) - scd->tick_gtod;
 }
 
+#ifdef CONFIG_EBPFOS
+BTF_ID_LIST_SINGLE(clock_writer, func, update_rq_clock)
+#ifdef CONFIG_SMP
+BTF_KFUNCS_START_OPTIONAL(rq_clock_read)
+BTF_ID_FLAGS(func, sched_clock_cpu)
+BTF_KFUNCS_END(rq_clock_read)
+
+/* The caller holds the rq lock with IRQs disabled. Keep the unstable
+ * clock's local and remote retries inside the scheduler.
+ */
+static int __init register_rq_clock_read(void)
+{
+	static struct ebpfos_guarded_call read_clock __ro_after_init = {
+		.calls = &rq_clock_read,
+		.cpu_off = offsetof(struct rq, cpu),
+		.cpu_call_grant = "rq.clock.read",
+	};
+
+	read_clock.entry_id = clock_writer[0];
+	return ebpfos_register_guarded_call(&read_clock);
+}
+late_initcall(register_rq_clock_read);
+#endif
+#endif
+
 void __init sched_clock_init(void)
 {
+#ifdef CONFIG_EBPFOS
+	static struct ebpfos_percpu_atomic clock_word __ro_after_init = {
+		.field = &sched_clock_data.clock,
+		.grant = "__percpu_layout.sched_clock_data.clock",
+	};
+
+	clock_word.entry_id = clock_writer[0];
+	ebpfos_register_percpu_atomic(&clock_word);
+#endif
 	/*
 	 * Set __gtod_offset such that once we mark sched_clock_running,
 	 * sched_clock_tick() continues where sched_clock() left off.

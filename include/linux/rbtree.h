@@ -147,14 +147,25 @@ static inline void rb_insert_color_cached(struct rb_node *node,
 	rb_insert_color(node, &root->rb_root);
 }
 
+/*
+ * The leftmost node has no left child. Equal black heights imply that
+ * its only possible right child is a red leaf. Otherwise its successor
+ * is its parent, since a leftmost node cannot be a right child.
+ */
+static inline struct rb_node *
+__rb_erase_leftmost(struct rb_node *node, struct rb_root_cached *root)
+{
+	if (root->rb_leftmost != node)
+		return NULL;
+
+	root->rb_leftmost = node->rb_right ?: rb_parent(node);
+	return root->rb_leftmost;
+}
 
 static inline struct rb_node *
 rb_erase_cached(struct rb_node *node, struct rb_root_cached *root)
 {
-	struct rb_node *leftmost = NULL;
-
-	if (root->rb_leftmost == node)
-		leftmost = root->rb_leftmost = rb_next(node);
+	struct rb_node *leftmost = __rb_erase_leftmost(node, root);
 
 	rb_erase(node, &root->rb_root);
 
