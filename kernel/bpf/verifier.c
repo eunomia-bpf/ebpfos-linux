@@ -267,6 +267,7 @@ static int validate_ref_obj(struct bpf_verifier_env *env, struct ref_obj_desc *r
 struct bpf_kfunc_meta {
 	struct btf *btf;
 	const struct btf_type *proto;
+	const struct bpf_kop *kop;
 	const char *name;
 	const u32 *flags;
 	s32 id;
@@ -3064,6 +3065,7 @@ static int fetch_kfunc_meta(struct bpf_verifier_env *env,
 	kfunc->id = func_id;
 	kfunc->name = func_name;
 	kfunc->proto = func_proto;
+	kfunc->kop = btf_kfunc_kop_desc(btf, func_id, env->prog);
 	kfunc->flags = kfunc_flags;
 
 	return 0;
@@ -3187,6 +3189,7 @@ int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
 	desc->offset = offset;
 	desc->addr = addr;
 	desc->func_model = func_model;
+	desc->kop = kfunc.kop;
 	return bpf_index_add(&env->kfunc_index, kfunc_key(func_id, offset, false), tab->nr_descs++);
 }
 
@@ -3205,6 +3208,10 @@ static int add_subprogs(struct bpf_verifier_env *env)
 	__set_bit(0, starts);
 
 	for (i = 0; i < insn_cnt; i++, insn++) {
+		if (bpf_pseudo_kop_call(insn) && !env->bpf_capable) {
+			verbose(env, "loading/calling other bpf or kernel functions are allowed for CAP_BPF and CAP_SYS_ADMIN\n");
+			return -EPERM;
+		}
 		if (!bpf_pseudo_func(insn) && !bpf_pseudo_call(insn))
 			continue;
 
@@ -3357,7 +3364,7 @@ static int add_kfuncs(struct bpf_verifier_env *env)
 	int i, ret, insn_cnt = env->prog->len;
 
 	for (i = 0; i < insn_cnt; i++, insn++) {
-		if (!bpf_pseudo_kfunc_call(insn))
+		if (!bpf_pseudo_kfunc_call(insn) && !bpf_pseudo_kop_call(insn))
 			continue;
 
 		if (!env->bpf_capable) {
@@ -3848,7 +3855,8 @@ const char *bpf_disasm_kfunc_name(void *data, const struct bpf_insn *insn)
 	const struct btf_type *func;
 	struct btf *desc_btf;
 
-	if (insn->src_reg != BPF_PSEUDO_KFUNC_CALL)
+	if (insn->src_reg != BPF_PSEUDO_KFUNC_CALL &&
+	    insn->src_reg != BPF_PSEUDO_KOP_CALL)
 		return NULL;
 
 	desc_btf = find_kfunc_desc_btf_cached(data, insn->off);
@@ -21738,7 +21746,8 @@ static int do_check_insn(struct bpf_verifier_env *env, bool *do_print_state)
 				if (err)
 					return err;
 			}
-			if (insn->src_reg == BPF_PSEUDO_KFUNC_CALL)
+			if (insn->src_reg == BPF_PSEUDO_KFUNC_CALL ||
+			    insn->src_reg == BPF_PSEUDO_KOP_CALL)
 				return check_kfunc_call(env, insn, &env->insn_idx);
 			return check_helper_call(env, insn, &env->insn_idx);
 		} else if (opcode == BPF_JA) {
@@ -24055,9 +24064,11 @@ static int check_jmp_fields(struct bpf_verifier_env *env, struct bpf_insn *insn)
 			return 0;
 		}
 		if (BPF_SRC(insn->code) != BPF_K ||
-		    (insn->src_reg != BPF_PSEUDO_KFUNC_CALL && insn->off != 0) ||
+		    (insn->src_reg != BPF_PSEUDO_KFUNC_CALL &&
+		     insn->src_reg != BPF_PSEUDO_KOP_CALL && insn->off != 0) ||
 		    (insn->src_reg != BPF_REG_0 && insn->src_reg != BPF_PSEUDO_CALL &&
-		     insn->src_reg != BPF_PSEUDO_KFUNC_CALL) ||
+		     insn->src_reg != BPF_PSEUDO_KFUNC_CALL &&
+		     insn->src_reg != BPF_PSEUDO_KOP_CALL) ||
 		    insn->dst_reg != BPF_REG_0 || class == BPF_JMP32) {
 			verbose(env, "BPF_CALL uses reserved fields\n");
 			return -EINVAL;
@@ -27328,6 +27339,12 @@ int bpf_fixup_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		return -EFAULT;
 	}
 	desc_idx = desc - env->prog->aux->kfunc_tab->descs;
+	if (desc->kop) {
+		/* KOp calls keep the BTF func_id in imm; the JIT descriptor is
+		 * addressed by insn->off. */
+		insn->off = desc_idx;
+		return 0;
+	}
 
 	near_call = !bpf_jit_supports_far_kfunc_call();
 	desc_copy = *desc;
