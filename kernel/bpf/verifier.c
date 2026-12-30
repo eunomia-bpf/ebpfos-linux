@@ -24423,6 +24423,95 @@ static int check_arena_stack(struct bpf_verifier_env *env)
 	return bpf_arena_stack_init(env->prog->aux->arena);
 }
 
+/* A policy path names one owner. A request cannot choose between
+ * same-name records or substitute a module record for a base type.
+ */
+static s32 unique_kernel_record(const struct btf *btf, const char *name)
+{
+	const struct btf_type *t;
+	u32 i, end;
+	s32 id;
+
+	if (!*name)
+		return -ENOENT;
+	id = btf_find_by_name_kind(btf, name, BTF_KIND_STRUCT);
+	if (id <= 0)
+		return id;
+
+	/* A local owner cannot shadow a name found in the base. */
+	if (btf != btf_vmlinux && id < btf_nr_types(btf_vmlinux))
+		return -ENOTUNIQ;
+	end = btf_nr_types(btf);
+	for (i = id + 1; i < end; i++) {
+		t = btf_type_by_id(btf, i);
+		if (strcmp(btf_name_by_offset(btf, t->name_off), name)) {
+			if (btf == btf_vmlinux)
+				break;
+			continue;
+		}
+		if (__btf_type_is_struct(t))
+			return -ENOTUNIQ;
+	}
+	return id;
+}
+
+/* Bind the owner and byte range before a request can influence argument
+ * checks. Each store still needs its own field and policy checks.
+ */
+static int check_field_requests(struct bpf_verifier_env *env)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	struct btf *target = aux->attach_btf ?: btf_vmlinux;
+	u32 i, base_cnt;
+
+	if (aux->safety_policy != BPF_POLICY_SAFE || !aux->ebpfos_field_access_cnt)
+		return 0;
+	if (!btf_vmlinux || !btf_is_kernel(target) ||
+	    (target != btf_vmlinux && btf_base_btf(target) != btf_vmlinux))
+		return -EINVAL;
+
+	/* Resolve each row in its defining BTF. A module may request both
+	 * inherited and local fields, and record metadata belongs to the owner.
+	 */
+	base_cnt = btf_nr_types(btf_vmlinux);
+	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
+		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
+		struct btf *btf = row->btf_id < base_cnt ? btf_vmlinux : target;
+		const struct btf_type *t = btf_type_by_id(btf, row->btf_id);
+		struct bpf_reg_state reg = {
+			.type = PTR_TO_BTF_ID, .btf = btf, .btf_id = row->btf_id,
+		};
+		enum bpf_type_flag flag = 0;
+		int kind = -EINVAL;
+		u32 id;
+
+		if (row->func_info_idx < aux->func_info_cnt && t && __btf_type_is_struct(t) &&
+		    is_power_of_2(row->size) && row->size <= BPF_REG_SIZE &&
+		    row->offset <= t->size && row->size <= t->size - row->offset &&
+		    row->offset <= INT_MAX - row->size &&
+		    unique_kernel_record(btf, btf_name_by_offset(btf, t->name_off)) == row->btf_id)
+			kind = btf_struct_access(&env->log, &reg, row->offset, row->size,
+						 BPF_WRITE, &id, &flag, NULL);
+
+		/* Only plain record pointers can participate in guarded slot
+		 * updates. A callback or an opaque address is not a data slot.
+		 */
+		if (kind == SCALAR_VALUE) {
+			if (btf_writable_scalar_field(btf, row->btf_id, row->offset, row->size))
+				continue;
+		} else if (kind == PTR_TO_BTF_ID && !flag &&
+			   btf_writable_pointer_slot(btf, row->btf_id, row->offset)) {
+			continue;
+		}
+
+		verbose(env,
+			"safe policy: invalid field request #%u func#%u type_id=%u off=%u size=%u\n",
+			i, row->func_info_idx, row->btf_id, row->offset, row->size);
+		return -EINVAL;
+	}
+	return 0;
+}
+
 /* The ABI assigns storage by size, while scalar range checks use the
  * integer encoding. A native parameter or result must describe one whole
  * C integer. Bitfields inside records have their own layout rules.
@@ -28148,6 +28237,7 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr,
 	/* Validate BTF before reporting subprogram layout errors. */
 	ret = bpf_check_btf_info(env, attr, uattr);
 	ret = ret ?: check_native_frames(env);
+	ret = ret ?: check_field_requests(env);
 	if (ret < 0)
 		goto skip_full_check;
 
