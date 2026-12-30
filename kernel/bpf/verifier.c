@@ -7413,6 +7413,8 @@ static bool ebpfos_safe_field_write(struct bpf_verifier_env *env,
 	return btf_writable_scalar_field(reg->btf, reg->btf_id, off, size);
 }
 
+#include "btf_global_access.h"
+
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs, struct bpf_reg_state *reg,
 				   argno_t argno, int off, int size,
@@ -7452,6 +7454,18 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 			"%s is ptr_%s invalid negative access: off=%lld\n",
 			reg_arg_name(env, argno), tname, min_off);
 		return -EACCES;
+	}
+
+	if (btf_type_is_var(t)) {
+		if (atype == BPF_WRITE &&
+		    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    (!env->prog->aux->ebpfos_component ||
+		     !(reg->type & PTR_TRUSTED) || (reg->type & MEM_RDONLY))) {
+			verbose(env, "safe policy: write to non-allowlisted global\n");
+			return -EACCES;
+		}
+		return check_btf_global_access(env, regs, reg - regs, off, size, atype,
+					      value_regno);
 	}
 
 	if (reg->type & MEM_USER) {
@@ -23803,6 +23817,13 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 		aux->btf_var.reg_type = PTR_TO_BTF_ID | MEM_PERCPU;
 		aux->btf_var.btf = btf;
 		aux->btf_var.btf_id = type;
+	} else if (env->prog->aux->ebpfos_component &&
+		   btf_writable_scalar_global(btf, id, addr)) {
+		/* Permanent writable scalar VARs keep their BTF identity so the
+		 * safe policy can gate each store (and reads stay typed). */
+		aux->btf_var.reg_type = PTR_TO_BTF_ID | PTR_TRUSTED;
+		aux->btf_var.btf = btf;
+		aux->btf_var.btf_id = id;
 	} else if (!btf_type_is_struct(t)) {
 		const struct btf_type *ret;
 		const char *tname;
