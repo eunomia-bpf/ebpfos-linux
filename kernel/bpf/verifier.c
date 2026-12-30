@@ -7533,6 +7533,20 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	}
 
 	if (atype == BPF_WRITE &&
+	    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		if (type_is_rdonly_mem(reg->type)) {
+			verbose(env, "safe policy: write through a read-only BTF pointer\n");
+			return -EACCES;
+		}
+		if (value_regno >= 0 &&
+		    base_type(regs[value_regno].type) == PTR_TO_BTF_ID &&
+		    type_is_rdonly_mem(regs[value_regno].type)) {
+			verbose(env, "safe policy: cannot store a read-only BTF pointer in a field\n");
+			return -EACCES;
+		}
+	}
+
+	if (atype == BPF_WRITE &&
 	    !ebpfos_safe_field_write(env, reg, off + (int)reg->var_off.value, size)) {
 		verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
 			off, size);
@@ -8518,6 +8532,17 @@ static int check_atomic_rmw(struct bpf_verifier_env *env,
 		verbose(env, "BPF_ATOMIC stores into R%d %s is not allowed\n",
 			insn->dst_reg,
 			reg_type_str(env, reg_state(env, insn->dst_reg)->type));
+		return -EACCES;
+	}
+
+	if (env->prog->aux->ebpfos_component &&
+	    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    base_type(reg_state(env, insn->dst_reg)->type) == PTR_TO_BTF_ID &&
+	    !type_is_alloc(reg_state(env, insn->dst_reg)->type) &&
+	    (reg_state(env, insn->src_reg)->type != SCALAR_VALUE ||
+	     (insn->imm == BPF_CMPXCHG &&
+	      reg_state(env, BPF_REG_0)->type != SCALAR_VALUE))) {
+		verbose(env, "safe policy: atomic field write requires a scalar source\n");
 		return -EACCES;
 	}
 
