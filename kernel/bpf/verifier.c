@@ -7375,6 +7375,44 @@ static int check_arena_member_load(struct bpf_verifier_env *env, struct bpf_reg_
 	return 0;
 }
 
+static bool requested_field(struct bpf_verifier_env *env, u32 id, u64 off,
+			   int size)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	u32 i;
+
+	for (i = 0; i < aux->ebpfos_field_access_cnt; i++) {
+		const struct bpf_ebpfos_field_access *row = &aux->ebpfos_field_accesses[i];
+
+		if (row->func_info_idx == cur_func(env)->subprogno && row->btf_id == id &&
+		    row->offset == off && row->size == size)
+			return true;
+	}
+	return false;
+}
+
+/* Shared kernel-record stores under `safe` need both a compiled field request
+ * (validated in check_field_requests) and writable scalar storage.
+ */
+static bool ebpfos_safe_field_write(struct bpf_verifier_env *env,
+				   const struct bpf_reg_state *reg,
+				   int off, int size)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+
+	if (aux->safety_policy != BPF_POLICY_SAFE)
+		return true;
+	if (!aux->ebpfos_component || type_is_alloc(reg->type))
+		return true;
+	if (reg->btf != btf_vmlinux || off < 0 || size <= 0)
+		return false;
+	if (reg->type & (PTR_UNTRUSTED | PTR_MAYBE_NULL | MEM_RDONLY | MEM_PERCPU | MEM_USER))
+		return false;
+	if (!requested_field(env, reg->btf_id, off, size))
+		return false;
+	return btf_writable_scalar_field(reg->btf, reg->btf_id, off, size);
+}
+
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs, struct bpf_reg_state *reg,
 				   argno_t argno, int off, int size,
@@ -7432,6 +7470,13 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 
 	if (atype != BPF_READ && bpf_may_fault_on_deref(reg->type)) {
 		verbose(env, "only read is supported\n");
+		return -EACCES;
+	}
+
+	if (atype == BPF_WRITE &&
+	    !ebpfos_safe_field_write(env, reg, off + (int)reg->var_off.value, size)) {
+		verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
+			off, size);
 		return -EACCES;
 	}
 
