@@ -1637,6 +1637,8 @@ static int acquire_lock_state(struct bpf_verifier_env *env, int insn_idx, enum r
 	s->type = type;
 	s->id = id;
 	s->ptr = ptr;
+	s->lock_frameno = env->prog->aux->safety_policy == BPF_POLICY_SAFE ?
+		state->curframe : 0;
 
 	state->active_locks++;
 	state->active_lock_id = id;
@@ -1746,6 +1748,12 @@ static int release_lock_state(struct bpf_verifier_env *env, int type, int id, vo
 	for (i = 0; i < state->acquired_refs; i++) {
 		if (state->refs[i].type == type && state->refs[i].id == id &&
 		    state->refs[i].ptr == ptr) {
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    state->refs[i].lock_frameno != state->curframe) {
+				verbose(env, "safe policy: cannot release an inherited lock acquired at insn %d\n",
+					state->refs[i].insn_idx);
+				return -EINVAL;
+			}
 			bpf_pad_note_release(env, i);
 			release_reference_state(state, i);
 			state->active_locks--;
