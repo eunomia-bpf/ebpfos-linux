@@ -7808,6 +7808,29 @@ static int check_stack_access_within_bounds(
 		return err;
 	}
 
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+	    env->subprog_info[state->subprogno].native_frame) {
+		const struct bpf_subprog_info *sub = &env->subprog_info[state->subprogno];
+		s64 low = -sub->native_local_stack, high = 0;
+
+		/* Adjacent verifier slots can have different physical bases.
+		 * Rounding reserves slots without granting access to padding.
+		 */
+		if (reg->native_stack_region) {
+			low -= round_up(sub->native_arg_out, 8);
+			high = low + sub->native_arg_out;
+			if (reg->native_stack_region >= 2) {
+				low -= round_up(sub->native_arg_in, 8);
+				high = low + sub->native_arg_in;
+			}
+		}
+		if (min_off < low || max_off > high) {
+			verbose(env, "safe policy: %s access outside native stack region %u\n",
+				reg_arg_name(env, argno), reg->native_stack_region);
+			return -EACCES;
+		}
+	}
+
 	/* the callers look at each byte */
 	bpf_add_cost(env, max_off - min_off, BPF_COST_COPY);
 
