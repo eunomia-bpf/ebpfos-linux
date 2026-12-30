@@ -221,6 +221,12 @@ struct bpf_reg_state {
 	 * during state comparisons.
 	 */
 	u32 map_uid;
+	/* Native frame pointer/argument-pointer region: 0 locals, 1 outgoing ARG_SP,
+	 * 2 incoming ARG_FP. Compared as part of the register object state.
+	 */
+	u8 native_stack_region;
+	u8 resident_path; /* enum resident_path */
+	u8 resident_arg;
 	/*
 	 * For scalar types (SCALAR_VALUE), this represents our knowledge of
 	 * the actual value.

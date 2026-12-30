@@ -2652,6 +2652,18 @@ static void init_func_state(struct bpf_verifier_env *env,
 	state->subprogno = subprogno;
 	state->callback_ret_range = retval_range(0, 0);
 	init_reg_state(env, state);
+	if (env->subprog_info[subprogno].native_frame) {
+		struct bpf_subprog_info *sub = &env->subprog_info[subprogno];
+		struct bpf_reg_state *regs = state->regs;
+		u32 out = sub->native_local_stack + round_up(sub->native_arg_out, 8);
+
+		regs[BPF_REG_ARG_SP] = regs[BPF_REG_FP];
+		__mark_reg_known(&regs[BPF_REG_ARG_SP], -(u64)out);
+		regs[BPF_REG_ARG_SP].native_stack_region = 1;
+		regs[BPF_REG_ARG_FP] = regs[BPF_REG_FP];
+		__mark_reg_known(&regs[BPF_REG_ARG_FP], -(u64)(out + round_up(sub->native_arg_in, 8) + 16));
+		regs[BPF_REG_ARG_FP].native_stack_region = 2;
+	}
 	mark_verifier_state_scratched(env);
 }
 
