@@ -3193,6 +3193,37 @@ int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
 	return bpf_index_add(&env->kfunc_index, kfunc_key(func_id, offset, false), tab->nr_descs++);
 }
 
+int bpf_prog_kop_requirements(const struct bpf_prog *prog,
+			     u64 *capability_mask, u64 *effect_mask)
+{
+	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
+	u64 capabilities = 0, effects = 0;
+	u32 index;
+
+	if (prog->aux->ebpfos_kop_requirements_valid) {
+		*capability_mask = prog->aux->ebpfos_kop_capability_mask;
+		*effect_mask = prog->aux->ebpfos_kop_effect_mask;
+		return 0;
+	}
+	for (index = 0; index < prog->len; index++) {
+		const struct bpf_insn *call = &prog->insnsi[index];
+		const struct bpf_kfunc_desc *desc;
+
+		if (!bpf_pseudo_kop_call(call))
+			continue;
+		if (!tab || (u16)call->off >= tab->nr_descs)
+			return -EFAULT;
+		desc = &tab->descs[(u16)call->off];
+		if (desc->func_id != (u32)call->imm || !desc->kop)
+			return -EFAULT;
+		capabilities |= desc->kop->capability_mask;
+		effects |= desc->kop->effect_mask;
+	}
+	*capability_mask = capabilities;
+	*effect_mask = effects;
+	return 0;
+}
+
 static int add_subprogs(struct bpf_verifier_env *env)
 {
 	int i, cnt, ret, insn_cnt = env->prog->len, ex_cb_insn;
@@ -28056,6 +28087,16 @@ skip_full_check:
 		ret = bpf_convert_ctx_accesses(env);
 
 	if (ret == 0)
+		if (bpf_prog_has_kop_call(env->prog) && !env->prog->aux->ebpfos_kop_requirements_valid) {
+			u64 capabilities = 0, effects = 0;
+
+			ret = bpf_prog_kop_requirements(env->prog, &capabilities, &effects);
+			if (ret)
+				goto err_release_maps;
+			env->prog->aux->ebpfos_kop_capability_mask = capabilities;
+			env->prog->aux->ebpfos_kop_effect_mask = effects;
+			env->prog->aux->ebpfos_kop_requirements_valid = true;
+		}
 		ret = bpf_do_misc_fixups(env);
 
 	/* do 32-bit optimization after insn patching has done so those patched

@@ -3606,6 +3606,10 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 			goto next_insn;
 		if (insn->src_reg == BPF_PSEUDO_CALL)
 			goto next_insn;
+		if (insn->src_reg == BPF_PSEUDO_KOP_CALL)
+			goto next_insn;
+		if (insn->src_reg == BPF_PSEUDO_NATIVE_SEQ)
+			goto next_insn;
 		/* imm is not the id of a helper */
 		if (!insn->src_reg && insn->off == BPF_KERNEL_CALL) {
 			/* a main prog exits when it gets no stack, a callback returns to its loop */
