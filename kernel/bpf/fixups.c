@@ -215,6 +215,46 @@ int bpf_jit_get_call_exception(const struct bpf_prog *prog,
 	return 0;
 }
 
+/* Patch/remove helpers for the verifier's temporary KOperation proof expansion.
+ * The 7.5 verifier rewrites whole programs through the queued patch list, so
+ * these apply one replacement immediately and rebuild aux data in place.
+ */
+struct bpf_prog *bpf_patch_insn_data(struct bpf_verifier_env *env, u32 off,
+				     const struct bpf_insn *patch, u32 len)
+{
+	struct bpf_insn *insn;
+	u32 i;
+
+	if (!len || off >= env->prog->len)
+		return NULL;
+	insn = bpf_patch_list_add(env, off, patch, len);
+	if (IS_ERR(insn))
+		return ERR_CAST(insn);
+	if (bpf_patch_list_commit(env))
+		return NULL;
+	env->insn_aux_data_len = env->prog->len;
+	return env->prog;
+}
+
+int bpf_verifier_remove_insns(struct bpf_verifier_env *env, u32 off, u32 count)
+{
+	u32 i;
+	int err;
+
+	if (!count)
+		return 0;
+	for (i = 0; i < count; i++) {
+		err = bpf_patch_list_del(env, off + i);
+		if (err)
+			return err;
+	}
+	err = bpf_patch_list_commit(env);
+	if (err)
+		return err;
+	env->insn_aux_data_len = env->prog->len;
+	return 0;
+}
+
 static int add_kfunc_in_insns(struct bpf_verifier_env *env,
 			      struct bpf_insn *insn, int cnt)
 {

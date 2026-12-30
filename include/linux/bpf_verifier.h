@@ -1383,6 +1383,11 @@ struct bpf_insn_aux_data {
 	u32 may_dump_stack:1;
 	/* true if some jump or call instruction targets this instruction */
 	u32 jump_target:1;
+	/* validated KOp CALL exception branch / terminal proof insn */
+	u32 kop_call_fault_branch:1;
+	u32 is_noreturn:1;
+	u16 kop_helper_preserve_mask;
+	s8 kop_preempt_delta;
 	/* it can read or write the frame of a caller, in a call with a known callee */
 	u32 reads_outer:1;
 	u32 writes_outer:1;
@@ -1912,6 +1917,17 @@ int bpf_patch_list_build(const struct bpf_patch_list *pl, const struct bpf_prog 
 void bpf_patch_image_free(struct bpf_patch_image *img);
 void bpf_patch_image_install(struct bpf_prog *prog, const struct bpf_patch_image *img);
 
+/* A KOperation proof expansion: the original sidecar/CALL pair is replaced by
+ * verifier-only proof insns for the main pass and restored afterwards.
+ */
+struct bpf_kop_region {
+	u32 start;
+	u32 proof_len;
+	u32 orig_len;
+	u32 orig_idx[2];
+	struct bpf_insn orig[2];
+};
+
 /* single container for all structs
  * one verifier_env per bpf_check() call
  */
@@ -2020,6 +2036,9 @@ struct bpf_verifier_env {
 	u8 bug:1;			/* ends the load, see bpf_note_bug() */
 	u8 log_level:7;			/* of the user */
 	u32 insn_aux_data_len;
+	struct bpf_kop_region *kop_regions;
+	u32 kop_region_cnt;
+	u32 kop_region_cap;
 	struct bpf_insn_aux_data *insn_aux_data; /* array of per-insn state */
 	struct bpf_patch_list patch_list;
 	const struct bpf_line_info *prev_linfo;
@@ -3259,6 +3278,9 @@ int bpf_fixup_call_args(struct bpf_verifier_env *env);
 int bpf_do_misc_fixups(struct bpf_verifier_env *env);
 int bpf_insn_def32(struct bpf_prog *prog, struct bpf_insn *insn);
 #ifdef CONFIG_BPF_SYSCALL
+struct bpf_prog *bpf_patch_insn_data(struct bpf_verifier_env *env, u32 off,
+				     const struct bpf_insn *patch, u32 len);
+int bpf_verifier_remove_insns(struct bpf_verifier_env *env, u32 off, u32 count);
 struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
 				    const struct bpf_insn *patch, u32 len);
 int bpf_patch_list_commit(struct bpf_verifier_env *env);

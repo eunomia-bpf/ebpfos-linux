@@ -3224,6 +3224,142 @@ int bpf_prog_kop_requirements(const struct bpf_prog *prog,
 	return 0;
 }
 
+/* Temporary expansion of KOperation payload/CALL pairs for the main verifier
+ * pass. Proof insns are ordinary verified eBPF; the original pair is put
+ * back after verification so the JIT emits the KOp recipe.
+ */
+static int lower_kop_proof_regions(struct bpf_verifier_env *env)
+{
+	struct bpf_prog *prog = env->prog;
+	struct bpf_insn *proof = NULL;
+	u64 capabilities = 0, effects = 0;
+	u32 cap = 0, i;
+	int err;
+
+	if (!prog->aux->trusted_kernel) {
+		for (i = 0; i < prog->len; i++)
+			if (!bpf_pseudo_kop_call(&prog->insnsi[i]))
+				continue;
+			else
+				cap++;
+	}
+	if (!cap)
+		return 0;
+	err = bpf_prog_kop_requirements(prog, &capabilities, &effects);
+	if (err)
+		return err;
+	env->kop_regions = kvcalloc(cap, sizeof(*env->kop_regions), GFP_KERNEL_ACCOUNT);
+	if (!env->kop_regions)
+		return -ENOMEM;
+	env->kop_region_cap = cap;
+
+	for (i = prog->len - 1; i >= 1; i--) {
+		struct bpf_insn *call = &env->prog->insnsi[i];
+		const struct bpf_insn *sidecar;
+		struct bpf_kfunc_desc_tab *tab;
+		struct bpf_kop_region *region;
+		const struct bpf_kop *kop;
+		struct bpf_kfunc_desc *desc;
+		u32 orig_len, count;
+		u64 payload;
+
+		if (!bpf_pseudo_kop_call(call))
+			continue;
+		sidecar = call - 1;
+		if (!bpf_kop_is_sidecar_insn(sidecar))
+			return -EINVAL;
+		tab = env->prog->aux->kfunc_tab;
+		if (!tab || (u16)call->off >= tab->nr_descs)
+			return -EFAULT;
+		desc = &tab->descs[(u16)call->off];
+		if (desc->func_id != (u32)call->imm || !desc->kop)
+			return -EFAULT;
+		kop = desc->kop;
+		if (kop->noreturn_native_backedge)
+			/* The proof backedge target needs the verifier's CFG
+			 * rewrite; keep the pair for now. */
+			continue;
+		if (!kop->instantiate_insn || !kop->max_insn_cnt)
+			return -EOPNOTSUPP;
+		payload = bpf_kop_sidecar_payload(sidecar);
+		proof = kvcalloc(kop->max_insn_cnt, sizeof(*proof), GFP_KERNEL_ACCOUNT);
+		if (!proof)
+			return -ENOMEM;
+		count = kop->instantiate_insn(payload, proof);
+		if (!count || count > kop->max_insn_cnt) {
+			kvfree(proof);
+			proof = NULL;
+			return count ? -EINVAL : -EFAULT;
+		}
+		for (u32 j = 0; j < count; j++)
+			if (proof[j].code == (BPF_JMP | BPF_CALL) &&
+			    proof[j].src_reg == BPF_PSEUDO_KFUNC_CALL) {
+				err = bpf_add_kfunc_call(env, proof[j].imm, proof[j].off);
+				if (err) {
+					kvfree(proof);
+					proof = NULL;
+					return err;
+				}
+			}
+		region = &env->kop_regions[env->kop_region_cnt++];
+		region->start = i - 1;
+		region->proof_len = count;
+		region->orig_len = orig_len = 2;
+		region->orig[0] = *sidecar;
+		region->orig[1] = *call;
+		region->orig_idx[0] = env->insn_aux_data[i - 1].orig_idx;
+		region->orig_idx[1] = env->insn_aux_data[i].orig_idx;
+		if (!bpf_patch_insn_data(env, i - 1, proof, count)) {
+			kvfree(proof);
+			proof = NULL;
+			return -ENOMEM;
+		}
+		kvfree(proof);
+		proof = NULL;
+		err = bpf_verifier_remove_insns(env, region->start + count, orig_len - 1);
+		if (err)
+			return err;
+		if (count)
+			env->prog->aux->ebpfos_kop_count = env->kop_region_cnt;
+	}
+	env->prog->aux->ebpfos_kop_capability_mask = capabilities;
+	env->prog->aux->ebpfos_kop_effect_mask = effects;
+	env->prog->aux->ebpfos_kop_requirements_valid = true;
+	return 0;
+}
+
+static int restore_kop_proof_regions(struct bpf_verifier_env *env)
+{
+	u32 i;
+
+	for (i = 0; i < env->kop_region_cnt; i++) {
+		struct bpf_kop_region *region = &env->kop_regions[i];
+		struct bpf_prog *new_prog;
+		u32 seen = 0, j;
+
+		for (j = 0; j < region->proof_len; j++)
+			seen = max(seen, env->insn_aux_data[region->start + j].seen);
+		new_prog = bpf_patch_insn_data(env, region->start, region->orig,
+					       region->orig_len);
+		if (!new_prog)
+			return -ENOMEM;
+		env->prog = new_prog;
+		if (region->proof_len > 1) {
+			int err = bpf_verifier_remove_insns(
+				env, region->start + region->orig_len,
+				region->proof_len - 1);
+			if (err)
+				return err;
+		}
+		for (j = 0; j < region->orig_len; j++) {
+			env->insn_aux_data[region->start + j].seen = seen;
+			env->insn_aux_data[region->start + j].orig_idx =
+				region->orig_idx[j];
+		}
+	}
+	return 0;
+}
+
 static int add_subprogs(struct bpf_verifier_env *env)
 {
 	int i, cnt, ret, insn_cnt = env->prog->len, ex_cb_insn;
@@ -28042,6 +28178,10 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr,
 	if (ret < 0)
 		goto skip_full_check;
 
+	ret = lower_kop_proof_regions(env);
+	if (ret < 0)
+		goto skip_full_check;
+
 	ret = bpf_check_cfg(env);
 	if (ret < 0)
 		goto skip_full_check;
@@ -28125,6 +28265,8 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr,
 
 	ret = do_check_mains(env);
 	bpf_free_subprog_jts(env);
+	if (ret == 0)
+		ret = restore_kop_proof_regions(env);
 	/* while the calls are what they are in the program */
 	if (env->log.level & BPF_LOG_STATS)
 		add_insns_of_callees(env);
@@ -28289,6 +28431,7 @@ err_free_env:
 	for (i = 0; i < env->func_set_cnt; i++)
 		kvfree(env->func_sets[i]);
 	kvfree(env->func_sets);
+	kvfree(env->kop_regions);
 	kvfree(env->func_set_index.slots);
 	bpf_diag_free(env);
 	kvfree(env->idoms);
