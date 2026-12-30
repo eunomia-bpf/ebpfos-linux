@@ -21302,6 +21302,13 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 		return 0;
 
 	nregs = bpf_ret_reg_pair(env, subprog) ? 2 : 1;
+	if (env->subprog_info[subprog].native_frame &&
+	    env->subprog_info[subprog].native_abi.result_words == 2) {
+		err = check_global_ret_scalar_reg(env, BPF_REG_0);
+		if (err)
+			return err;
+		return check_global_ret_scalar_reg(env, BPF_REG_3);
+	}
 	for (i = 0; i < nregs; i++) {
 		err = check_global_ret_scalar_reg(env, ret_regs[i]);
 		if (err)
