@@ -276,6 +276,8 @@ struct bpf_kfunc_meta {
 
 struct btf *btf_vmlinux;
 static int check_native_call_stack(struct bpf_verifier_env *env, u32 required);
+static int check_native_scalar_result(struct bpf_verifier_env *env, u32 regno,
+				     const struct btf_type *type);
 static u32 native_ref_id(const struct bpf_reg_state *reg);
 static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 					   struct btf *btf, u32 kfunc_flags,
@@ -21356,16 +21358,29 @@ static int check_global_subprog_return_code(struct bpf_verifier_env *env)
 
 	nregs = bpf_ret_reg_pair(env, subprog) ? 2 : 1;
 	if (env->subprog_info[subprog].native_frame &&
-	    env->subprog_info[subprog].native_abi.result_words == 2) {
-		err = check_global_ret_scalar_reg(env, BPF_REG_0);
-		if (err)
-			return err;
-		return check_global_ret_scalar_reg(env, BPF_REG_3);
-	}
+	    env->subprog_info[subprog].native_abi.result_words == 2)
+		nregs = 2;
 	for (i = 0; i < nregs; i++) {
-		err = check_global_ret_scalar_reg(env, ret_regs[i]);
+		u32 regno = i ? (env->subprog_info[subprog].native_frame ?
+				  BPF_REG_3 : BPF_REG_2) : BPF_REG_0;
+
+		err = check_global_ret_scalar_reg(env, regno);
 		if (err)
 			return err;
+	}
+	if (env->subprog_info[subprog].native_frame &&
+	    env->prog->aux->func_info) {
+		const struct btf_type *fn = btf_type_by_id(env->prog->aux->btf,
+			env->prog->aux->func_info[subprog].type_id);
+		const struct btf_type *ret = fn ? btf_type_by_id(env->prog->aux->btf, fn->type) : NULL;
+
+		if (ret)
+			ret = btf_type_skip_modifiers(env->prog->aux->btf, ret->type, NULL);
+		if (ret && btf_type_is_int(ret)) {
+			err = check_native_scalar_result(env, BPF_REG_0, ret);
+			if (err)
+				return err;
+		}
 	}
 
 	return 0;
@@ -24910,6 +24925,34 @@ static int check_native_call_stack(struct bpf_verifier_env *env, u32 required)
 	    required > caller->native_arg_out) {
 		verbose(env, "safe policy: native call needs %u stack bytes, caller reserves %u\n",
 			required, caller->native_arg_out);
+		return -EACCES;
+	}
+	return 0;
+}
+
+static bool native_bool_result(const struct btf_type *type)
+{
+	return type && btf_type_is_int(type) && type->size == 1 &&
+	       (btf_int_encoding(type) & BTF_INT_BOOL);
+}
+
+/* Under `safe`, a native integer return is narrowed to its declared C
+ * width; a bool byte must be 0 or 1.
+ */
+static int check_native_scalar_result(struct bpf_verifier_env *env, u32 regno,
+				     const struct btf_type *type)
+{
+	struct bpf_reg_state *reg = reg_state(env, regno);
+
+	if (env->prog->aux->safety_policy != BPF_POLICY_SAFE || !type)
+		return 0;
+	if (reg->type != SCALAR_VALUE) {
+		verbose(env, "safe policy: non-scalar result in R%u\n", regno);
+		return -EACCES;
+	}
+	if (native_bool_result(type) &&
+	    !tnum_in(tnum_range(0, 1), tnum_cast(reg->var_off, 1))) {
+		verbose(env, "safe policy: invalid native boolean result\n");
 		return -EACCES;
 	}
 	return 0;
