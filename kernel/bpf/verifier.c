@@ -21390,6 +21390,13 @@ static bool program_returns_void(struct bpf_verifier_env *env)
 		if (subprog_returns_void(env, 0))
 			return true;
 		break;
+	case BPF_PROG_TYPE_TRACING:
+		/* A native component entry is a function, not a hook: its
+		 * C return type decides whether R0 is read at exit.
+		 */
+		if (bpf_native_func_entry(prog) && subprog_returns_void(env, 0))
+			return true;
+		break;
 	default:
 		break;
 	}
@@ -25049,8 +25056,11 @@ static int check_ebpfos_safe_native_effects(struct bpf_verifier_env *env,
 	if (!name || !*name)
 		return 0;
 
+	/* A registered kfunc's flags are its contract; the compiler tag is
+	 * only the native-call summary (e.g. warn_once is not sleepable).
+	 */
 	if (((kfunc_flags & KF_SLEEPABLE) ||
-	     ebpfos_fn_is_sleepable(btf, declaration, name)) &&
+	     (!kfunc_flags && ebpfos_fn_is_sleepable(btf, declaration, name))) &&
 	    !in_sleepable_context(env)) {
 		verbose(env, "safe policy: sleepable native call %s in %s\n",
 			name, non_sleepable_context_description(env));
