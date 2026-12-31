@@ -25856,7 +25856,8 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 	state->last_insn_idx = -1;
 
 	regs = state->frame[state->curframe]->regs;
-	if (!sub->main || env->prog->type == BPF_PROG_TYPE_EXT) {
+	if (!sub->main || env->prog->type == BPF_PROG_TYPE_EXT ||
+	    bpf_native_func_entry(env->prog)) {
 		const char *sub_name = bpf_subprog_name(env, subprog);
 		struct bpf_subprog_arg_info *arg;
 		struct bpf_reg_state *reg;
