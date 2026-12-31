@@ -9202,6 +9202,7 @@ enum btf_arg_tag {
 	ARG_TAG_UNTRUSTED = BIT_ULL(3),
 	ARG_TAG_NULLABLE  = BIT_ULL(4),
 	ARG_TAG_ARENA	  = BIT_ULL(5),
+	ARG_TAG_READONLY  = BIT_ULL(6),
 };
 
 static int btf_scan_decl_tags(struct bpf_verifier_env *env,
@@ -9221,6 +9222,7 @@ static int btf_scan_decl_tags(struct bpf_verifier_env *env,
 		{ "nonnull", ARG_TAG_NONNULL },
 		{ "nullable", ARG_TAG_NULLABLE },
 		{ "arena", ARG_TAG_ARENA },
+		{ "readonly", ARG_TAG_READONLY },
 	};
 
 	/*
@@ -9515,6 +9517,8 @@ int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog)
 				return kern_type_id;
 
 			sub->args[slots_used].arg_type = ARG_PTR_TO_BTF_ID | PTR_TRUSTED;
+			if (tags & ARG_TAG_READONLY)
+				sub->args[slots_used].arg_type |= MEM_RDONLY;
 			if (tags & ARG_TAG_NULLABLE)
 				sub->args[slots_used].arg_type |= PTR_MAYBE_NULL;
 			sub->args[slots_used].btf_id = kern_type_id;
@@ -9525,7 +9529,7 @@ int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog)
 			struct btf *vmlinux_btf;
 			int kern_type_id;
 
-			if (tags & ~ARG_TAG_UNTRUSTED) {
+			if (tags & ~(ARG_TAG_UNTRUSTED | ARG_TAG_NONNULL)) {
 				bpf_log(log, "arg#%d untrusted cannot be combined with any other tags\n", i);
 				return -EINVAL;
 			}
@@ -9584,6 +9588,8 @@ int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog)
 			sub->args[slots_used].arg_type = ARG_PTR_TO_MEM | PTR_MAYBE_NULL;
 			if (tags & ARG_TAG_NONNULL)
 				sub->args[slots_used].arg_type &= ~PTR_MAYBE_NULL;
+			if (tags & ARG_TAG_READONLY)
+				sub->args[slots_used].arg_type |= MEM_RDONLY;
 			sub->args[slots_used].mem_size = mem_size;
 			slots_used++;
 			continue;

@@ -561,6 +561,12 @@ static bool reg_may_point_to_spin_lock(const struct bpf_reg_state *reg)
 	return btf_record_has_field(reg_btf_record(reg), BPF_SPIN_LOCK | BPF_RES_SPIN_LOCK);
 }
 
+static bool is_livepatch_component(const struct bpf_verifier_env *env)
+{
+	return env->prog->aux->ebpfos_component &&
+	       env->prog->aux->safety_policy == BPF_POLICY_LIVEPATCH;
+}
+
 static bool type_is_rdonly_mem(u32 type)
 {
 	return type & MEM_RDONLY;
@@ -7613,11 +7619,26 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		return -EACCES;
 	}
 
+	/* A field store does not preserve the source register's read-only
+	 * qualifier. Reject it before owned or shared field permissions apply.
+	 */
+	if (atype == BPF_WRITE &&
+	    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+		if (type_is_rdonly_mem(reg->type)) {
+			verbose(env, "safe policy: write through a read-only BTF pointer\n");
+			return -EACCES;
+		}
+		if (value_regno >= 0 &&
+		    base_type(regs[value_regno].type) == PTR_TO_BTF_ID &&
+		    type_is_rdonly_mem(regs[value_regno].type)) {
+			verbose(env, "safe policy: cannot store a read-only BTF pointer in a field\n");
+			return -EACCES;
+		}
+	}
+
 	if (btf_type_is_var(t)) {
 		if (atype == BPF_WRITE &&
-		    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
-		    (!env->prog->aux->ebpfos_component ||
-		     !(reg->type & PTR_TRUSTED) || (reg->type & MEM_RDONLY))) {
+		    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
 			verbose(env, "safe policy: write to non-allowlisted global\n");
 			return -EACCES;
 		}
@@ -7642,20 +7663,6 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	if (atype != BPF_READ && bpf_may_fault_on_deref(reg->type)) {
 		verbose(env, "only read is supported\n");
 		return -EACCES;
-	}
-
-	if (atype == BPF_WRITE &&
-	    env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
-		if (type_is_rdonly_mem(reg->type)) {
-			verbose(env, "safe policy: write through a read-only BTF pointer\n");
-			return -EACCES;
-		}
-		if (value_regno >= 0 &&
-		    base_type(regs[value_regno].type) == PTR_TO_BTF_ID &&
-		    type_is_rdonly_mem(regs[value_regno].type)) {
-			verbose(env, "safe policy: cannot store a read-only BTF pointer in a field\n");
-			return -EACCES;
-		}
 	}
 
 	/* Shared kernel-record stores: a component may write only allowlisted
@@ -8302,6 +8309,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 	} else if (base_type(reg->type) == PTR_TO_MEM) {
 		bool rdonly_mem = type_is_rdonly_mem(reg->type);
 		bool rdonly_untrusted = rdonly_mem && (reg->type & PTR_UNTRUSTED);
+		bool livepatch = is_livepatch_component(env);
+
+		/* A compiled definition may write through a caller's read-only
+		 * pointer extent under livepatch; safe keeps the permission.
+		 */
 
 		if (type_may_be_null(reg->type)) {
 			verbose(env, "%s invalid mem access '%s'\n", reg_arg_name(env, argno),
@@ -8312,7 +8324,7 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 			return -EACCES;
 		}
 
-		if (t == BPF_WRITE && rdonly_mem) {
+		if (t == BPF_WRITE && rdonly_mem && !livepatch) {
 			verbose(env, "%s cannot write into %s\n",
 				reg_arg_name(env, argno), reg_type_str(env, reg->type));
 			return -EACCES;
@@ -12258,7 +12270,9 @@ static void gen_subprog_arg_proto(const struct bpf_subprog_info *sub, const stru
 			arg_type |= PTR_MAYBE_NULL;
 		} else if (base_type(arg_type) == ARG_PTR_TO_MEM) {
 			proto->arg_size[arg] = sub->args[slot].mem_size;
-			arg_type |= MEM_FIXED_SIZE | MEM_WRITE;
+			arg_type |= MEM_FIXED_SIZE;
+			if (!(arg_type & MEM_RDONLY))
+				arg_type |= MEM_WRITE;
 		} else if (base_type(arg_type) == ARG_PTR_TO_BTF_ID) {
 			proto->arg_btf_id[arg] = &sub->args[slot].btf_id;
 		}
@@ -24148,7 +24162,15 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 
 	type = t->type;
 	t = btf_type_skip_modifiers(btf, type, NULL);
-	if (percpu) {
+	if (btf_is_kernel(btf) && btf_pointer_global(btf, type)) {
+		aux->btf_var.reg_type = PTR_TO_BTF_ID | PTR_TRUSTED;
+		if (percpu)
+			aux->btf_var.reg_type |= MEM_PERCPU;
+		else
+			aux->btf_var.reg_type |= MEM_RDONLY;
+		aux->btf_var.btf = btf;
+		aux->btf_var.btf_id = id;
+	} else if (percpu) {
 		aux->btf_var.reg_type = PTR_TO_BTF_ID | MEM_PERCPU;
 		aux->btf_var.btf = btf;
 		aux->btf_var.btf_id = type;
