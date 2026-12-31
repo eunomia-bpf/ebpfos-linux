@@ -142,13 +142,22 @@ int bpf_jit_get_kop_payload(const struct bpf_prog *prog,
 			    const struct bpf_insn *insn,
 			    const struct bpf_kop **kop, u64 *payload)
 {
-	const struct bpf_kfunc_desc *desc;
+	const struct bpf_kfunc_desc *desc = NULL;
 	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
+	u32 i;
 
-	if (!tab || (u16)insn->off >= tab->nr_descs)
+	/* KOp CALLs keep the BTF func_id and offset: the descriptor is
+	 * found by (func_id, offset), not by an index in off.
+	 */
+	if (!tab)
 		return -ENOENT;
-	desc = &tab->descs[(u16)insn->off];
-	if (desc->func_id != insn->imm || !desc->kop)
+	for (i = 0; i < tab->nr_descs; i++)
+		if (tab->descs[i].func_id == insn->imm &&
+		    tab->descs[i].offset == insn->off && tab->descs[i].kop) {
+			desc = &tab->descs[i];
+			break;
+		}
+	if (!desc)
 		return -ENOENT;
 	if (kop)
 		*kop = desc->kop;
