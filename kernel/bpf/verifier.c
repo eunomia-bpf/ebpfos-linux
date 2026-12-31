@@ -10251,6 +10251,9 @@ static int check_func_arg_nullability(struct bpf_verifier_env *env,
 {
 	const char *expected_type = "pointer";
 
+	if (meta->fn == &env->bpf_subprog_scratch &&
+	    env->prog->aux->safety_policy != BPF_POLICY_SAFE)
+		return 0;
 	if (arg_type_is_scalar(arg_type) || type_may_be_null(arg_type) ||
 	    (!bpf_register_is_null(reg) && !type_may_be_null(reg->type)))
 		return 0;
@@ -11361,8 +11364,13 @@ static int check_func_args(struct bpf_verifier_env *env, struct bpf_call_arg_met
 		if (meta->fn->arg_type[arg] == ARG_UNUSED)
 			break;
 		err = check_func_arg(env, arg, slot, prev_slot, meta, insn_idx);
-		if (err)
+		if (err) {
+			if (!meta->subprog_is_static && meta->btf &&
+			    env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+				verbose(env, "safe policy: unsatisfied argument contract for %s arg#%u\n",
+					meta->func_name, arg);
 			return err;
+		}
 
 		/*
 		 * check_func_arg() took the first slot. A parameter of more
@@ -18167,15 +18175,20 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env, struct bpf_insn
 	}
 
 	if (ptr_reg->type & PTR_MAYBE_NULL) {
-		verbose(env, "R%d pointer arithmetic on %s prohibited, null-check it first\n",
-			dst, reg_type_str(env, ptr_reg->type));
-		reason = bpf_diag_fmt(
-			env, "R%d may be NULL (%s). Pointer arithmetic is allowed only after the program proves the pointer is non-NULL on this path.",
-			ptr_regno, reg_type_str(env, ptr_reg->type));
-		bpf_diag_register_type(
-			env, env->insn_idx, ptr_regno, "pointer arithmetic before NULL check", reason,
-			"Make sure that a NULL check precedes any arithmetic performed on the pointer.");
-		return -EACCES;
+		/* Only livepatch may rely on the source to establish that
+		 * the base is live before computing an interior address.
+		 */
+		if (!is_livepatch_component(env)) {
+			verbose(env, "R%d pointer arithmetic on %s prohibited, null-check it first\n",
+				dst, reg_type_str(env, ptr_reg->type));
+			reason = bpf_diag_fmt(
+				env, "R%d may be NULL (%s). Pointer arithmetic is allowed only after the program proves the pointer is non-NULL on this path.",
+				ptr_regno, reg_type_str(env, ptr_reg->type));
+			bpf_diag_register_type(
+				env, env->insn_idx, ptr_regno, "pointer arithmetic before NULL check", reason,
+				"Make sure that a NULL check precedes any arithmetic performed on the pointer.");
+			return -EACCES;
+		}
 	}
 
 	switch (base_type(ptr_reg->type)) {

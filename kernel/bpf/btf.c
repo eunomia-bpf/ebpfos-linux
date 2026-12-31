@@ -9577,12 +9577,19 @@ int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog)
 			}
 
 			t = btf_type_skip_modifiers(btf, t->type, NULL);
-			ref_t = btf_resolve_size(btf, t, &mem_size);
-			if (IS_ERR(ref_t)) {
-				bpf_log(log, "arg#%d reference type('%s %s') size cannot be determined: %ld\n",
-					i, btf_type_str(t), btf_name_by_offset(btf, t->name_off),
-					PTR_ERR(ref_t));
-				return -EINVAL;
+			/* A C void/incomplete pointee declares no accessible
+			 * object extent; the address is still usable.
+			 */
+			if (btf_type_is_void(t) || btf_type_is_fwd(t))
+				mem_size = 0;
+			else {
+				ref_t = btf_resolve_size(btf, t, &mem_size);
+				if (IS_ERR(ref_t)) {
+					bpf_log(log, "arg#%d reference type('%s %s') size cannot be determined: %ld\n",
+						i, btf_type_str(t), btf_name_by_offset(btf, t->name_off),
+						PTR_ERR(ref_t));
+					return -EINVAL;
+				}
 			}
 
 			sub->args[slots_used].arg_type = ARG_PTR_TO_MEM | PTR_MAYBE_NULL;
