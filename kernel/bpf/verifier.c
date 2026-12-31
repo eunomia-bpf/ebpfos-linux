@@ -3231,9 +3231,15 @@ int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
 		return -ENOMEM;
 	memset(desc, 0, sizeof(*desc));
 
-	err = gen_kfunc_arg_proto(env, &meta, &func_model, &desc->proto);
-	if (err)
-		return err;
+	/* A KOperation's BTF parameters are placeholders: the payload carries
+	 * the operands and its proof sequence replaces the call before the main
+	 * verification pass, so no argument proto is consulted for it.
+	 */
+	if (!kfunc.kop) {
+		err = gen_kfunc_arg_proto(env, &meta, &func_model, &desc->proto);
+		if (err)
+			return err;
+	}
 
 	desc->func_id = func_id;
 	desc->offset = offset;
@@ -3248,7 +3254,7 @@ int bpf_prog_kop_requirements(const struct bpf_prog *prog,
 {
 	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
 	u64 capabilities = 0, effects = 0;
-	u32 index;
+	u32 index, index2;
 
 	if (prog->aux->ebpfos_kop_requirements_valid) {
 		*capability_mask = prog->aux->ebpfos_kop_capability_mask;
@@ -3261,10 +3267,14 @@ int bpf_prog_kop_requirements(const struct bpf_prog *prog,
 
 		if (!bpf_pseudo_kop_call(call))
 			continue;
-		if (!tab || (u16)call->off >= tab->nr_descs)
-			return -EFAULT;
-		desc = &tab->descs[(u16)call->off];
-		if (desc->func_id != (u32)call->imm || !desc->kop)
+		desc = NULL;
+		for (index2 = 0; index2 < tab->nr_descs; index2++)
+			if (tab->descs[index2].func_id == call->imm &&
+			    tab->descs[index2].offset == call->off) {
+				desc = &tab->descs[index2];
+				break;
+			}
+		if (!desc || !desc->kop)
 			return -EFAULT;
 		capabilities |= desc->kop->capability_mask;
 		effects |= desc->kop->effect_mask;
@@ -3309,7 +3319,6 @@ static int lower_kop_proof_regions(struct bpf_verifier_env *env)
 	for (i = prog->len - 1; i >= 1; i--) {
 		struct bpf_insn *call = &env->prog->insnsi[i];
 		const struct bpf_insn *sidecar;
-		struct bpf_kfunc_desc_tab *tab;
 		struct bpf_kop_region *region;
 		const struct bpf_kop *kop;
 		struct bpf_kfunc_desc *desc;
@@ -3321,11 +3330,8 @@ static int lower_kop_proof_regions(struct bpf_verifier_env *env)
 		sidecar = call - 1;
 		if (!bpf_kop_is_sidecar_insn(sidecar))
 			return -EINVAL;
-		tab = env->prog->aux->kfunc_tab;
-		if (!tab || (u16)call->off >= tab->nr_descs)
-			return -EFAULT;
-		desc = &tab->descs[(u16)call->off];
-		if (desc->func_id != (u32)call->imm || !desc->kop)
+		desc = find_kfunc_desc(env, call->imm, call->off);
+		if (!desc || desc->func_id != (u32)call->imm || !desc->kop)
 			return -EFAULT;
 		kop = desc->kop;
 		if (kop->noreturn_native_backedge)
@@ -3375,6 +3381,13 @@ static int lower_kop_proof_regions(struct bpf_verifier_env *env)
 		}
 		kvfree(proof);
 		proof = NULL;
+		for (u32 j = 0; j < count; j++) {
+			struct bpf_insn_aux_data *aux = &env->insn_aux_data[region->start + j];
+			const struct bpf_insn *insn = &env->prog->insnsi[region->start + j];
+
+			if (bpf_helper_call(insn) || bpf_pseudo_kfunc_call(insn))
+				aux->kop_helper_preserve_mask = kop->proof_helper_preserve_mask;
+		}
 		err = bpf_verifier_remove_insns(env, region->start + count, orig_len - 1);
 		if (err)
 			return err;
@@ -12176,6 +12189,9 @@ static void clear_caller_saved_regs(struct bpf_verifier_env *env,
 
 	/* after the call registers r0 - r5 were scratched */
 	for (i = 0; i < CALLER_SAVED_REGS; i++) {
+		if (env->insn_aux_data[env->insn_idx].kop_helper_preserve_mask &
+		    BIT(caller_saved[i]))
+			continue;
 		bpf_mark_reg_not_init(env, &regs[caller_saved[i]]);
 		__check_reg_arg(env, regs, caller_saved[i], DST_OP_NO_MARK);
 	}
@@ -14560,6 +14576,9 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 	else
 		bpf_diag_mod_begin(env, &regs[BPF_REG_0], NULL, BPF_DIAG_MOD_WRITE);
 	for (i = 0; i < CALLER_SAVED_REGS; i++) {
+		if (env->insn_aux_data[insn_idx].kop_helper_preserve_mask &
+		    BIT(caller_saved[i]))
+			continue;
 		bpf_mark_reg_not_init(env, &regs[caller_saved[i]]);
 		check_reg_arg(env, caller_saved[i], DST_OP_NO_MARK);
 	}
@@ -17530,6 +17549,8 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	for (i = 0; i < CALLER_SAVED_REGS; i++) {
 		u32 regno = caller_saved[i];
 
+		if (env->insn_aux_data[insn_idx].kop_helper_preserve_mask & BIT(regno))
+			continue;
 		bpf_mark_reg_not_init(env, &regs[regno]);
 	}
 	invalidate_outgoing_stack_args(env, cur_func(env));
@@ -21274,6 +21295,7 @@ static bool return_retval_range(struct bpf_verifier_env *env, struct bpf_retval_
 		case BPF_TRACE_FSESSION_MULTI:
 			*range = retval_range(0, 0);
 			break;
+		case BPF_TRACE_REPLACE:
 		case BPF_TRACE_RAW_TP:
 			return false;
 		case BPF_MODIFY_RETURN:
@@ -25448,7 +25470,8 @@ static int check_and_resolve_insns(struct bpf_verifier_env *env)
 	for (i = 0; i < insn_cnt; i++, insn++) {
 		if (insn->dst_reg >= MAX_BPF_REG &&
 		    !is_stack_arg_st(insn) && !is_stack_arg_stx(insn) &&
-		    !is_arena_sp_adj(insn) && !is_arena_sp_st(insn)) {
+		    !is_arena_sp_adj(insn) && !is_arena_sp_st(insn) &&
+		    !bpf_kop_is_sidecar_insn(insn)) {
 			verbose(env, "R%d is invalid\n", insn->dst_reg);
 			return -EINVAL;
 		}
@@ -28015,6 +28038,31 @@ static int check_attach_btf_id(struct bpf_verifier_env *env)
 	    prog->type != BPF_PROG_TYPE_LSM &&
 	    prog->type != BPF_PROG_TYPE_EXT)
 		return 0;
+
+	/* Source globals can be compiled before a resident entry exists. The
+	 * privileged tier has already opted out of the proof; its build-only
+	 * reachability caller needs no trampoline.
+	 */
+	if (prog->type == BPF_PROG_TYPE_TRACING &&
+	    prog->expected_attach_type == BPF_TRACE_REPLACE &&
+	    prog->aux->ebpfos_component && prog->aux->trusted_kernel &&
+	    !btf_id && !tgt_prog) {
+		verbose(env, "trusted kernel tier: no resident native target; no entry binding\n");
+		return 0;
+	}
+
+	/* A function program is verified under its own C entry contract. The
+	 * entry journal compares its prototype and preconditions with the native
+	 * caller when publishing; no tracing context or trampoline is involved.
+	 */
+	if (bpf_native_func_entry(prog) && !tgt_prog) {
+		const struct btf_type *fn = btf_type_by_id(prog->aux->btf,
+			prog->aux->func_info[0].type_id);
+
+		prog->aux->attach_func_proto = btf_type_by_id(prog->aux->btf, fn->type);
+		prog->aux->attach_func_name = btf_name_by_offset(prog->aux->btf, fn->name_off);
+		return 0;
+	}
 
 	ret = bpf_check_attach_target(&env->log, prog, tgt_prog, btf_id, &tgt_info);
 	if (ret)
