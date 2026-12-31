@@ -33,6 +33,9 @@
 #include <linux/poison.h>
 #include <linux/random.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/init.h>
+#include <asm/setup.h>
 #include <linux/cpumask.h>
 #include <linux/cnum.h>
 #include <linux/gcd.h>
@@ -1948,8 +1951,13 @@ int bpf_copy_verifier_state(struct bpf_verifier_env *env, struct bpf_verifier_st
  * A check failed, so the insn is unproven in this state. The program is not rejected: a later
  * pass can prove the insn. This pass continues, to find the other unproven insns.
  */
-static bool error_is_recoverable(int err)
+static bool error_is_recoverable(struct bpf_verifier_env *env, int err)
 {
+	/* Under `safe`, a failed contract check is final: it is a policy
+	 * rejection, not an imprecise state a later pass may prove.
+	 */
+	if (env->prog->aux->safety_policy == BPF_POLICY_SAFE)
+		return false;
 	return err == -EPERM || err == -EACCES || err == -EINVAL;
 }
 
@@ -7420,6 +7428,8 @@ static int check_arena_member_load(struct bpf_verifier_env *env, struct bpf_reg_
 	return 0;
 }
 
+#include "btf_global_access.h"
+
 static bool requested_field(struct bpf_verifier_env *env, u32 id, u64 off,
 			   int size)
 {
@@ -7436,29 +7446,131 @@ static bool requested_field(struct bpf_verifier_env *env, u32 id, u64 off,
 	return false;
 }
 
-/* Shared kernel-record stores under `safe` need both a compiled field request
- * (validated in check_field_requests) and writable scalar storage.
+/* B3: the operator selects writable vmlinux integer fields at boot as
+ * comma-separated struct.member names. No policy means no shared writes.
+ * A component row only requests a subset for one specific subprogram.
  */
-static bool ebpfos_safe_field_write(struct bpf_verifier_env *env,
-				   const struct bpf_reg_state *reg,
-				   int off, int size)
+static char ebpfos_safe_writes[COMMAND_LINE_SIZE] __ro_after_init;
+static const struct kparam_string safe_write_list = {
+	.maxlen = sizeof(ebpfos_safe_writes),
+	.string = ebpfos_safe_writes,
+};
+__core_param_cb(ebpfos_safe_writes, &param_ops_string, .str = &safe_write_list, 0);
+
+/* Descend one named member containing the entire access. */
+static const struct btf_type *resident_field_step(const struct btf_type *t, u64 *pos,
+						  u32 size, char **path)
+{
+	const struct btf *btf = btf_vmlinux;
+	const struct btf_member *m;
+	u32 i;
+
+	for_each_member(i, t, m) {
+		const struct btf_type *child;
+		u32 start = __btf_member_bit_offset(t, m), bytes;
+		char *next;
+
+		if (start % 8 || __btf_member_bitfield_size(t, m) || *pos < start / 8)
+			continue;
+		child = btf_type_by_id(btf, m->type);
+		if (!child || IS_ERR(btf_resolve_size(btf, child, &bytes)))
+			return NULL;
+		if (*pos + size > (u64)start / 8 + bytes)
+			continue;
+		if (!m->name_off)
+			return NULL;
+		next = kasprintf(GFP_KERNEL, "%s.%s",
+				 *path ?: btf_name_by_offset(btf, t->name_off),
+				 btf_name_by_offset(btf, m->name_off));
+		if (!next)
+			return NULL;
+		kfree(*path);
+		*path = next;
+		*pos -= start / 8;
+		return child;
+	}
+	return NULL;
+}
+
+/* A registered grant must name the same leaf as the store. */
+static bool ebpfos_nested_write_allowed(u32 id, u64 pos, u32 size, u32 kind,
+					const char *grant)
+{
+	const struct btf *btf = btf_vmlinux;
+	const struct btf_type *t = btf_type_by_id(btf, id);
+	char *path __free(kfree) = NULL;
+
+	if (!t || !__btf_type_is_struct(t) || !t->name_off ||
+	    pos > t->size || size > t->size - pos)
+		return false;
+	while (__btf_type_is_struct(t)) {
+		t = resident_field_step(t, &pos, size, &path);
+		if (!t)
+			return false;
+	}
+	if (!path || (grant && strcmp(path, grant)) ||
+	    !parse_option_str(ebpfos_safe_writes, path))
+		return false;
+	if (kind == BTF_KIND_ARRAY)
+		return btf_type_is_array(t) && btf_plain_scalar_global(btf, btf_array(t)->type);
+	while (btf_type_is_typedef(t))
+		t = btf_type_by_id(btf, t->type);
+	if (pos || btf_kind(t) != kind)
+		return false;
+	if (kind == BTF_KIND_PTR)
+		return grant && size == sizeof(void *);
+	return kind == BTF_KIND_INT && t->size == size && !btf_int_offset(t) &&
+	       btf_int_bits(t) == size * BITS_PER_BYTE;
+}
+
+static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
+				       const struct bpf_reg_state *reg,
+				       int off, int size)
 {
 	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct btf_type *type;
+	const struct btf_member *member;
+	u32 owner = cur_func(env)->subprogno;
+	u32 i;
 
-	if (aux->safety_policy != BPF_POLICY_SAFE)
-		return true;
-	if (!aux->ebpfos_component || type_is_alloc(reg->type))
-		return true;
-	if (reg->btf != btf_vmlinux || off < 0 || size <= 0)
-		return false;
-	if (reg->type & (PTR_UNTRUSTED | PTR_MAYBE_NULL | MEM_RDONLY | MEM_PERCPU | MEM_USER))
+	if (!*ebpfos_safe_writes || reg->btf != btf_vmlinux || off < 0 ||
+	    owner >= aux->func_info_cnt ||
+	    reg->type & (MEM_RDONLY | NON_OWN_REF | PTR_UNTRUSTED | PTR_MAYBE_NULL))
 		return false;
 	if (!requested_field(env, reg->btf_id, off, size))
 		return false;
-	return btf_writable_scalar_field(reg->btf, reg->btf_id, off, size);
-}
+	/* A boot grant and matching request cannot extend the subsystem's
+	 * writable region. Check the actual store for scalars and arrays.
+	 */
+	if (env->prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
+	    (!env->ops->btf_struct_access ||
+	     env->ops->btf_struct_access(&env->log, reg, off, size)))
+		return false;
+	type = btf_type_by_id(btf_vmlinux, reg->btf_id);
+	if (!type || !__btf_type_is_struct(type) || !type->name_off)
+		return false;
+	for_each_member(i, type, member) {
+		const struct btf_type *leaf;
+		char *field __free(kfree) = NULL;
 
-#include "btf_global_access.h"
+		if (!member->name_off || __btf_member_bitfield_size(type, member) ||
+		    __btf_member_bit_offset(type, member) != (u64)off * BITS_PER_BYTE)
+			continue;
+		if (!btf_plain_scalar_global(btf_vmlinux, member->type))
+			return false;
+		leaf = btf_type_skip_modifiers(btf_vmlinux, member->type, NULL);
+		if (!leaf || !btf_type_is_int(leaf) || leaf->size != size ||
+		    btf_int_offset(leaf) || btf_int_bits(leaf) != size * BITS_PER_BYTE)
+			break;
+		field = kasprintf(GFP_KERNEL, "%s.%s",
+				  btf_name_by_offset(btf_vmlinux, type->name_off),
+				  btf_name_by_offset(btf_vmlinux, member->name_off));
+		if (!field || !parse_option_str(ebpfos_safe_writes, field))
+			return false;
+		return true;
+	}
+	return ebpfos_nested_write_allowed(reg->btf_id, off, size, BTF_KIND_ARRAY, NULL);
+}
 
 static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 				   struct bpf_reg_state *regs, struct bpf_reg_state *reg,
@@ -7546,11 +7658,19 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		}
 	}
 
-	if (atype == BPF_WRITE &&
-	    !ebpfos_safe_field_write(env, reg, off + (int)reg->var_off.value, size)) {
-		verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
-			off, size);
-		return -EACCES;
+	/* Shared kernel-record stores: a component may write only allowlisted
+	 * scalar fields, and otherwise keeps the ordinary owned-object rules.
+	 */
+	if (atype == BPF_WRITE && env->prog->aux->ebpfos_component &&
+	    !type_is_alloc(reg->type)) {
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    !ebpfos_field_write_allowed(env, reg,
+					       off + (int)reg->var_off.value, size)) {
+			verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
+				off, size);
+			return -EACCES;
+		}
+		return 0;
 	}
 
 	if (env->ops->btf_struct_access && !type_is_alloc(reg->type) && atype == BPF_WRITE) {
@@ -23402,7 +23522,7 @@ int bpf_flow_edge_unproven(struct bpf_verifier_env *env, struct bpf_verifier_sta
 		return 1;
 	}
 	swap(env->insn_idx, idx);
-	last = !error_is_recoverable(err) || env->path_sensitive || bpf_same_insns_unproven(env);
+	last = !error_is_recoverable(env, err) || env->path_sensitive || bpf_same_insns_unproven(env);
 	swap(env->cur_state, st);
 	if (!env->path_sensitive)
 		note_error(env, err);
@@ -23765,7 +23885,7 @@ static int do_check_block(struct bpf_verifier_env *env, int prev_insn_idx)
 			need_nospec(env, prev_insn_idx);
 			free_pushed_states(env);
 			goto process_bpf_exit;
-		} else if (error_is_recoverable(err) && !env->path_sensitive) {
+		} else if (error_is_recoverable(env, err) && !env->path_sensitive) {
 			env->insn_idx = prev_insn_idx;
 			if (bpf_same_insns_unproven(env))
 				return err;
@@ -26189,6 +26309,7 @@ static int check_pass(struct bpf_verifier_env *env, struct bpf_snapshot *initial
 	if (env->pass && (env->log.level & BPF_LOG_LEVEL2))
 		verbose(env, "pass %u\n", env->pass);
 	bpf_precision_new_pass(env);
+	env->err = 0;
 	ret = check_funcs(env, initial);
 	/* Record why callees were cancelled, so that the next pass can keep their calls apart. */
 	if (ret && env->err)
@@ -26216,6 +26337,11 @@ static int check_pass(struct bpf_verifier_env *env, struct bpf_snapshot *initial
 	} else {
 		bpf_pads_log(env);
 	}
+	/* Under `safe`, a failed check is a rejection, not a precision hint:
+	 * keep the first error of the pass even when the pass returned 0.
+	 */
+	if (!ret && env->prog->aux->safety_policy == BPF_POLICY_SAFE && env->err)
+		ret = env->err;
 	env->err = ret;
 	return ret;
 }
@@ -26456,6 +26582,7 @@ static int do_check_all(struct bpf_verifier_env *env)
 	}
 	env->max_mem = min(env->max_mem, env->mem + BPF_PASS_MEM_BASE +
 			   (u64)BPF_PASS_MEM_PER_INSN * env->prog->len);
+	env->err = 0;
 	for (env->pass = 0;; env->pass += !env->for_log) {
 		if (!env->pass || !quiet)
 			restart_log(env, &log);
@@ -26466,6 +26593,15 @@ static int do_check_all(struct bpf_verifier_env *env)
 		env->replay = false;
 		if (ret == -EINTR || env->bug || env->no_mem) {
 			err = ret;
+			break;
+		}
+		/* Under `safe`, a failed check is final: no later pass can prove it. */
+		if (ret && env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+			err = ret;
+			break;
+		}
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE && env->err) {
+			err = env->err;
 			break;
 		}
 		/*
@@ -29073,6 +29209,8 @@ skip_full_check:
 			env->prog->aux->ebpfos_kop_effect_mask = effects;
 			env->prog->aux->ebpfos_kop_requirements_valid = true;
 		}
+
+	if (ret == 0)
 		ret = bpf_do_misc_fixups(env);
 
 	/* do 32-bit optimization after insn patching has done so those patched

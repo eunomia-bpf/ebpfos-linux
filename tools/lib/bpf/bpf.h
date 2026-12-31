@@ -144,7 +144,7 @@ struct bpf_prog_load_opts {
 	__u32 native_seqs_size;
 	size_t :0;
 };
-#define bpf_prog_load_opts__last_field entry_rec_size
+#define bpf_prog_load_opts__last_field native_seqs_size
 
 LIBBPF_API int bpf_prog_load(enum bpf_prog_type prog_type,
 			     const char *prog_name, const char *license,
