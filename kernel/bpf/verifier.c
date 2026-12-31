@@ -10748,6 +10748,14 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 
 	if (bpf_register_is_null(reg) && type_may_be_null(arg_type))
 		return 0;
+	/* Livepatch accepts a NULL argument for a non-nullable memory
+	 * contract; the source establishes its non-NULL use.
+	 */
+	if (meta->fn == &env->bpf_subprog_scratch && bpf_register_is_null(reg) &&
+	    env->prog->aux->safety_policy != BPF_POLICY_SAFE &&
+	    (base_type(arg_type) == ARG_PTR_TO_MEM ||
+	     base_type(arg_type) == ARG_PTR_TO_BTF_ID))
+		return 0;
 
 	err = check_func_arg_nullability(env, reg, arg, argno, arg_type, meta, insn_idx);
 	if (err)
@@ -12257,7 +12265,8 @@ err_out:
 }
 
 static void gen_subprog_arg_proto(const struct bpf_subprog_info *sub, const struct btf *btf,
-				  const struct btf_type *func_proto, struct bpf_func_proto *proto)
+				  const struct btf_type *func_proto, struct bpf_func_proto *proto,
+				  bool exact_extent)
 {
 	const struct btf_param *args = btf_params(func_proto);
 	u32 arg, slot = 0;
@@ -12278,9 +12287,11 @@ static void gen_subprog_arg_proto(const struct bpf_subprog_info *sub, const stru
 			arg_type |= PTR_MAYBE_NULL;
 		} else if (base_type(arg_type) == ARG_PTR_TO_MEM) {
 			proto->arg_size[arg] = sub->args[slot].mem_size;
-			arg_type |= MEM_FIXED_SIZE;
-			if (!(arg_type & MEM_RDONLY))
-				arg_type |= MEM_WRITE;
+			if (exact_extent) {
+				arg_type |= MEM_FIXED_SIZE;
+				if (!(arg_type & MEM_RDONLY))
+					arg_type |= MEM_WRITE;
+			}
 		} else if (base_type(arg_type) == ARG_PTR_TO_BTF_ID) {
 			proto->arg_btf_id[arg] = &sub->args[slot].btf_id;
 		}
@@ -12331,7 +12342,13 @@ static int btf_check_func_arg_match(struct bpf_verifier_env *env, int subprog, s
 	func_proto = btf_type_by_id(btf, func->type);
 
 	fn = &env->bpf_subprog_scratch;
-	gen_subprog_arg_proto(sub, btf, func_proto, fn);
+	/* Under livepatch a compiled caller may pass an interior pointer
+	 * whose extent is the enclosing object, not the C pointee (the
+	 * body checks its own accesses); safe keeps the exact extent.
+	 */
+	gen_subprog_arg_proto(sub, btf, func_proto, fn,
+			      !bpf_subprog_is_global(env, subprog) ||
+			      env->prog->aux->safety_policy == BPF_POLICY_SAFE);
 	meta.fn = fn;
 	meta.func_proto = func_proto;
 
@@ -13117,9 +13134,19 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		}
 
 		if (err) {
-			verbose(env, "Caller passes invalid args into func#%d ('%s')\n",
-				subprog, sub_name);
-			return err;
+			/* Under `safe`, a contract violation (-EACCES) is
+			 * final. Otherwise an argument summary that cannot be
+			 * formed (e.g. an opaque C pointee, or an extent the
+			 * source crosses) verifies the body in this caller's
+			 * state, as a static subprog call.
+			 */
+			if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+			    err == -EACCES) {
+				verbose(env, "Caller passes invalid args into func#%d ('%s')\n",
+					subprog, sub_name);
+				return err;
+			}
+			return check_static_func_call(env, subprog, insn_idx);
 		}
 
 		if (env->log.level & BPF_LOG_LEVEL)

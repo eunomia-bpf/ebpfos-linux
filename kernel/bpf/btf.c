@@ -9577,10 +9577,11 @@ int btf_prepare_func_args(struct bpf_verifier_env *env, int subprog)
 			}
 
 			t = btf_type_skip_modifiers(btf, t->type, NULL);
-			/* A C void/incomplete pointee declares no accessible
-			 * object extent; the address is still usable.
+			/* A Native C void/incomplete pointer declares no accessible
+			 * object extent. Other frames keep the BTF size rule.
 			 */
-			if (btf_type_is_void(t) || btf_type_is_fwd(t))
+			if (sub->native_frame &&
+			    (btf_type_is_void(t) || btf_type_is_fwd(t)))
 				mem_size = 0;
 			else {
 				ref_t = btf_resolve_size(btf, t, &mem_size);
