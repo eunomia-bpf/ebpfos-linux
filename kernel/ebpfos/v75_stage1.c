@@ -110,6 +110,11 @@ void __init ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule)
 	percpu_atomics = rule;
 }
 
+const struct ebpfos_percpu_atomic *ebpfos_percpu_atomics(void)
+{
+	return percpu_atomics;
+}
+
 void __init ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule)
 {
 	rule->next = percpu_borrows;
