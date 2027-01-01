@@ -116,6 +116,11 @@ void __init ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule)
 	percpu_borrows = rule;
 }
 
+const struct ebpfos_borrow *ebpfos_resident_borrows(void)
+{
+	return resident_borrows;
+}
+
 void __init ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count)
 {
 	while (count--) {

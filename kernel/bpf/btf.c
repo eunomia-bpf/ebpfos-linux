@@ -8266,6 +8266,31 @@ static int btf_struct_walk(struct bpf_verifier_log *log, const struct btf *btf,
 	const char *tname, *mname;
 	u32 vlen, elem_id, mid;
 
+	/* Native pointer VARs have no containing record. Arrays are
+	 * homogeneous, so each complete cell has the same type.
+	 */
+	if (btf_type_is_var(t)) {
+		const struct btf_type *target;
+
+		t = btf_type_skip_modifiers(btf, t->type, NULL);
+		while (btf_type_is_array(t)) {
+			u32 bytes;
+
+			t = btf_type_skip_modifiers(btf, btf_array(t)->type, NULL);
+			if (IS_ERR(btf_resolve_size(btf, t, &bytes)) || !bytes)
+				return WALK_SCALAR;
+			off %= bytes;
+		}
+		if (!t || !btf_type_is_ptr(t))
+			return WALK_SCALAR;
+		btf_pointer_flags(btf, t->type, flag, NULL);
+		target = btf_type_skip_modifiers(btf, t->type, &elem_id);
+		*next_btf_id = elem_id;
+		if (btf_type_is_struct(target))
+			return WALK_PTR;
+		return WALK_PTR_UNTRUSTED;
+	}
+
 again:
 	if (btf_type_is_modifier(t))
 		t = btf_type_skip_modifiers(btf, t->type, NULL);

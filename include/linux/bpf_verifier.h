@@ -104,6 +104,11 @@ struct scalar {
 /* The struct scalar that is an anonymous member of *@p */
 #define scalar_of(p) container_of_const(&(p)->var_off, struct scalar, var_off)
 
+enum resident_path {
+	RESIDENT_NONE = 0,
+	RESIDENT_ENTRY,
+};
+
 struct bpf_reg_state {
 	enum bpf_reg_type type;
 	/*

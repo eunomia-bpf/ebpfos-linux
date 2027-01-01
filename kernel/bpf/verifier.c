@@ -44,6 +44,7 @@
 #include <net/xdp.h>
 #include <linux/trace_events.h>
 #include <linux/kallsyms.h>
+#include <linux/ebpfos.h>
 
 #include "diagnostics.h"
 #include "disasm.h"
@@ -7542,6 +7543,88 @@ static bool ebpfos_nested_write_allowed(u32 id, u64 pos, u32 size, u32 kind,
 	       btf_int_bits(t) == size * BITS_PER_BYTE;
 }
 
+/* Registered native owners: a CPU index field load is bounded to the
+ * online CPU range so a per-CPU table index stays provable.
+ */
+enum ebpfos_resident_kind {
+	EBPFOS_RES_NONE = 0,
+	EBPFOS_RES_ENTRY,
+};
+
+/* A read-only entry argument names a resident record whose CPU index member
+ * is bounded to the online CPU range in the caller's subsystem.
+ */
+static u32 resident_entry_pointee(struct bpf_verifier_env *env, u32 index)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct btf_type *proto, *pt, *t;
+	u32 id;
+
+	if (!aux->attach_btf || aux->attach_btf != btf_vmlinux || !aux->attach_btf_id)
+		return 0;
+	proto = btf_type_by_id(aux->attach_btf, aux->attach_btf_id);
+	if (!proto || !btf_type_is_func(proto))
+		return 0;
+	proto = btf_type_by_id(aux->attach_btf, proto->type);
+	if (!proto || !btf_type_is_func_proto(proto) || index >= btf_type_vlen(proto))
+		return 0;
+	pt = btf_type_skip_modifiers(btf_vmlinux, btf_params(proto)[index].type, NULL);
+	if (!pt || !btf_type_is_ptr(pt))
+		return 0;
+	t = btf_type_skip_modifiers(btf_vmlinux, pt->type, &id);
+	if (!t || !__btf_type_is_struct(t))
+		return 0;
+	return id;
+}
+
+static void resident_cpu_index(struct bpf_verifier_env *env,
+			      const struct bpf_reg_state *src, int off, int size,
+			      struct bpf_reg_state *dst)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct ebpfos_borrow *rule;
+	const struct btf_type *t;
+	u8 code = env->prog->insnsi[env->insn_idx].code;
+	unsigned long entry;
+	u32 owner;
+
+	if (off < 0 || size != sizeof(u32) || !aux->attach_func_name ||
+	    (code != (BPF_LDX | BPF_MEM | BPF_W) &&
+	     code != (BPF_LDX | BPF_MEMSX | BPF_W)))
+		return;
+	if ((src->type & ~MEM_RDONLY) == (PTR_TO_BTF_ID | PTR_TRUSTED))
+		owner = src->btf_id;
+	else if ((src->type & ~MEM_RDONLY) == PTR_TO_MEM &&
+		 src->resident_path == RESIDENT_ENTRY)
+		owner = resident_entry_pointee(env, src->resident_arg);
+	else
+		return;
+	if (!owner)
+		return;
+	t = btf_type_by_id(btf_vmlinux, owner);
+	if (!t || !__btf_type_is_struct(t))
+		return;
+	entry = kallsyms_lookup_name(aux->attach_func_name);
+	if (!entry)
+		return;
+	for (rule = ebpfos_resident_borrows(); rule; rule = rule->next) {
+		if (!rule->cpu_index || rule->offset != off ||
+		    *rule->owner_id != owner || rule->owner_size != t->size)
+			continue;
+		if (rule->live_arg && !rule->live_arg(entry, 0))
+			continue;
+		if (rule->entry_prefix &&
+		    !str_has_prefix(aux->attach_func_name, rule->entry_prefix))
+			continue;
+		reg_set_urange64(dst, 0, nr_cpu_ids - 1);
+		reg_set_srange64(dst, 0, nr_cpu_ids - 1);
+		reg_set_urange32(dst, 0, nr_cpu_ids - 1);
+		reg_set_srange32(dst, 0, nr_cpu_ids - 1);
+		reg_bounds_sync(dst);
+		return;
+	}
+}
+
 static bool ebpfos_field_write_allowed(struct bpf_verifier_env *env,
 				       const struct bpf_reg_state *reg,
 				       int off, int size)
@@ -7840,6 +7923,9 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		ret = mark_btf_ld_reg(env, regs, value_regno, ret, reg->btf, btf_id, flag);
 		if (ret < 0)
 			return ret;
+		if (regs[value_regno].type == SCALAR_VALUE &&
+		    reg->type & PTR_TRUSTED && reg->btf == btf_vmlinux)
+			resident_cpu_index(env, reg, off, size, &regs[value_regno]);
 		if ((regs[value_regno].type & PTR_TRUSTED) &&
 		    !(regs[value_regno].type & (MEM_RCU | MEM_PERCPU | MEM_USER)))
 			regs[value_regno].parent_id = parent_id;
@@ -8347,6 +8433,19 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 		 * pointer extent under livepatch; safe keeps the permission.
 		 */
 
+		/* A compiled definition reads a nullable probe pointer whose
+		 * null check the resident caller already did. Only an LDX is
+		 * turned into a fault-handled load; the register keeps its
+		 * nullable type.
+		 */
+		if (type_may_be_null(reg->type) && t == BPF_READ && value_regno >= 0 &&
+		    reg->type & PTR_UNTRUSTED && rdonly_mem &&
+		    bpf_native_func_entry(env->prog) && env->allow_ptr_leaks &&
+		    !(reg->type & (MEM_USER | MEM_PERCPU))) {
+			mark_reg_unknown(env, regs, value_regno);
+			return 0;
+		}
+
 		if (type_may_be_null(reg->type)) {
 			verbose(env, "%s invalid mem access '%s'\n", reg_arg_name(env, argno),
 				reg_type_str(env, reg->type));
@@ -8384,8 +8483,13 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 		if (!rdonly_untrusted)
 			err = check_mem_region_access(env, reg, argno, off, size,
 						      reg->mem_size, false);
-		if (!err && value_regno >= 0 && (t == BPF_READ || rdonly_mem))
+		if (!err && value_regno >= 0 && (t == BPF_READ || rdonly_mem)) {
 			mark_reg_unknown(env, regs, value_regno);
+			if (t == BPF_READ && regs[value_regno].type == SCALAR_VALUE &&
+			    reg->resident_path == RESIDENT_ENTRY)
+				resident_cpu_index(env, reg, off, size,
+						   &regs[value_regno]);
+		}
 	} else if (reg->type == PTR_TO_CTX) {
 		struct bpf_insn_access_aux info = {
 			.reg_type = SCALAR_VALUE,
@@ -8493,6 +8597,15 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, struct b
 	} else if (reg->type == PTR_TO_ARENA) {
 		if (t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown(env, regs, value_regno);
+	} else if (base_type(reg->type) == PTR_TO_BTF_ID &&
+		   type_may_be_null(reg->type) && (reg->type & PTR_UNTRUSTED) &&
+		   t == BPF_READ && value_regno >= 0 &&
+		   bpf_native_func_entry(env->prog)) {
+		/* A compiled definition reads a nullable probe pointer whose
+		 * null check the resident caller already did; the fault-
+		 * handled load yields the source's bits.
+		 */
+		mark_reg_unknown(env, regs, value_regno);
 	} else {
 		enum bpf_diag_invalid_deref_kind kind = BPF_DIAG_DEREF_INVALID_PTR;
 
@@ -18241,6 +18354,21 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env, struct bpf_insn
 		return -EACCES;
 	}
 
+	/* An untrusted pointer is a probe address: its own loads are
+	 * fault-handled, so neither a nullable base nor the offset bounds
+	 * are tracked here, and `scalar += pointer` is the same address.
+	 */
+	if (ptr_reg->type & PTR_UNTRUSTED) {
+		if (dst_reg != ptr_reg) {
+			struct bpf_reg_state sum = *ptr_reg;
+
+			if (type_may_be_null(sum.type))
+				sum.id = bpf_new_id(env);
+			*dst_reg = sum;
+		}
+		return 0;
+	}
+
 	if (ptr_reg->type & PTR_MAYBE_NULL) {
 		/* Only livepatch may rely on the source to establish that
 		 * the base is live before computing an interior address.
@@ -18295,15 +18423,6 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env, struct bpf_insn
 
 	if (to_scalar) {
 		bpf_mark_reg_unknown(dst_reg);
-		return 0;
-	}
-
-	/* An untrusted pointer is a probe address: its own loads are
-	 * fault-handled, so the offset bounds are not tracked here either.
-	 */
-	if (ptr_reg->type & PTR_UNTRUSTED) {
-		if (dst_reg != ptr_reg)
-			*dst_reg = *ptr_reg;
 		return 0;
 	}
 
@@ -25910,8 +26029,11 @@ static void ebpfos_check_entry_mem(struct bpf_verifier_env *env,
 	if (flags & (MEM_USER | MEM_PERCPU))
 		return;
 	t = btf_type_skip_modifiers(btf_vmlinux, pt->type, NULL);
-	if (t && btf_type_is_struct(t) && ebpfos_resident_record(btf_vmlinux, t))
+	if (t && btf_type_is_struct(t) && ebpfos_resident_record(btf_vmlinux, t)) {
 		reg->type |= MEM_RDONLY;
+		reg->resident_path = RESIDENT_ENTRY;
+		reg->resident_arg = index;
+	}
 }
 
 static int do_check_common(struct bpf_verifier_env *env, int subprog,

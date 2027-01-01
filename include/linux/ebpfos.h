@@ -176,9 +176,14 @@ int ebpfos_register_trace_contract(struct ebpfos_trace_contract *rule);
 void ebpfos_register_percpu_atomic(struct ebpfos_percpu_atomic *rule);
 void ebpfos_register_percpu_borrow(struct ebpfos_percpu_borrow *rule);
 void ebpfos_register_borrows(struct ebpfos_borrow *rules, u32 count);
+const struct ebpfos_borrow *ebpfos_resident_borrows(void);
 bool ebpfos_native_kfunc(u32 id);
 #else
 static inline bool ebpfos_native_kfunc(u32 id) { return false; }
+static inline const struct ebpfos_borrow *ebpfos_resident_borrows(void)
+{
+	return NULL;
+}
 #endif
 
 #endif /* _LINUX_EBPFOS_H */
