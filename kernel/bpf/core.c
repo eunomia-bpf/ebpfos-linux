@@ -28,6 +28,7 @@
 #include <linux/workqueue.h>
 #include <linux/prandom.h>
 #include <linux/bpf.h>
+#include <linux/bpf_native_seq.h>
 #include <linux/btf.h>
 #include <linux/hex.h>
 #include <linux/objtool.h>
@@ -295,6 +296,10 @@ void __bpf_prog_free(struct bpf_prog *fp)
 		mutex_destroy(&fp->aux->used_maps_mutex);
 		mutex_destroy(&fp->aux->dst_mutex);
 		kfree(fp->aux->poke_tab);
+		kvfree(fp->aux->native_seqs);
+		kvfree(fp->aux->ebpfos_field_accesses);
+		kvfree(fp->aux->jit_addr_insns);
+		kvfree(fp->aux->jit_native_symbol_ids);
 		kfree(fp->aux);
 	}
 	free_percpu(fp->stats);
@@ -3281,6 +3286,15 @@ struct bpf_prog *__bpf_prog_select_runtime(struct bpf_verifier_env *env, struct 
 	 * work with regards to JITing, etc.
 	 */
 	bool jit_needed = fp->jit_required;
+	u32 i;
+
+	for (i = 0; i < fp->len; i++)
+		if (bpf_native_seq_insn(&fp->insnsi[i])) {
+			jit_needed = true;
+			break;
+		}
+	if (fp->aux->has_callx)
+		jit_needed = true;
 
 	if (fp->bpf_func)
 		goto finalize;
@@ -4189,7 +4203,7 @@ int __weak skb_copy_bits(const struct sk_buff *skb, int offset, void *to,
 
 int __weak bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 			      enum bpf_text_poke_type new_t, void *old_addr,
-			      void *new_addr)
+			      void *new_addr, u8 *saved_nop)
 {
 	return -ENOTSUPP;
 }
@@ -4205,6 +4219,38 @@ int __weak bpf_arch_text_invalidate(void *dst, size_t len)
 }
 
 bool __weak bpf_jit_supports_private_stack(void)
+{
+	return false;
+}
+
+bool bpf_prog_has_kfunc_call(const struct bpf_prog *prog)
+{
+	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
+	u32 i;
+
+	if (!tab)
+		return false;
+	for (i = 0; i < tab->nr_descs; i++)
+		if (!tab->descs[i].kop)
+			return true;
+	return false;
+}
+
+bool bpf_prog_has_kop_call(const struct bpf_prog *prog)
+{
+	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
+	u32 i;
+
+	if (!tab)
+		return prog->aux->ebpfos_kop_requirements_valid &&
+		       prog->aux->ebpfos_kop_count;
+	for (i = 0; i < tab->nr_descs; i++)
+		if (tab->descs[i].kop)
+			return true;
+	return false;
+}
+
+bool __weak bpf_jit_supports_native_args(void)
 {
 	return false;
 }

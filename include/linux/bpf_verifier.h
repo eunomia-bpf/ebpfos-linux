@@ -5,6 +5,7 @@
 #define _LINUX_BPF_VERIFIER_H 1
 
 #include <linux/bpf.h> /* for enum bpf_reg_type */
+#include <linux/bpf_native_abi.h>
 #include <linux/btf.h> /* for struct btf and btf_id() */
 #include <linux/filter.h> /* for MAX_BPF_STACK */
 #include <linux/tnum.h>
@@ -102,6 +103,13 @@ struct scalar {
 
 /* The struct scalar that is an anonymous member of *@p */
 #define scalar_of(p) container_of_const(&(p)->var_off, struct scalar, var_off)
+
+enum resident_path {
+	RESIDENT_NONE = 0,
+	RESIDENT_ENTRY,
+	RESIDENT_TEMPLATE,
+	RESIDENT_INSTANCE,
+};
 
 struct bpf_reg_state {
 	enum bpf_reg_type type;
@@ -220,6 +228,12 @@ struct bpf_reg_state {
 	 * during state comparisons.
 	 */
 	u32 map_uid;
+	/* Native frame pointer/argument-pointer region: 0 locals, 1 outgoing ARG_SP,
+	 * 2 incoming ARG_FP. Compared as part of the register object state.
+	 */
+	u8 native_stack_region;
+	u8 resident_path; /* enum resident_path */
+	u8 resident_arg;
 	/*
 	 * For scalar types (SCALAR_VALUE), this represents our knowledge of
 	 * the actual value.
@@ -371,7 +385,10 @@ struct bpf_reference_state {
 		REF_TYPE_LOCK		= (1 << 3),
 		REF_TYPE_RES_LOCK 	= (1 << 4),
 		REF_TYPE_RES_LOCK_IRQ	= (1 << 5),
-		REF_TYPE_LOCK_MASK	= REF_TYPE_LOCK | REF_TYPE_RES_LOCK | REF_TYPE_RES_LOCK_IRQ,
+		REF_TYPE_NATIVE_LOCK	= (1 << 6),
+		REF_TYPE_NATIVE_REF	= (1 << 7),
+		REF_TYPE_LOCK_MASK	= REF_TYPE_LOCK | REF_TYPE_RES_LOCK | REF_TYPE_RES_LOCK_IRQ |
+					  REF_TYPE_NATIVE_LOCK,
 	} type;
 	/* Track each reference created with a unique id, even if the same
 	 * instruction creates the reference multiple times (eg, via CALL).
@@ -385,6 +402,8 @@ struct bpf_reference_state {
 	u32 diag_id;	/* finds the acquire in the report of a leak, it is not renumbered */
 	/* the insn that brought it into its frame: insn_idx, or a call that returned with it */
 	int origin;
+	u16 lock_frameno; /* frame that acquired a lock, see release_lock_state() */
+	u32 lock_off; /* resident lock member offset of a native lock */
 	union {
 		/* For REF_TYPE_PTR. Compared and hashed as 8 bytes, see same_refs(): no holes. */
 		struct {
@@ -775,6 +794,8 @@ struct bpf_func_state {
 	 * This frame must release all the rest.
 	 */
 	u32 entry_refs;
+	u32 inherited_rcu_locks; /* safe policy: RCU read locks at frame entry */
+	u32 inherited_preempt_locks; /* safe policy: preempt_disables at frame entry */
 	u32 entry_rcu_locks;
 	u32 entry_preempt_locks;
 	/* the sections of the state when the frame was called. A landing pad restores them. */
@@ -948,6 +969,7 @@ struct bpf_verifier_state {
 	u32 acquired_refs;
 	u32 active_locks;
 	u32 active_preempt_locks;
+	u32 native_preempt_frame; /* one-based owner of a per-CPU pair */
 	u32 active_rcu_locks;
 	u32 active_irq_id;
 	u32 active_lock_id;
@@ -1296,6 +1318,7 @@ struct bpf_insn_aux_data {
 				};
 				u32 mem_size;	/* mem_size for non-struct typed var */
 			};
+			bool cpu_template;	/* per-CPU area template */
 		} btf_var;
 		/* if instruction is a call to bpf_loop this field tracks
 		 * the state of the relevant registers to make decision about inlining
@@ -1382,6 +1405,12 @@ struct bpf_insn_aux_data {
 	u32 may_dump_stack:1;
 	/* true if some jump or call instruction targets this instruction */
 	u32 jump_target:1;
+	/* validated KOp CALL exception branch / terminal proof insn */
+	u32 kop_call_fault_branch:1;
+	u32 returns_two_regs:1;
+	u32 is_noreturn:1;
+	u16 kop_helper_preserve_mask;
+	s8 kop_preempt_delta;
 	/* it can read or write the frame of a caller, in a call with a known callee */
 	u32 reads_outer:1;
 	u32 writes_outer:1;
@@ -1584,6 +1613,15 @@ struct bpf_subprog_info {
 	bool called_by_kernel: 1;
 	/* it keeps the state of may_goto in the cpu register */
 	bool may_goto_in_reg: 1;
+	/* native C frame contract for native entries (see bpf_native_abi_plan) */
+	struct bpf_native_abi native_abi;
+	/* safe policy: independently checked stable return contracts */
+	u32 readonly_result_size;
+	bool readonly_kernel_result;
+	bool null_result;
+	u32 readonly_result_btf_id;
+	u16 native_arg_in, native_arg_out, native_local_stack, native_stack_align;
+	bool native_frame: 1;
 	/* a call insn or callx calls it */
 	bool is_called: 1;
 	bool args_cached: 1;
@@ -1907,6 +1945,17 @@ int bpf_patch_list_build(const struct bpf_patch_list *pl, const struct bpf_prog 
 void bpf_patch_image_free(struct bpf_patch_image *img);
 void bpf_patch_image_install(struct bpf_prog *prog, const struct bpf_patch_image *img);
 
+/* A KOperation proof expansion: the original sidecar/CALL pair is replaced by
+ * verifier-only proof insns for the main pass and restored afterwards.
+ */
+struct bpf_kop_region {
+	u32 start;
+	u32 proof_len;
+	u32 orig_len;
+	u32 orig_idx[2];
+	struct bpf_insn orig[2];
+};
+
 /* single container for all structs
  * one verifier_env per bpf_check() call
  */
@@ -2015,6 +2064,9 @@ struct bpf_verifier_env {
 	u8 bug:1;			/* ends the load, see bpf_note_bug() */
 	u8 log_level:7;			/* of the user */
 	u32 insn_aux_data_len;
+	struct bpf_kop_region *kop_regions;
+	u32 kop_region_cnt;
+	u32 kop_region_cap;
 	struct bpf_insn_aux_data *insn_aux_data; /* array of per-insn state */
 	struct bpf_patch_list patch_list;
 	const struct bpf_line_info *prev_linfo;
@@ -2175,6 +2227,12 @@ static inline bool bpf_pseudo_kfunc_call(const struct bpf_insn *insn)
 	       insn->src_reg == BPF_PSEUDO_KFUNC_CALL;
 }
 
+static inline bool bpf_pseudo_kop_call(const struct bpf_insn *insn)
+{
+	return insn->code == (BPF_JMP | BPF_CALL) &&
+	       insn->src_reg == BPF_PSEUDO_KOP_CALL;
+}
+
 /* callx: indirect call of a bpf subprog whose address is in insn->dst_reg */
 static inline bool bpf_is_callx(const struct bpf_insn *insn)
 {
@@ -2326,6 +2384,9 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 			    struct bpf_attach_target_info *tgt_info);
 int bpf_check_ext_prologue(struct bpf_verifier_log *log,
 			   const struct bpf_prog *tgt_prog, u32 btf_id);
+const struct bpf_kop *
+btf_kfunc_kop_desc(const struct btf *btf, u32 kfunc_btf_id,
+		   const struct bpf_prog *prog);
 void bpf_free_kfunc_btf_tab(struct bpf_kfunc_btf_tab *tab);
 
 
@@ -3198,6 +3259,7 @@ enum bpf_reg_arg_type {
 struct bpf_kfunc_desc {
 	struct btf_func_model func_model;
 	struct bpf_func_proto proto;
+	const struct bpf_kop *kop;
 	u32 func_id;
 	u16 offset;
 	unsigned long addr;
@@ -3244,6 +3306,15 @@ int bpf_fixup_call_args(struct bpf_verifier_env *env);
 int bpf_do_misc_fixups(struct bpf_verifier_env *env);
 int bpf_insn_def32(struct bpf_prog *prog, struct bpf_insn *insn);
 #ifdef CONFIG_BPF_SYSCALL
+struct bpf_prog *bpf_patch_insn_data(struct bpf_verifier_env *env, u32 off,
+				     const struct bpf_insn *patch, u32 len);
+int bpf_verifier_remove_insns(struct bpf_verifier_env *env, u32 off, u32 count);
+int bpf_validate_kop_proof_seq(struct bpf_verifier_env *env,
+			       const struct bpf_kop *kop,
+			       u64 payload, const struct bpf_insn *insns, u32 count);
+int bpf_validate_kop_single_entry(struct bpf_verifier_env *env,
+				  const struct bpf_insn *insns, u32 count);
+
 struct bpf_insn *bpf_patch_list_add(struct bpf_verifier_env *env, u32 off,
 				    const struct bpf_insn *patch, u32 len);
 int bpf_patch_list_commit(struct bpf_verifier_env *env);

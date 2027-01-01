@@ -10,6 +10,7 @@
 #include <linux/if_vlan.h>
 #include <linux/bitfield.h>
 #include <linux/bpf.h>
+#include <linux/bpf_native_seq.h>
 #include <linux/bpf_unwind.h>
 #include <linux/bpf_verifier.h>
 #include <linux/kdebug.h>
@@ -21,9 +22,13 @@
 #include <asm/set_memory.h>
 #include <asm/nospec-branch.h>
 #include <asm/text-patching.h>
+#include <asm/insn.h>
+#include <asm/insn-eval.h>
 #include <asm/trapnr.h>
 #include <asm/unwind.h>
 #include <asm/cfi.h>
+
+#include "bpf_jit_aot.h"
 
 #if IS_ENABLED(CONFIG_BPF_JIT_KASAN)
 void __asan_load1(void *p);
@@ -165,6 +170,9 @@ static const int reg2hex[] = {
 	[BPF_REG_8] = 6,  /* R14 callee saved */
 	[BPF_REG_9] = 7,  /* R15 callee saved */
 	[BPF_REG_FP] = 5, /* RBP readonly */
+	[BPF_REG_ARG6] = 1, /* R9 sixth native argument */
+	[BPF_REG_ARG_SP] = 4, /* RSP outgoing arguments */
+	[BPF_REG_ARG_FP] = 5, /* RBP incoming arguments */
 	[BPF_REG_ARENA_SP] = 1, /* R9 */
 	[BPF_REG_AX] = 2, /* R10 temp register */
 	[X86_REG_R11] = 3, /* R11 state of may_goto, or AUX_REG */
@@ -179,6 +187,7 @@ static const int reg2pt_regs[] = {
 	[BPF_REG_3] = offsetof(struct pt_regs, dx),
 	[BPF_REG_4] = offsetof(struct pt_regs, cx),
 	[BPF_REG_5] = offsetof(struct pt_regs, r8),
+	[BPF_REG_ARG6] = offsetof(struct pt_regs, r9),
 	[BPF_REG_6] = offsetof(struct pt_regs, bx),
 	[BPF_REG_7] = offsetof(struct pt_regs, r13),
 	[BPF_REG_8] = offsetof(struct pt_regs, r14),
@@ -202,6 +211,7 @@ static bool is_atomic_fetch_op(const struct bpf_insn *insn)
 static bool is_ereg(u32 reg)
 {
 	return (1 << reg) & (BIT(BPF_REG_5) |
+			     BIT(BPF_REG_ARG6) |
 			     BIT(X86_REG_R11) |
 			     BIT(BPF_REG_7) |
 			     BIT(BPF_REG_8) |
@@ -222,7 +232,8 @@ static bool is_ereg_8l(u32 reg)
 	return is_ereg(reg) ||
 	    (1 << reg) & (BIT(BPF_REG_1) |
 			  BIT(BPF_REG_2) |
-			  BIT(BPF_REG_FP));
+			  BIT(BPF_REG_FP) | BIT(BPF_REG_ARG_SP) |
+			  BIT(BPF_REG_ARG_FP));
 }
 
 static bool is_axreg(u32 reg)
@@ -324,6 +335,7 @@ struct jit_context {
 	 */
 	struct jit_landing *landings;
 	int max_landings;
+	struct bpf_aot_context *aot;
 };
 
 /* Maximum number of bytes emitted while JITing one eBPF insn */
@@ -615,6 +627,54 @@ static int emit_call(u8 **pprog, void *func, void *ip)
 	return emit_patch(pprog, func, ip, 0xE8);
 }
 
+static int emit_aot_named_branch(u8 **pprog, u8 *ip, const char *name,
+				 u8 opcode, s64 addend, struct jit_context *ctx)
+{
+	u8 *prog = *pprog;
+	int err;
+
+	err = aot_record(ctx->aot, ip - ctx->aot->image + 1,
+			 opcode == 0xe8 ? R_X86_64_PLT32 : R_X86_64_PC32,
+			 name, addend - 4, false);
+	if (err)
+		return err;
+	EMIT1_off32(opcode, 0);
+	*pprog = prog;
+	return 0;
+}
+
+static int emit_aot_indirect(u8 **pprog, u8 *ip, unsigned int reg, u8 opcode,
+			     struct jit_context *ctx)
+{
+	static const char * const registers[] = {
+		"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+		"r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+	};
+	char symbol[64];
+
+	snprintf(symbol, sizeof(symbol), "__x86_indirect_thunk_%s", registers[reg]);
+	return emit_aot_named_branch(pprog, ip, symbol, opcode, 0, ctx);
+}
+
+/* AOT uses the same encoders, with link-time displacement operands. */
+static int emit_aot_branch(u8 **pprog, void *func, void *ip, u8 opcode,
+			   struct jit_context *ctx)
+{
+	u8 *prog = *pprog;
+	int err;
+
+	if (!ctx->aot)
+		return emit_patch(pprog, func, ip, opcode);
+	err = aot_record_address(ctx->aot, (u8 *)ip - ctx->aot->image + 1,
+				opcode == 0xe8 ? R_X86_64_PLT32 : R_X86_64_PC32,
+				(unsigned long)func, -4);
+	if (err)
+		return err;
+	EMIT1_off32(opcode, 0);
+	*pprog = prog;
+	return 0;
+}
+
 /* x86_call_depth_emit_accounting() stores. Let emit_code() decide about that. */
 static int emit_call_depth_accounting(u8 **pprog, void *func, void *ip)
 {
@@ -641,11 +701,98 @@ static int emit_jump(u8 **pprog, void *func, void *ip)
 	return emit_patch(pprog, func, ip, 0xE9);
 }
 
+static int emit_kop_desc_call(u8 **pprog,
+			     const struct bpf_prog *bpf_prog,
+			     const struct bpf_insn *insn, bool emit,
+			     const u8 *final_ip, u8 *image, u8 *rw_image,
+			     int *excnt, struct jit_context *ctx,
+		     const u8 *recovery_ip)
+{
+	const struct bpf_kop *kop;
+	u8 scratch[BPF_MAX_INSN_SIZE];
+	u8 *prog = *pprog;
+	u32 off = 0;
+	u64 payload;
+	int ret;
+
+	ret = bpf_jit_get_kop_payload(bpf_prog, insn, &kop, &payload);
+	if (ret)
+		return ret;
+
+	ret = kop->emit_x86(scratch, &off, emit, payload, bpf_prog,
+			    final_ip);
+	if (ret < 0)
+		return ret;
+	if (image && bpf_prog->aux->extable) {
+		unsigned int index;
+
+		for (index = 0; index < kop->num_exentries; index++) {
+			struct bpf_kop_exception entry;
+			struct exception_table_entry *ex, *rw_ex;
+			s64 insn_delta, fixup_delta;
+
+			ret = kop->exception_entry(payload, index, &entry);
+			if (ret)
+				return ret;
+			ex = &bpf_prog->aux->extable[(*excnt)++];
+			insn_delta = final_ip + entry.insn_offset - (u8 *)&ex->insn;
+			fixup_delta = (recovery_ip ?: final_ip + entry.fixup_offset) -
+				      (u8 *)&ex->fixup;
+			rw_ex = (void *)rw_image + ((void *)ex - (void *)image);
+			rw_ex->insn = insn_delta;
+			rw_ex->fixup = fixup_delta;
+			rw_ex->data = entry.data;
+		}
+	}
+	if (emit)
+		memcpy(prog, scratch, off);
+	if (ctx->aot && ctx->aot->final) {
+		for (unsigned int i = 0; i < kop->num_x86_relocs; i++) {
+			struct bpf_kop_reloc reloc;
+			u32 type;
+
+			ret = kop->x86_reloc(payload, i, &reloc);
+			if (ret)
+				return ret;
+			if (reloc.size == 8)
+				type = R_X86_64_64;
+			else if (reloc.size == 4)
+				type = reloc.is_signed ? R_X86_64_32S : R_X86_64_32;
+			else
+				return -EOPNOTSUPP;
+			ret = aot_record(ctx->aot, final_ip - ctx->aot->image + reloc.offset,
+					 type, reloc.symbol, reloc.addend, false);
+			if (ret)
+				return ret;
+			memset(*pprog + reloc.offset, 0, reloc.size);
+		}
+	}
+
+	*pprog = prog + off;
+	return 0;
+}
+
+/* Compiler patch sites may contain one or several NOP instructions. Decode
+ * their original encoding once; the trampoline owns it through restoration. */
+static bool bpf_text_poke_nops(const void *ip)
+{
+	unsigned int offset = 0;
+	struct insn insn;
+
+	while (offset < X86_PATCH_SIZE) {
+		if (insn_decode(&insn, ip + offset, X86_PATCH_SIZE - offset, INSN_MODE_64) ||
+		    !insn_is_nop(&insn))
+			return false;
+		offset += insn.length;
+	}
+	return offset == X86_PATCH_SIZE;
+}
+
 static int __bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 				enum bpf_text_poke_type new_t,
-				void *old_addr, void *new_addr)
+				void *old_addr, void *new_addr, u8 *saved_nop)
 {
-	const u8 *nop_insn = x86_nops[5];
+	const u8 *nop_insn = saved_nop && old_t != BPF_MOD_NOP ? saved_nop : x86_nops[5];
 	u8 old_insn[X86_PATCH_SIZE];
 	u8 new_insn[X86_PATCH_SIZE];
 	u8 *prog;
@@ -673,11 +820,23 @@ static int __bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 
 	ret = -EBUSY;
 	mutex_lock(&text_mutex);
+	/* The old exact-byte comparison also accepts the compiler's NOP forms.
+	 * All work stays on the cold publication path under text_mutex. */
+	if (saved_nop && old_t == BPF_MOD_NOP && bpf_text_poke_nops(ip)) {
+		memcpy(saved_nop, ip, X86_PATCH_SIZE);
+		memcpy(old_insn, saved_nop, X86_PATCH_SIZE);
+		if (new_t == BPF_MOD_NOP)
+			memcpy(new_insn, saved_nop, X86_PATCH_SIZE);
+	}
+
 	if (memcmp(ip, old_insn, X86_PATCH_SIZE))
 		goto out;
 	ret = 1;
 	if (memcmp(ip, new_insn, X86_PATCH_SIZE)) {
-		smp_text_poke_single(ip, new_insn, X86_PATCH_SIZE, NULL);
+		/* Restore the compiler NOP byte-for-byte; the INT3 protocol
+		 * emulates the canonical same-length NOP. */
+		smp_text_poke_single(ip, new_insn, X86_PATCH_SIZE,
+				     new_t == BPF_MOD_NOP || !new_addr ? x86_nops[5] : NULL);
 		ret = 0;
 	}
 out:
@@ -687,11 +846,11 @@ out:
 
 int bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 		       enum bpf_text_poke_type new_t, void *old_addr,
-		       void *new_addr)
+		       void *new_addr, u8 *saved_nop)
 {
 	if (!is_kernel_text((long)ip) &&
+	    !is_module_text_address((unsigned long)ip) &&
 	    !is_bpf_text_address((long)ip))
-		/* BPF poking in modules is not supported */
 		return -EINVAL;
 
 	/*
@@ -701,7 +860,7 @@ int bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 	if (is_endbr(ip))
 		ip += ENDBR_INSN_SIZE;
 
-	return __bpf_arch_text_poke(ip, old_t, new_t, old_addr, new_addr);
+	return __bpf_arch_text_poke(ip, old_t, new_t, old_addr, new_addr, saved_nop);
 }
 
 #define EMIT_LFENCE()	EMIT3(0x0F, 0xAE, 0xE8)
@@ -724,24 +883,31 @@ static u8 *its_thunk(int reg)
 	return IS_ENABLED(CONFIG_MITIGATION_ITS) ? __x86_indirect_its_thunk_array[reg] : NULL;
 }
 
-static void emit_indirect_jump(u8 **pprog, int bpf_reg, u8 *ip)
+static void emit_indirect_jump_ctx(u8 **pprog, int bpf_reg, u8 *ip,
+				  struct jit_context *ctx)
 {
 	u8 *prog = *pprog;
 	int reg = reg2hex[bpf_reg];
 	bool ereg = is_ereg(bpf_reg);
 
-	if (cpu_feature_enabled(X86_FEATURE_INDIRECT_THUNK_ITS)) {
+	if (ctx->aot && IS_ENABLED(CONFIG_MITIGATION_RETPOLINE)) {
+		emit_aot_indirect(&prog, ip, reg + 8 * ereg, 0xe9, ctx);
+	} else if (!ctx->aot && cpu_feature_enabled(X86_FEATURE_INDIRECT_THUNK_ITS)) {
 		OPTIMIZER_HIDE_VAR(reg);
 		emit_jump(&prog, its_thunk(reg + 8*ereg), ip);
-	} else if (cpu_feature_enabled(X86_FEATURE_RETPOLINE_LFENCE)) {
+	} else if (ctx->aot && IS_ENABLED(CONFIG_MITIGATION_RETPOLINE_LFENCE)) {
 		EMIT_LFENCE();
 		__emit_indirect_jump(&prog, reg, ereg);
-	} else if (cpu_feature_enabled(X86_FEATURE_RETPOLINE)) {
+	} else if (!ctx->aot && cpu_feature_enabled(X86_FEATURE_RETPOLINE_LFENCE)) {
+		EMIT_LFENCE();
+		__emit_indirect_jump(&prog, reg, ereg);
+	} else if (cpu_feature_enabled(X86_FEATURE_CALL_DEPTH) && !ctx->aot) {
 		OPTIMIZER_HIDE_VAR(reg);
-		if (cpu_feature_enabled(X86_FEATURE_CALL_DEPTH))
-			emit_jump(&prog, &__x86_indirect_jump_thunk_array[reg + 8*ereg], ip);
-		else
-			emit_jump(&prog, &__x86_indirect_thunk_array[reg + 8*ereg], ip);
+		emit_jump(&prog, &__x86_indirect_jump_thunk_array[reg + 8*ereg], ip);
+	} else if ((ctx->aot && IS_ENABLED(CONFIG_MITIGATION_RETPOLINE)) ||
+		   cpu_feature_enabled(X86_FEATURE_RETPOLINE)) {
+		OPTIMIZER_HIDE_VAR(reg);
+		emit_aot_branch(&prog, &__x86_indirect_thunk_array[reg + 8*ereg], ip, 0xe9, ctx);
 	} else {
 		__emit_indirect_jump(&prog, reg, ereg);
 		if (IS_ENABLED(CONFIG_MITIGATION_RETPOLINE) || IS_ENABLED(CONFIG_MITIGATION_SLS))
@@ -749,6 +915,13 @@ static void emit_indirect_jump(u8 **pprog, int bpf_reg, u8 *ip)
 	}
 
 	*pprog = prog;
+}
+
+static void emit_indirect_jump(u8 **pprog, int bpf_reg, u8 *ip)
+{
+	struct jit_context ctx = {};
+
+	emit_indirect_jump_ctx(pprog, bpf_reg, ip, &ctx);
 }
 
 static void __emit_indirect_call(u8 **pprog, int reg, bool ereg, bool rex)
@@ -800,11 +973,13 @@ static int emit_indirect_call(u8 **pprog, int bpf_reg, u8 *ip, bool rex)
 	return err;
 }
 
-static void emit_return(u8 **pprog, u8 *ip)
+static void emit_return_ctx(u8 **pprog, u8 *ip, struct jit_context *ctx)
 {
 	u8 *prog = *pprog;
 
-	if (cpu_wants_rethunk_at(ip)) {
+	if (ctx->aot && IS_ENABLED(CONFIG_MITIGATION_RETHUNK)) {
+		emit_aot_named_branch(&prog, ip, "__x86_return_thunk", 0xe9, 0, ctx);
+	} else if (cpu_wants_rethunk_at(ip)) {
 		emit_jump(&prog, x86_return_thunk, ip);
 	} else if (cpu_wants_rethunk()) {
 		/* The size must not depend on the address */
@@ -816,6 +991,13 @@ static void emit_return(u8 **pprog, u8 *ip)
 	}
 
 	*pprog = prog;
+}
+
+static void emit_return(u8 **pprog, u8 *ip)
+{
+	struct jit_context ctx = {};
+
+	emit_return_ctx(pprog, ip, &ctx);
 }
 
 #define BPF_TAIL_CALL_CNT_PTR_STACK_OFF(stack)	(-16 - round_up(stack, 8))
@@ -993,12 +1175,12 @@ static void bpf_tail_call_direct_fixup(struct bpf_prog *prog)
 						   BPF_MOD_NOP, BPF_MOD_JUMP,
 						   NULL,
 						   (u8 *)target->bpf_func +
-						   poke->adj_off);
+						   poke->adj_off, NULL);
 			BUG_ON(ret < 0);
 			ret = __bpf_arch_text_poke(poke->tailcall_bypass,
 						   BPF_MOD_JUMP, BPF_MOD_NOP,
 						   (u8 *)poke->tailcall_target +
-						   X86_PATCH_SIZE, NULL);
+						   X86_PATCH_SIZE, NULL, NULL);
 			BUG_ON(ret < 0);
 		}
 		WRITE_ONCE(poke->tailcall_target_stable, true);
@@ -1553,6 +1735,24 @@ static void emit_stx(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, int off)
 }
 
 /* STX: *(u8*)(dst_reg + index_reg + off) = src_reg */
+/* Native arguments sit below saved registers, while local offsets keep
+ * their existing frame-pointer layout. Saves and restores need no SP moves.
+ */
+static void emit_native_frame_regs(u8 **pprog, bool *used, u32 local, u32 frame_reg, bool restore)
+{
+	int offset = -round_up(local, 8);
+
+	for (int i = 0; i < 4; i++) {
+		if (!used[i])
+			continue;
+		offset -= 8;
+		if (restore)
+			emit_ldx(pprog, BPF_DW, BPF_REG_6 + i, frame_reg, offset);
+		else
+			emit_stx(pprog, BPF_DW, frame_reg, BPF_REG_6 + i, offset);
+	}
+}
+
 static void emit_stx_index(u8 **pprog, u32 size, u32 dst_reg, u32 src_reg, u32 index_reg, int off)
 {
 	u8 *prog = *pprog;
@@ -2087,6 +2287,11 @@ static void detect_reg_usage(struct bpf_insn *insn, int insn_cnt,
 	int i;
 
 	for (i = 1; i <= insn_cnt; i++, insn++) {
+		/* Sidecar operand bits encode a payload, not register uses. The
+		 * instantiated proof is scanned separately by detect_reg_usage().
+		 */
+		if (bpf_kop_is_sidecar_insn(insn))
+			continue;
 		if (insn->dst_reg == BPF_REG_6 || insn->src_reg == BPF_REG_6)
 			regs_used[0] = true;
 		if (insn->dst_reg == BPF_REG_7 || insn->src_reg == BPF_REG_7)
@@ -2174,6 +2379,8 @@ static void emit_priv_frame_ptr(u8 **pprog, void __percpu *priv_frame_ptr)
 
 	*pprog = prog;
 }
+
+#include "bpf_jit_native.h"
 
 #define INSN_SZ_DIFF (((addrs[i] - addrs[i - 1]) - (prog - temp)))
 
@@ -2928,15 +3135,15 @@ static int emit_fused(u8 **pprog, const struct bpf_insn *insn, int i, const stru
 /* R11 as a temporary. The JIT fails if insn_preserves_r11() is true for the insn. */
 #define AUX_REG ({ r11_used = true; X86_REG_R11; })
 
-static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *addrs, u8 *image,
-		  u8 *rw_image, int oldproglen, struct jit_context *ctx, bool jmp_padding)
+static int __do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *addrs, u8 *image,
+		  u8 *rw_image, int oldproglen, struct jit_context *ctx, bool jmp_padding,
+		  u8 *temp, u32 temp_size)
 {
 	bool tail_call_reachable = bpf_prog->aux->tail_call_reachable;
 	struct bpf_insn *insn = bpf_prog->insnsi;
 	bool callee_regs_used[4] = {};
 	int insn_cnt = bpf_prog->len;
 	bool seen_exit = false;
-	u8 temp[BPF_MAX_INSN_SIZE + BPF_INSN_SAFETY];
 	void __percpu *priv_frame_ptr = NULL;
 	u16 out_stack_arg_cnt, outgoing_rsp;
 	bool sets_arena_base = bpf_prog_sets_arena_base(bpf_prog);
@@ -2967,6 +3174,8 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 	/* the number of landings in this pass, and their size in bytes so far */
 	int nr_landings = 0, tail = 0;
 	bool sibling_calls;
+	bool native_realign_ctx = false, push_saves_ctx = false;
+	u32 native_fp_ctx = BPF_REG_FP, native_depth_ctx = 0;
 	int err;
 
 	stack_depth = bpf_prog->aux->stack_depth;
@@ -3026,22 +3235,88 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 
 	detect_reg_usage(insn, insn_cnt, callee_regs_used);
 
-	cfi_stub = bpf_prog_cfi_stub(env, bpf_prog);
-	if (cfi_stub)
-		arity = x86_arity(bpf_prog_args(bpf_subprog_main_prog(env, bpf_prog->aux->func_idx)));
-	if (bpf_prog->aux->direct_calls_only && !tail_call_reachable)
-		emit_short_prologue(&prog, stack_depth);
-	else
-		emit_prologue(&prog, image, stack_depth,
-			      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
-			      bpf_is_subprog(bpf_prog), cfi_stub, arity);
+	{
+		struct bpf_native_image *native = bpf_prog->aux->native_image;
+		const struct bpf_prog_aux *main = bpf_prog->aux->main_prog_aux ?: bpf_prog->aux;
+		u32 alignment = bpf_native_stack_alignment(bpf_prog, 0, bpf_prog->len,
+							  bpf_prog->aux->native_stack_align);
+		u32 spill_size = native ? native->spill_size : 0;
+		s32 spill_offset = -(s32)round_up(stack_depth, 8) - 8;
+		u32 native_depth = stack_depth, saved_bytes = 0;
+		u32 native_fp;
+		bool native_realign, push_saves;
 
-	bpf_prog->aux->ksym.fp_start = prog - temp - cfi_get_offset();
-	bpf_prog->aux->ksym.fp_end = U32_MAX;
+		native_realign = bpf_prog->aux->native_frame && alignment > 8;
+		native_fp = native_realign ? X86_REG_R12 : BPF_REG_FP;
+		push_saves = !native_realign && !bpf_prog->aux->native_arg_out &&
+			     !main->trusted_kernel && main->safety_policy == BPF_POLICY_SAFE;
+		if (native_realign) {
+			spill_offset = -16;
+			for (int reg = 0; reg < 4; reg++)
+				spill_offset -= callee_regs_used[reg] ? 8 : 0;
+		} else {
+			stack_depth += spill_size;
+			native_depth = stack_depth;
+		}
+		if (native)
+			for (int seq = 0; seq < native->count; seq++)
+				native->sequences[seq].spill_offset = spill_offset;
+		if (bpf_prog->aux->native_frame) {
+			native_depth = round_up(stack_depth, 8) +
+				       round_up(bpf_prog->aux->native_arg_out, 8);
+			for (int reg = 0; reg < 4; reg++)
+				saved_bytes += callee_regs_used[reg] ? 8 : 0;
+			native_depth += saved_bytes;
+			if (native_realign)
+				native_depth += spill_size;
+			native_depth = round_up(native_depth, 16);
+			if (push_saves)
+				native_depth -= saved_bytes;
+		}
 
-	if (sets_arena_base)
-		push_r12(&prog);
-	push_callee_regs(&prog, callee_regs_used);
+		cfi_stub = bpf_prog_cfi_stub(env, bpf_prog);
+		if (cfi_stub)
+			arity = x86_arity(bpf_prog_args(bpf_subprog_main_prog(env, bpf_prog->aux->func_idx)));
+		if (bpf_prog->aux->direct_calls_only && !tail_call_reachable)
+			emit_short_prologue(&prog, native_depth);
+		else
+			emit_prologue(&prog, image, native_depth + (native_realign ? 8 : 0),
+				      bpf_prog_was_classic(bpf_prog), tail_call_reachable,
+				      bpf_is_subprog(bpf_prog), cfi_stub, arity);
+
+		bpf_prog->aux->ksym.fp_start = prog - temp - cfi_get_offset();
+		bpf_prog->aux->ksym.fp_end = U32_MAX;
+
+		if (bpf_prog->aux->native_frame) {
+			if (native_realign) {
+				u32 private_depth = round_up(stack_depth, 8) +
+						    round_up(bpf_prog->aux->native_arg_out, 8);
+
+				emit_stx(&prog, BPF_DW, BPF_REG_ARG_FP, X86_REG_R12, -8);
+				emit_native_frame_regs(&prog, callee_regs_used, 8,
+						      BPF_REG_ARG_FP, false);
+				EMIT3_off32(0x48, 0x81, 0xE4, -(s32)alignment);
+				EMIT_mov(X86_REG_R12, BPF_REG_ARG_SP);
+				if (private_depth)
+					EMIT3_off32(0x49, 0x81, 0xC4, private_depth);
+			} else if (push_saves) {
+				push_callee_regs(&prog, callee_regs_used);
+			} else {
+				emit_native_frame_regs(&prog, callee_regs_used, stack_depth,
+						      native_fp, false);
+			}
+		} else {
+			if (sets_arena_base)
+				push_r12(&prog);
+			push_callee_regs(&prog, callee_regs_used);
+		}
+
+		/* Remember for per-insn FP remap and epilogue below. */
+		native_realign_ctx = native_realign;
+		native_fp_ctx = native_fp;
+		native_depth_ctx = native_depth;
+		push_saves_ctx = push_saves;
+	}
 
 	/* Compute callee-saved register area size. */
 	callee_saved_size = 0;
@@ -3136,6 +3411,12 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 
 		r11_used = false;
 		spill_off = 0;
+		if (native_realign_ctx) {
+			if (src_reg == BPF_REG_FP)
+				src_reg = native_fp_ctx;
+			if (dst_reg == BPF_REG_FP)
+				dst_reg = native_fp_ctx;
+		}
 		if (bpf_prog->aux->may_goto_in_reg && !insn_preserves_r11(bpf_prog, insn))
 			spill_off = r11_off;
 		if (spill_off)
@@ -3262,6 +3543,8 @@ static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *
 
 		case BPF_ALU64 | BPF_MOV | BPF_K:
 		case BPF_ALU | BPF_MOV | BPF_K:
+			if (bpf_kop_is_sidecar_insn(insn))
+				break;
 			emit_mov_imm32(&prog, BPF_CLASS(insn->code) == BPF_ALU64,
 				       dst_reg, imm32);
 			break;
@@ -3951,6 +4234,28 @@ populate_extable:
 			bool arena_sp_args = false, fixed;
 			u64 addr;
 
+			if (src_reg == BPF_PSEUDO_KOP_CALL) {
+				const u8 *recovery_ip = NULL;
+				u32 recovery = 0;
+
+				err = bpf_jit_get_call_exception(bpf_prog, insn,
+								&recovery, NULL);
+				if (err != -ENOENT) {
+					if (err)
+						return err;
+					if (image)
+						recovery_ip = image + addrs[recovery];
+				}
+				err = emit_kop_desc_call(&prog, bpf_prog, insn,
+							 !!rw_image,
+							 image ? ip : NULL,
+							 image, rw_image, &excnt, ctx,
+							 recovery_ip);
+				if (err)
+					return err;
+				break;
+			}
+
 			/* subprogs have addresses in the last pass */
 			err = bpf_jit_get_func_addr(bpf_prog, insn, bpf_prog->aux->func, &addr,
 						    &fixed);
@@ -3958,6 +4263,13 @@ populate_extable:
 				return err;
 			func = (u8 *)addr;
 			/* A mispredicted unwind_exit must not find the pad of our caller */
+			if (src_reg == BPF_PSEUDO_NATIVE_SEQ) {
+				err = native_emit(bpf_prog, i - 1,
+						  addrs[i - 1] + prog - temp, &prog);
+				if (err)
+					return err;
+				break;
+			}
 			if (src_reg == BPF_PSEUDO_CALL && sibling_calls &&
 			    !env->subprog_info[imm32].can_unwind && leads_to_exit(bpf_prog, i) &&
 			    !call_needs_may_goto_fill(bpf_prog, insn)) {
@@ -3971,7 +4283,9 @@ populate_extable:
 					emit_ldx(&prog, BPF_DW, X86_REG_R11, BPF_REG_FP, r11_off);
 				pop_callee_regs(&prog, callee_regs_used);
 				EMIT1(0xC9);         /* leave */
-				if (emit_jump(&prog, func, ip + (prog - start)))
+				if (ctx->aot ?
+				    emit_aot_branch(&prog, func, ip + (prog - start), 0xe9, ctx) :
+				    emit_jump(&prog, func, ip + (prog - start)))
 					return -EINVAL;
 				after_call_len = after_call_cancel_len = 0;
 				break;
@@ -4025,9 +4339,15 @@ populate_extable:
 				push_r9(&prog);
 				ip += 2;
 			}
-			ip += x86_call_depth_emit_accounting(&prog, func, ip);
-			if (emit_call(&prog, func, ip))
-				return -EINVAL;
+			if (ctx->aot) {
+				err = emit_aot_branch(&prog, func, ip, 0xe8, ctx);
+				if (err)
+					return err;
+			} else {
+				ip += x86_call_depth_emit_accounting(&prog, func, ip);
+				if (emit_call(&prog, func, ip))
+					return -EINVAL;
+			}
 			ret_addr = prog;
 			if (priv_frame_ptr)
 				pop_r9(&prog);
@@ -4068,7 +4388,12 @@ populate_extable:
 				push_r9(&prog);
 				ip += 2;
 			}
-			if (emit_indirect_call(&prog, insn->dst_reg, ip,
+			if (ctx->aot) {
+				u32 reg = reg2hex[insn->dst_reg] + 8 * is_ereg(insn->dst_reg);
+				err = emit_aot_indirect(&prog, ip, reg, 0xe8, ctx);
+				if (err)
+					return err;
+			} else if (emit_indirect_call(&prog, insn->dst_reg, ip,
 					       call_has_cancel_goto(insn, insn_cnt - i)))
 				return -EINVAL;
 			ret_addr = prog;
@@ -4367,7 +4692,7 @@ emit_cond_jmp:		/* Convert BPF opcode to x86 */
 			break;
 
 		case BPF_JMP | BPF_JA | BPF_X:
-			emit_indirect_jump(&prog, insn->dst_reg, ip);
+			emit_indirect_jump_ctx(&prog, insn->dst_reg, ip, ctx);
 			break;
 		case BPF_JMP | BPF_JA:
 		case BPF_JMP32 | BPF_JA:
@@ -4463,13 +4788,29 @@ emit_jmp:
 				emit_ldx(&prog, BPF_DW, X86_REG_R11, BPF_REG_FP, r11_off);
 			/* Deallocate outgoing args 7+ area and the slot of BPF_REG_ARENA_SP. */
 			emit_add_rsp(&prog, outgoing_rsp + (arena_sp_save ? 8 : 0));
-			pop_callee_regs(&prog, callee_regs_used);
-			if (sets_arena_base)
-				pop_r12(&prog);
-			EMIT1(0xC9);         /* leave */
+			if (bpf_prog->aux->native_frame) {
+				if (native_realign_ctx) {
+					emit_native_frame_regs(&prog, callee_regs_used, 8,
+							      BPF_REG_ARG_FP, true);
+					emit_ldx(&prog, BPF_DW, X86_REG_R12, BPF_REG_ARG_FP, -8);
+				} else if (push_saves_ctx) {
+					pop_callee_regs(&prog, callee_regs_used);
+				} else {
+					emit_native_frame_regs(&prog, callee_regs_used, stack_depth,
+							      native_fp_ctx, true);
+				}
+			} else {
+				pop_callee_regs(&prog, callee_regs_used);
+				if (sets_arena_base)
+					pop_r12(&prog);
+			}
+			if (push_saves_ctx && !native_depth_ctx)
+				EMIT1(0x5D); /* pop rbp */
+			else
+				EMIT1(0xC9); /* leave */
 			bpf_prog->aux->ksym.fp_ret = proglen + (prog - temp) - cfi_get_offset();
 
-			emit_return(&prog, image + addrs[i - 1] + (prog - temp));
+			emit_return_ctx(&prog, image + addrs[i - 1] + (prog - temp), ctx);
 			break;
 
 		default:
@@ -4542,11 +4883,164 @@ emitted:
 		prog = temp;
 	}
 
+	if (image) {
+		err = native_finish(bpf_prog, addrs, image, rw_image, ctx->aot);
+		if (err)
+			return err;
+	}
+	err = native_layout(bpf_prog->aux->native_image, proglen);
+	if (err < 0)
+		return err;
+	proglen = err;
 	if (image && excnt != bpf_prog->aux->num_exentries) {
 		pr_err("extable is not populated\n");
 		return -EFAULT;
 	}
 	return proglen;
+}
+
+static int do_jit(struct bpf_verifier_env *env, struct bpf_prog *bpf_prog, int *addrs, u8 *image,
+		  u8 *rw_image, int oldproglen, struct jit_context *ctx, bool jmp_padding)
+{
+	u32 size = BPF_MAX_INSN_SIZE;
+	u8 *temp;
+	int err;
+
+	err = native_image_prepare(bpf_prog);
+	if (err)
+		return err;
+	if (bpf_prog->aux->native_image)
+		size = max(size, bpf_prog->aux->native_image->max_emit);
+	temp = kvmalloc(size + BPF_INSN_SAFETY, GFP_KERNEL);
+	if (!temp)
+		return -ENOMEM;
+	err = __do_jit(env, bpf_prog, addrs, image, rw_image, oldproglen, ctx,
+		       jmp_padding, temp, size + BPF_INSN_SAFETY);
+	kvfree(temp);
+	return err;
+}
+
+/* Produce a new, unplaced image from the already rewritten program. All
+ * transient emission state belongs to this request, never to the live program.
+ */
+int bpf_jit_aot(struct bpf_prog *root, struct bpf_aot_request *request,
+	       void **object, u32 *size)
+{
+	struct bpf_aot_context aot = { .root = root };
+	struct jit_context ctx = { .aot = &aot };
+	struct bpf_prog_aux *aux = NULL;
+	struct bpf_prog *source, *prog = NULL;
+	const char *name;
+	u8 *image = NULL;
+	int *addrs = NULL;
+	int pass, oldlen = 0, len = 0, err = -ENOMEM;
+	u32 i;
+
+	*object = NULL;
+	*size = 0;
+	aot.patchable_jumps = request->flags & BPF_AOT_F_PATCHABLE_JUMPS;
+	source = root->aux->func_cnt ? root->aux->func[request->func_index] : root;
+	aot.source = source;
+	if (source->aux->btf && source->aux->func_info &&
+	    source->aux->func_idx < source->aux->func_info_cnt) {
+		const struct btf_type *function = btf_type_by_id(source->aux->btf,
+			source->aux->func_info[source->aux->func_idx].type_id);
+		const char *pic = function ? btf_find_decl_tag_value(source->aux->btf,
+			function, -1, "aot:pic") : ERR_PTR(-ENOENT);
+		const char *kernel_model = function ? btf_find_decl_tag_value(source->aux->btf,
+			function, -1, "aot:kernel-code-model") : ERR_PTR(-ENOENT);
+		const char *section = function ? btf_find_decl_tag_value(source->aux->btf,
+			function, -1, "aot:section:") : ERR_PTR(-ENOENT);
+
+		aot.position_independent = !IS_ERR(pic) && !*pic;
+		aot.kernel_code_model = !IS_ERR(kernel_model) && !*kernel_model;
+		aot.section = IS_ERR(section) ? NULL : section;
+	}
+	name = aot_function_name(source);
+	if (request->nr_relocs) {
+		aot.operands = memdup_user(u64_to_user_ptr(request->relocs),
+					  array_size(request->nr_relocs, sizeof(*aot.operands)));
+		if (IS_ERR(aot.operands))
+			return PTR_ERR(aot.operands);
+		aot.nr_operands = request->nr_relocs;
+	}
+
+	prog = kmemdup(source, bpf_prog_size(source->len), GFP_KERNEL);
+	aux = kmemdup(source->aux, sizeof(*aux), GFP_KERNEL);
+	if (aux) {
+		aux->extable = NULL;
+		aux->native_image = NULL;
+		aux->poke_tab = NULL;
+	}
+	addrs = kvmalloc_array(source->len + 1, sizeof(*addrs), GFP_KERNEL);
+	if (!prog || !aux || !addrs)
+		goto out;
+	prog->aux = aux;
+	aot.entries = bitmap_zalloc(source->len, GFP_KERNEL);
+	if (aot.entries)
+		set_bit(0, aot.entries);
+	if (source->aux->size_poke_tab) {
+		aux->poke_tab = kmemdup(source->aux->poke_tab,
+			array_size(source->aux->size_poke_tab, sizeof(*aux->poke_tab)),
+			GFP_KERNEL);
+		if (!aux->poke_tab)
+			goto out;
+	}
+	for (i = 0; i <= source->len; i++)
+		addrs[i] = (i + 1) * 64;
+	ctx.cleanup_addr = addrs[source->len];
+	for (pass = 0; ; pass++) {
+		len = do_jit(NULL, prog, addrs, NULL, NULL, oldlen, &ctx, pass >= 15);
+		if (len <= 0) {
+			err = len ?: -EINVAL;
+			goto out;
+		}
+		if (len == oldlen)
+			break;
+		oldlen = len;
+		cond_resched();
+	}
+
+	image = kvzalloc(ALIGN(len, 4) + aux->num_exentries * sizeof(*aux->extable),
+			 GFP_KERNEL);
+	if (!image)
+		goto out;
+	jit_fill_hole(image, len);
+	aot.image = image;
+	aot.final = true;
+	if (aux->num_exentries)
+		aux->extable = (void *)(image + ALIGN(len, 4));
+	err = do_jit(NULL, prog, addrs, image, image, len, &ctx, pass >= 15);
+	if (err <= 0 || aot.error) {
+		err = aot.error ?: (err < 0 ? err : -EFAULT);
+		goto out;
+	}
+	len = err;
+	for (i = 0; i < source->len; i++)
+		if (source->insnsi[i].code == (BPF_LD | BPF_IMM | BPF_DW))
+			addrs[++i] = -1;
+	aot.extable = aux->extable;
+	aot.nr_exentries = aux->num_exentries;
+	err = native_aot_data(prog, addrs, &aot);
+	if (err)
+		goto out;
+	err = aot_build_elf(&aot, name, image, len, addrs, source->len + 1,
+			    object, size);
+out:
+	if (aux)
+		native_image_free(aux->native_image);
+	kvfree(image);
+	kvfree(addrs);
+	if (aux)
+		kfree(aux->poke_tab);
+	kfree(aux);
+	kfree(prog);
+	aot_records_free_names(&aot);
+	kvfree(aot.records);
+	kvfree(aot.native_data);
+	kfree(aot.operands);
+	bitmap_free(aot.entries);
+	return err;
 }
 
 static void clean_stack_garbage(const struct btf_func_model *m,
@@ -5789,6 +6283,11 @@ bool bpf_jit_supports_callx(void)
 	return cfi_mode != CFI_FINEIBT;
 }
 
+bool bpf_jit_supports_native_args(void)
+{
+	return true;
+}
+
 bool bpf_jit_supports_kfunc_call(void)
 {
 	return true;
@@ -5942,20 +6441,20 @@ void bpf_arch_poke_desc_update(struct bpf_jit_poke_descriptor *poke,
 		t = old_addr ? BPF_MOD_JUMP : BPF_MOD_NOP;
 		ret = __bpf_arch_text_poke(poke->tailcall_target,
 					   t, BPF_MOD_JUMP,
-					   old_addr, new_addr);
+					   old_addr, new_addr, NULL);
 		BUG_ON(ret < 0);
 		if (!old) {
 			ret = __bpf_arch_text_poke(poke->tailcall_bypass,
 						   BPF_MOD_JUMP, BPF_MOD_NOP,
 						   poke->bypass_addr,
-						   NULL);
+						   NULL, NULL);
 			BUG_ON(ret < 0);
 		}
 	} else {
 		t = old_bypass_addr ? BPF_MOD_JUMP : BPF_MOD_NOP;
 		ret = __bpf_arch_text_poke(poke->tailcall_bypass,
 					   t, BPF_MOD_JUMP, old_bypass_addr,
-					   poke->bypass_addr);
+					   poke->bypass_addr, NULL);
 		BUG_ON(ret < 0);
 		/* let other CPUs finish the execution of program
 		 * so that it will not possible to expose them
@@ -5965,7 +6464,7 @@ void bpf_arch_poke_desc_update(struct bpf_jit_poke_descriptor *poke,
 			synchronize_rcu();
 		t = old_addr ? BPF_MOD_JUMP : BPF_MOD_NOP;
 		ret = __bpf_arch_text_poke(poke->tailcall_target,
-					   t, BPF_MOD_NOP, old_addr, NULL);
+					   t, BPF_MOD_NOP, old_addr, NULL, NULL);
 		BUG_ON(ret < 0);
 	}
 }

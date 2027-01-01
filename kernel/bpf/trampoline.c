@@ -184,7 +184,7 @@ bool bpf_prog_has_trampoline(const struct bpf_prog *prog)
 		if (eatype == BPF_TRACE_FENTRY || eatype == BPF_TRACE_FEXIT ||
 		    eatype == BPF_MODIFY_RETURN || eatype == BPF_TRACE_FSESSION ||
 		    eatype == BPF_TRACE_FENTRY_MULTI || eatype == BPF_TRACE_FEXIT_MULTI ||
-		    eatype == BPF_TRACE_FSESSION_MULTI)
+		    eatype == BPF_TRACE_FSESSION_MULTI || eatype == BPF_TRACE_REPLACE)
 			return true;
 		return false;
 	case BPF_PROG_TYPE_LSM:
@@ -425,7 +425,7 @@ static int bpf_trampoline_update_fentry(struct bpf_trampoline *tr, u32 orig_flag
 	else if (bpf_trampoline_use_jmp(orig_flags))
 		old_t = BPF_MOD_JUMP;
 
-	return bpf_arch_text_poke(ip, old_t, new_t, old_addr, new_addr);
+	return bpf_arch_text_poke(ip, old_t, new_t, old_addr, new_addr, tr->func.entry_nop);
 }
 
 static void bpf_tramp_image_put(struct bpf_tramp_image *im);
@@ -563,6 +563,8 @@ static void bpf_tramp_image_free(struct bpf_tramp_image *im)
 	arch_free_bpf_trampoline(im->image, im->size);
 	bpf_jit_uncharge_modmem(im->size);
 	percpu_ref_exit(&im->pcref);
+	if (im->replacement_prog)
+		bpf_prog_put(im->replacement_prog);
 	kfree(im->skips);
 	kfree_rcu(im, rcu);
 }
@@ -720,6 +722,7 @@ static int bpf_trampoline_update(struct bpf_trampoline *tr, bool lock_direct_mut
 	struct bpf_tramp_nodes *tnodes;
 	u32 orig_flags = tr->flags;
 	bool ip_arg = false;
+	struct bpf_prog *replacement_prog = NULL;
 	int err, total, size;
 
 	tnodes = bpf_trampoline_get_progs(tr, &total, &ip_arg);
@@ -734,8 +737,18 @@ static int bpf_trampoline_update(struct bpf_trampoline *tr, bool lock_direct_mut
 	/* clear all bits except SHARE_IPMODIFY and TAIL_CALL_CTX */
 	tr->flags &= (BPF_TRAMP_F_SHARE_IPMODIFY | BPF_TRAMP_F_TAIL_CALL_CTX);
 
-	if (tnodes[BPF_TRAMP_FEXIT].nr_nodes ||
-	    tnodes[BPF_TRAMP_MODIFY_RETURN].nr_nodes) {
+	for (int i = 0; i < tnodes[BPF_TRAMP_FENTRY].nr_nodes; ++i)
+		if (tnodes[BPF_TRAMP_FENTRY].nodes[i]->link->prog->expected_attach_type == BPF_TRACE_REPLACE) {
+			replacement_prog = tnodes[BPF_TRAMP_FENTRY].nodes[i]->link->prog;
+			break;
+		}
+	/* Observer count does not select which body runs. The emitter executes
+	 * observers and the newest replacement as separate phases. */
+	if (replacement_prog) {
+		tr->flags |= BPF_TRAMP_F_RET_FENTRY_RET | BPF_TRAMP_F_SKIP_FRAME |
+			     BPF_TRAMP_F_NATIVE_REPLACE | BPF_TRAMP_F_CALL_ORIG;
+	} else if (tnodes[BPF_TRAMP_FEXIT].nr_nodes ||
+		   tnodes[BPF_TRAMP_MODIFY_RETURN].nr_nodes) {
 		/* NOTE: BPF_TRAMP_F_RESTORE_REGS and BPF_TRAMP_F_SKIP_FRAME
 		 * should not be set together.
 		 */
@@ -783,6 +796,11 @@ again:
 		goto out;
 	}
 	im->call_orig = tr->flags & BPF_TRAMP_F_CALL_ORIG;
+
+	if (replacement_prog) {
+		bpf_prog_inc(replacement_prog);
+		im->replacement_prog = replacement_prog;
+	}
 
 	err = arch_prepare_bpf_trampoline(im, im->image, im->image + size,
 					  &tr->func.model, tr->flags, tnodes,
@@ -834,6 +852,7 @@ static enum bpf_tramp_prog_type bpf_attach_type_to_tramp(struct bpf_prog *prog)
 	switch (prog->expected_attach_type) {
 	case BPF_TRACE_FENTRY:
 	case BPF_TRACE_FENTRY_MULTI:
+	case BPF_TRACE_REPLACE:
 		return BPF_TRAMP_FENTRY;
 	case BPF_MODIFY_RETURN:
 		return BPF_TRAMP_MODIFY_RETURN;
@@ -936,7 +955,7 @@ static int bpf_trampoline_add_prog(struct bpf_trampoline *tr,
  */
 int __weak arch_bpf_trampoline_skip(void *nop, void *target)
 {
-	return bpf_arch_text_poke(nop, BPF_MOD_NOP, BPF_MOD_JUMP, NULL, target);
+	return bpf_arch_text_poke(nop, BPF_MOD_NOP, BPF_MOD_JUMP, NULL, target, NULL);
 }
 
 /*
@@ -1020,7 +1039,7 @@ static int __bpf_trampoline_link_prog(struct bpf_tramp_node *node,
 			return err;
 		err = bpf_arch_text_poke(tr->func.addr, BPF_MOD_NOP,
 					 BPF_MOD_JUMP, NULL,
-					 node->link->prog->bpf_func);
+					 node->link->prog->bpf_func, tr->func.entry_nop);
 		if (err) {
 			/* Undo the claim from bpf_freplace_link_tgt_prog(). */
 			guard(mutex)(&tgt_prog->aux->ext_mutex);
@@ -1028,6 +1047,7 @@ static int __bpf_trampoline_link_prog(struct bpf_tramp_node *node,
 			return err;
 		}
 		tr->extension_prog = node->link->prog;
+		tr->extension_link = container_of(node, struct bpf_tramp_link, node);
 		return 0;
 	}
 	err = bpf_trampoline_add_prog(tr, node);
@@ -1065,8 +1085,11 @@ static int __bpf_trampoline_unlink_prog(struct bpf_tramp_node *node,
 		WARN_ON_ONCE(!tr->extension_prog);
 		err = bpf_arch_text_poke(tr->func.addr, BPF_MOD_JUMP,
 					 BPF_MOD_NOP,
-					 tr->extension_prog->bpf_func, NULL);
+					 tr->extension_prog->bpf_func, NULL, tr->func.entry_nop);
+		if (err)
+			return err;
 		tr->extension_prog = NULL;
+		tr->extension_link = NULL;
 		guard(mutex)(&tgt_prog->aux->ext_mutex);
 		tgt_prog->aux->freplace_link_cnt--;
 		return err;
@@ -1084,6 +1107,96 @@ int bpf_trampoline_unlink_prog(struct bpf_tramp_node *node,
 
 	trampoline_lock(tr);
 	err = __bpf_trampoline_unlink_prog(node, tr, tgt_prog, &trampoline_ops, NULL);
+	trampoline_unlock(tr);
+	return err;
+}
+
+/* Explicit detach keeps the link object alive. Its later release must
+ * not remove another registration or decrement the count twice.
+ */
+static int bpf_tramp_node_detach(struct bpf_tramp_node *node,
+				 struct bpf_trampoline *tr,
+				 struct bpf_prog *tgt_prog)
+{
+	struct hlist_node *next, *prev = NULL;
+	enum bpf_tramp_prog_type kind;
+	struct bpf_prog *prog;
+	int err = -EOPNOTSUPP;
+
+	trampoline_lock(tr);
+	prog = node->link->prog;
+	if (prog->type == BPF_PROG_TYPE_EXT && tgt_prog) {
+		struct bpf_tramp_link *link;
+
+		/* The node sits inside a bpf_tramp_link whose bpf_link is node->link */
+		link = container_of(node, struct bpf_tramp_link, node);
+		err = tr->extension_link == link ?
+			__bpf_trampoline_unlink_prog(node, tr, tgt_prog,
+						     &trampoline_ops, NULL) : 0;
+		goto out;
+	}
+
+	if (hlist_unhashed(&node->tramp_hlist)) {
+		err = 0;
+		goto out;
+	}
+	kind = bpf_attach_type_to_tramp(prog);
+	next = node->tramp_hlist.next;
+	if (node->tramp_hlist.pprev != &tr->progs_hlist[kind].first)
+		prev = container_of(node->tramp_hlist.pprev, struct hlist_node, next);
+	hlist_del_init(&node->tramp_hlist);
+	tr->progs_cnt[kind]--;
+	bpf_trampoline_skip_prog(tr, prog);
+	err = bpf_trampoline_update(tr, true, &trampoline_ops, NULL);
+	if (err) {
+		if (next)
+			hlist_add_before(&node->tramp_hlist, next);
+		else if (prev)
+			hlist_add_behind(&node->tramp_hlist, prev);
+		else
+			hlist_add_head(&node->tramp_hlist, &tr->progs_hlist[kind]);
+		tr->progs_cnt[kind]++;
+		goto out;
+	}
+	synchronize_rcu_tasks();
+	synchronize_rcu();
+	synchronize_rcu_tasks();
+out:
+	trampoline_unlock(tr);
+	return err;
+}
+
+int bpf_trampoline_detach_link(struct bpf_tramp_link *link,
+			       struct bpf_trampoline *tr, struct bpf_prog *tgt_prog)
+{
+	return bpf_tramp_node_detach(&link->node, tr, tgt_prog);
+}
+
+/* A cold, synchronous update. The incoming reference transfers to the link
+ * on success. The old program and all old direct calls stay live until their
+ * entry prelude, non-sleepable execution and return epilogue have drained.
+ */
+int bpf_trampoline_update_link(struct bpf_tramp_link *link,
+			       struct bpf_trampoline *tr,
+			       struct bpf_prog *new_prog,
+			       struct bpf_prog *expected)
+{
+	struct bpf_prog *old_prog;
+	int err;
+
+	trampoline_lock(tr);
+	old_prog = link->node.link->prog;
+	WRITE_ONCE(link->node.link->prog, new_prog);
+	err = bpf_trampoline_update(tr, true, &trampoline_ops, NULL);
+	if (err) {
+		WRITE_ONCE(link->node.link->prog, old_prog);
+		goto out;
+	}
+	synchronize_rcu_tasks();
+	synchronize_rcu();
+	synchronize_rcu_tasks();
+	bpf_prog_put(old_prog);
+out:
 	trampoline_unlock(tr);
 	return err;
 }

@@ -1595,7 +1595,8 @@ static void arg_track_xfer(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			for (slot = 0; slot < nslots; slot++)
 				at_stack_out[slot] = __arg_track_join(at_stack_out[slot], none);
 		for (r = BPF_REG_0; r <= BPF_REG_5; r++)
-			at_out[r] = none;
+			if (!(env->insn_aux_data[insn_idx].kop_helper_preserve_mask & BIT(r)))
+				at_out[r] = none;
 	} else if (class == BPF_LDX) {
 		/* Only an 8-byte BPF_MEM load can be a fill, see arg_track_deref(). */
 		if (BPF_MODE(insn->code) == BPF_MEM && BPF_SIZE(insn->code) == BPF_DW)
@@ -2823,6 +2824,7 @@ static void compute_insn_live_regs(struct bpf_verifier_env *env,
 			break;
 		case BPF_CALL:
 			def = ALL_CALLER_SAVED_REGS;
+			def &= ~env->insn_aux_data[insn - env->prog->insnsi].kop_helper_preserve_mask;
 			use = def & ~BIT(BPF_REG_0);
 			if (bpf_get_call_summary(env, insn, &cs)) {
 				use = GENMASK(min_t(u8, cs.arg_slot_cnt - cs.implicit_slot_cnt,

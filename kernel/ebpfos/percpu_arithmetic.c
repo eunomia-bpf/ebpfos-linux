@@ -168,9 +168,16 @@ int ebpfos_preempt_delta(const struct bpf_kop *kop, u64 payload)
 
 	if (off > GENMASK(23, 0))
 		return 0;
-	if (kop == &percpu_area_inc32_desc && payload == off)
+	if (sizeof(__preempt_count) == sizeof(u32)) {
+		if (kop == &percpu_area_inc32_desc && payload == off)
+			return 1;
+		if (kop == &percpu_area_dec32_desc && payload == (BIT(24) | off))
+			return -1;
+		return 0;
+	}
+	if (kop == &percpu_area_inc64_desc && payload == off)
 		return 1;
-	if (kop == &percpu_area_dec32_desc && payload == (BIT(24) | off))
+	if (kop == &percpu_area_dec64_desc && payload == (BIT(24) | off))
 		return -1;
 	return 0;
 }

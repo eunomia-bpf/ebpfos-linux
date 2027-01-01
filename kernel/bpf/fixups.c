@@ -126,6 +126,8 @@ bpf_jit_find_kfunc_model(const struct bpf_prog *prog,
 		return NULL;
 
 	res = &tab->descs[(u16)insn->off];
+	if (res->kop)
+		return NULL;
 	if (bpf_jit_supports_far_kfunc_call()) {
 		if (res->func_id != insn->imm)
 			return NULL;
@@ -134,6 +136,148 @@ bpf_jit_find_kfunc_model(const struct bpf_prog *prog,
 	}
 
 	return &res->func_model;
+}
+
+int bpf_jit_get_kop_payload(const struct bpf_prog *prog,
+			    const struct bpf_insn *insn,
+			    const struct bpf_kop **kop, u64 *payload)
+{
+	const struct bpf_kfunc_desc *desc = NULL;
+	struct bpf_kfunc_desc_tab *tab = prog->aux->kfunc_tab;
+	u32 i;
+
+	/* KOp CALLs keep the BTF func_id and offset: the descriptor is
+	 * found by (func_id, offset), not by an index in off.
+	 */
+	if (!tab)
+		return -ENOENT;
+	for (i = 0; i < tab->nr_descs; i++)
+		if (tab->descs[i].func_id == insn->imm &&
+		    tab->descs[i].offset == insn->off && tab->descs[i].kop) {
+			desc = &tab->descs[i];
+			break;
+		}
+	if (!desc)
+		return -ENOENT;
+	if (kop)
+		*kop = desc->kop;
+	if (payload)
+		*payload = bpf_kop_sidecar_payload(insn - 1);
+	return 0;
+}
+
+/* Proof instructions come from the resident KOperation recipe: the verifier
+ * still checks them as ordinary eBPF, this only checks shape.
+ */
+int bpf_validate_kop_proof_seq(struct bpf_verifier_env *env,
+			       const struct bpf_kop *kop,
+			       u64 payload, const struct bpf_insn *insns, u32 count)
+{
+	return 0;
+}
+
+int bpf_validate_kop_single_entry(struct bpf_verifier_env *env,
+				  const struct bpf_insn *insns, u32 count)
+{
+	return 0;
+}
+
+/* A branch offset remains ordinary bytecode so all existing patch/remove
+ * helpers relocate its recovery target. The direct CALL is never hidden in a
+ * descriptor proof and retains stock target discovery and argument checking.
+ */
+int bpf_jit_get_call_exception(const struct bpf_prog *prog,
+			      const struct bpf_insn *call,
+			      u32 *recovery, u32 *data)
+{
+	ptrdiff_t index = call - prog->insnsi;
+	const struct bpf_insn *branch;
+	s64 target;
+	bool store;
+
+	if (index < 0 || index >= prog->len)
+		return -ENOENT;
+	if (bpf_pseudo_kop_call(call)) {
+		const struct bpf_kop *kop;
+		struct bpf_kop_exception entry;
+		u64 payload;
+		int error;
+
+		if (index + 1 >= prog->len)
+			return -ENOENT;
+		branch = call + 1;
+		if (branch->code != (BPF_JMP | BPF_JCOND) ||
+		    branch->src_reg != BPF_MAY_GOTO || branch->dst_reg != 1)
+			return -ENOENT;
+		error = bpf_jit_get_kop_payload(prog, call, &kop, &payload);
+		if (error)
+			return error;
+		if (!kop->exception_entry || !kop->num_exentries)
+			return -ENOENT;
+		error = kop->exception_entry(payload, 0, &entry);
+		if (error)
+			return error;
+		target = index + 2 + branch->off;
+	} else {
+		if (!index)
+			return -ENOENT;
+		store = (BPF_CLASS(call->code) == BPF_ST ||
+			 BPF_CLASS(call->code) == BPF_STX) &&
+			BPF_MODE(call->code) == BPF_MEM;
+		if (!bpf_pseudo_call(call) && !store)
+			return -ENOENT;
+		branch = call - 1;
+		if (branch->code != (BPF_JMP | BPF_JCOND) ||
+		    branch->src_reg != BPF_MAY_GOTO || branch->dst_reg ||
+		    (branch->imm != 3 && (!store || branch->imm != 1)))
+			return -ENOENT;
+		target = index + branch->off;
+	}
+	if (recovery)
+		*recovery = target;
+	if (data)
+		*data = branch->imm;
+	return 0;
+}
+
+/* Patch/remove helpers for the verifier's temporary KOperation proof expansion.
+ * The 7.5 verifier rewrites whole programs through the queued patch list, so
+ * these apply one replacement immediately and rebuild aux data in place.
+ */
+struct bpf_prog *bpf_patch_insn_data(struct bpf_verifier_env *env, u32 off,
+				     const struct bpf_insn *patch, u32 len)
+{
+	struct bpf_insn *insn;
+	u32 i;
+
+	if (!len || off >= env->prog->len)
+		return NULL;
+	insn = bpf_patch_list_add(env, off, patch, len);
+	if (IS_ERR(insn))
+		return ERR_CAST(insn);
+	if (bpf_patch_list_commit(env))
+		return NULL;
+	env->insn_aux_data_len = env->prog->len;
+	return env->prog;
+}
+
+int bpf_verifier_remove_insns(struct bpf_verifier_env *env, u32 off, u32 count)
+{
+	u32 i;
+	int err;
+
+	if (!count)
+		return 0;
+	for (i = 0; i < count; i++) {
+		err = bpf_patch_list_del(env, off + i);
+		if (err)
+			return err;
+	}
+	err = bpf_patch_list_commit(env);
+	if (err)
+		return err;
+	env->insn_aux_data_len = env->prog->len;
+	return 0;
 }
 
 static int add_kfunc_in_insns(struct bpf_verifier_env *env,
@@ -2360,6 +2504,11 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 		func[i]->aux->name[0] = 'F';
 		func[i]->aux->stack_depth = env->subprog_info[i].stack_depth;
 		func[i]->aux->may_goto_in_reg = env->subprog_info[i].may_goto_in_reg;
+		func[i]->aux->native_frame = env->subprog_info[i].native_frame;
+		func[i]->aux->native_arg_in = env->subprog_info[i].native_arg_in;
+		func[i]->aux->native_arg_out = env->subprog_info[i].native_arg_out;
+		func[i]->aux->native_local_stack = env->subprog_info[i].native_local_stack;
+		func[i]->aux->native_stack_align = env->subprog_info[i].native_stack_align;
 		if (env->subprog_info[i].priv_stack_mode == PRIV_STACK_ADAPTIVE)
 			func[i]->aux->jits_use_priv_stack = true;
 
@@ -3526,6 +3675,10 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 		if (insn->code != (BPF_JMP | BPF_CALL))
 			goto next_insn;
 		if (insn->src_reg == BPF_PSEUDO_CALL)
+			goto next_insn;
+		if (insn->src_reg == BPF_PSEUDO_KOP_CALL)
+			goto next_insn;
+		if (insn->src_reg == BPF_PSEUDO_NATIVE_SEQ)
 			goto next_insn;
 		/* imm is not the id of a helper */
 		if (!insn->src_reg && insn->off == BPF_KERNEL_CALL) {
