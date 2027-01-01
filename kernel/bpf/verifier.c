@@ -7756,7 +7756,11 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		return -EACCES;
 	}
 
-	if (atype != BPF_READ && bpf_may_fault_on_deref(reg->type)) {
+	/* A component's trusted/per-cpu BTF write is gated by the field
+	 * allowlist below; an untrusted pointer has no probed store.
+	 */
+	if (atype != BPF_READ && bpf_may_fault_on_deref(reg->type) &&
+	    !(env->prog->aux->ebpfos_component && !(reg->type & PTR_UNTRUSTED))) {
 		verbose(env, "only read is supported\n");
 		return -EACCES;
 	}
@@ -14421,7 +14425,7 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 			     int *insn_idx_p)
 {
 	enum bpf_prog_type prog_type = resolve_prog_type(env->prog);
-	bool returns_cpu_specific_alloc_ptr = false;
+	bool returns_cpu_specific_alloc_ptr = false, cpu_instance = false;
 	const struct bpf_func_proto *fn = NULL;
 	enum bpf_return_type ret_type;
 	enum bpf_type_flag ret_flag;
@@ -14680,6 +14684,21 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 
 		env->prog->percpu_state = true;
 
+		/* A per-CPU template resolved by a bounded CPU index yields a
+		 * live instance: the address is the template's own cell.
+		 */
+		if (IS_ENABLED(CONFIG_SMP) && reg->resident_path == RESIDENT_TEMPLATE &&
+		    reg->btf == btf_vmlinux && reg->type == (PTR_TO_BTF_ID | MEM_PERCPU) &&
+		    tnum_equals_const(reg->var_off, 0)) {
+			const struct bpf_reg_state *cpu = &regs[BPF_REG_2];
+
+			if (func_id == BPF_FUNC_this_cpu_ptr) {
+				cpu_instance = true;
+			} else if (cpu->type == SCALAR_VALUE && reg_umax(cpu) < nr_cpu_ids &&
+				   num_possible_cpus() == nr_cpu_ids) {
+				cpu_instance = true;
+			}
+		}
 		if (reg->type & MEM_RCU) {
 			type = btf_type_by_id(reg->btf, reg->btf_id);
 			if (!type || !btf_type_is_struct(type)) {
@@ -14812,6 +14831,10 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 
 			regs[BPF_REG_0].btf = meta.ret_btf;
 			regs[BPF_REG_0].btf_id = meta.ret_btf_id;
+			if (cpu_instance && !returns_cpu_specific_alloc_ptr) {
+				regs[BPF_REG_0].type &= ~PTR_MAYBE_NULL;
+				regs[BPF_REG_0].resident_path = RESIDENT_INSTANCE;
+			}
 		}
 		break;
 	}
@@ -21196,6 +21219,8 @@ static int check_ld_imm(struct bpf_verifier_env *env, struct bpf_insn *insn)
 		case PTR_TO_BTF_ID:
 			dst_reg->btf = aux->btf_var.btf;
 			dst_reg->btf_id = aux->btf_var.btf_id;
+			if (aux->btf_var.cpu_template)
+				dst_reg->resident_path = RESIDENT_TEMPLATE;
 			break;
 		default:
 			verifier_bug(env, "pseudo btf id: unexpected dst reg type");
@@ -24390,6 +24415,10 @@ static int __check_pseudo_btf_id(struct bpf_verifier_env *env,
 		aux->btf_var.reg_type = PTR_TO_BTF_ID | MEM_PERCPU;
 		aux->btf_var.btf = btf;
 		aux->btf_var.btf_id = type;
+		if (btf == btf_vmlinux && env->prog->aux->ebpfos_component &&
+		    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    bpf_native_func_entry(env->prog))
+			aux->btf_var.cpu_template = true;
 	} else if (env->prog->aux->ebpfos_component &&
 		   btf_writable_scalar_global(btf, id, addr)) {
 		/* Permanent writable scalar VARs keep their BTF identity so the

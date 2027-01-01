@@ -107,6 +107,8 @@ struct scalar {
 enum resident_path {
 	RESIDENT_NONE = 0,
 	RESIDENT_ENTRY,
+	RESIDENT_TEMPLATE,
+	RESIDENT_INSTANCE,
 };
 
 struct bpf_reg_state {
@@ -1315,6 +1317,7 @@ struct bpf_insn_aux_data {
 				};
 				u32 mem_size;	/* mem_size for non-struct typed var */
 			};
+			bool cpu_template;	/* per-CPU area template */
 		} btf_var;
 		/* if instruction is a call to bpf_loop this field tracks
 		 * the state of the relevant registers to make decision about inlining
