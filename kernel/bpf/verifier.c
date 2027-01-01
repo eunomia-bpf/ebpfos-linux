@@ -13301,6 +13301,27 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			return check_static_func_call(env, subprog, insn_idx);
 		}
 
+		/* Keep the caller's CPU range when a native writer takes one
+		 * scalar index. A field request only selects body verification.
+		 */
+		if (env->subprog_info[subprog].native_frame &&
+		    env->subprog_info[subprog].args_cached &&
+		    env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
+		    env->subprog_info[subprog].arg_slot_cnt == 1 &&
+		    (env->subprog_info[subprog].args[0].arg_type == ARG_ANYTHING ||
+		     env->subprog_info[subprog].args[0].arg_type == ARG_SCALAR)) {
+			const struct bpf_prog_aux *aux = env->prog->aux;
+			u32 layout = 0;
+
+			if (aux->ebpfos_field_access_cnt && aux->attach_btf == btf_vmlinux)
+				layout = ebpfos_percpu_layout(btf_vmlinux, 0);
+
+			for (i = 0; layout && i < aux->ebpfos_field_access_cnt; i++)
+				if (aux->ebpfos_field_accesses[i].func_info_idx == subprog &&
+				    aux->ebpfos_field_accesses[i].btf_id == layout)
+					return check_static_func_call(env, subprog, insn_idx);
+		}
+
 		if (env->log.level & BPF_LOG_LEVEL)
 			verbose(env, "Func#%d ('%s') is global and assumed valid.\n",
 				subprog, sub_name);
