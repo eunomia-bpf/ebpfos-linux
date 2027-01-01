@@ -18298,6 +18298,15 @@ static int adjust_ptr_min_max_vals(struct bpf_verifier_env *env, struct bpf_insn
 		return 0;
 	}
 
+	/* An untrusted pointer is a probe address: its own loads are
+	 * fault-handled, so the offset bounds are not tracked here either.
+	 */
+	if (ptr_reg->type & PTR_UNTRUSTED) {
+		if (dst_reg != ptr_reg)
+			*dst_reg = *ptr_reg;
+		return 0;
+	}
+
 	/* For 'scalar += pointer', dst_reg inherits the complete pointer
 	 * register state. Individual fields may be adjusted later by pointer
 	 * arithmetic. Callers guarantee that below does not overwrite off_reg.
