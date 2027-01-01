@@ -7683,14 +7683,21 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 	 */
 	if (atype == BPF_WRITE && env->prog->aux->ebpfos_component &&
 	    !type_is_alloc(reg->type)) {
-		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE &&
-		    !ebpfos_field_write_allowed(env, reg,
-					       off + (int)reg->var_off.value, size)) {
-			verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
-				off, size);
-			return -EACCES;
+		if (env->prog->aux->safety_policy == BPF_POLICY_SAFE) {
+			if (ebpfos_field_write_allowed(env, reg,
+					off + (int)reg->var_off.value, size))
+				return 0;
+			/* No field request rows at all: keep the ordinary
+			 * struct_ops/btf_struct_access diagnosis.
+			 */
+			if (env->prog->aux->ebpfos_field_access_cnt) {
+				verbose(env, "safe policy: write to non-allowlisted shared field off=%d size=%d\n",
+					off, size);
+				return -EACCES;
+			}
+		} else {
+			return 0;
 		}
-		return 0;
 	}
 
 	if (env->ops->btf_struct_access && !type_is_alloc(reg->type) && atype == BPF_WRITE) {
