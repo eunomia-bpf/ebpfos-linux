@@ -7746,6 +7746,18 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		ret = btf_struct_access(&env->log, reg, off, size, atype, &btf_id, &flag, &field_name);
 	}
 
+	/* A compiled definition reads the kernel object it was handed without
+	 * the BTF view covering an offset (a cast to a wider record, the word
+	 * after a member). An untrusted pointer load is already fault-handled
+	 * by the fixups (BPF_PROBE_MEM); take only scalar bits from those
+	 * bytes, as native did.
+	 */
+	if (ret < 0 && atype == BPF_READ && value_regno >= 0 &&
+	    (reg->type & PTR_UNTRUSTED) && !type_is_alloc(reg->type)) {
+		mark_reg_unknown(env, regs, value_regno);
+		return 0;
+	}
+
 	if (ret < 0)
 		return ret;
 
@@ -25837,6 +25849,62 @@ static int init_main_args(struct bpf_verifier_env *env, struct bpf_func_state *s
 	return 0;
 }
 
+/* A safe entry receives a pointer to a resident kernel record. The C pointee
+ * names the type but grants no write authority when that record is reachable
+ * as a live kernel variable; only a trusted writer contract does.
+ */
+static bool ebpfos_resident_record(const struct btf *btf, const struct btf_type *record)
+{
+	const struct btf_var *v;
+	u32 i, n = btf_nr_types(btf);
+
+	for (i = btf_named_start_id(btf, false); i < n; i++) {
+		const struct btf_type *vt = btf_type_by_id(btf, i);
+
+		if (!vt || !btf_type_is_var(vt))
+			continue;
+		v = (const struct btf_var *)(vt + 1);
+		if (v->linkage == BTF_VAR_GLOBAL_EXTERN)
+			continue;
+		if (btf_type_skip_modifiers(btf, vt->type, NULL) == record)
+			return true;
+	}
+	return false;
+}
+
+static void ebpfos_check_entry_mem(struct bpf_verifier_env *env,
+				  const struct bpf_subprog_info *sub, u32 index,
+				  struct bpf_reg_state *reg)
+{
+	const struct bpf_prog_aux *aux = env->prog->aux;
+	const struct btf_type *proto, *pt, *t;
+	enum bpf_type_flag flags = 0;
+
+	if (!aux->ebpfos_component || aux->safety_policy != BPF_POLICY_SAFE ||
+	    !bpf_native_func_entry(env->prog) || aux->attach_btf != btf_vmlinux ||
+	    !aux->attach_btf_id)
+		return;
+	proto = btf_type_by_id(aux->attach_btf, aux->attach_btf_id);
+	if (!proto || !btf_type_is_func(proto))
+		return;
+	proto = btf_type_by_id(aux->attach_btf, proto->type);
+	if (!proto || !btf_type_is_func_proto(proto))
+		return;
+	/* arg slots equal BTF parameters only when every parameter is one slot */
+	if (sub->arg_slot_cnt != btf_type_vlen(proto) ||
+	    index >= btf_type_vlen(proto))
+		return;
+	pt = btf_type_skip_modifiers(btf_vmlinux, btf_params(proto)[index].type, NULL);
+	if (!pt || !btf_type_is_ptr(pt))
+		return;
+	btf_pointer_flags(btf_vmlinux, pt->type, &flags, NULL);
+	if (flags & (MEM_USER | MEM_PERCPU))
+		return;
+	t = btf_type_skip_modifiers(btf_vmlinux, pt->type, NULL);
+	if (t && btf_type_is_struct(t) && ebpfos_resident_record(btf_vmlinux, t))
+		reg->type |= MEM_RDONLY;
+}
+
 static int do_check_common(struct bpf_verifier_env *env, int subprog,
 			   enum bpf_func_context context)
 {
@@ -25953,6 +26021,8 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 				ret = -EFAULT;
 				goto out;
 			}
+			if (base_type(arg->arg_type) == ARG_PTR_TO_MEM)
+				ebpfos_check_entry_mem(env, sub, i - BPF_REG_1, reg);
 		}
 		if (env->prog->type == BPF_PROG_TYPE_EXT &&
 		    sub->arg_slot_cnt > MAX_BPF_FUNC_REG_ARGS) {
